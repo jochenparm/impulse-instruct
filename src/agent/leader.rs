@@ -308,12 +308,13 @@ impl Leader {
         self.update(|s| {
             s.jam = self.jam.is_some();
             s.jam_generation = self.jam_generation;
+            s.epoch = self.epoch;
             s.voice = self.voice.clone();
             s.heat = self.heat;
             s.players = players;
             s.section = section;
             s.sections = sections;
-            s.turns.retain(|turn| turn.listening.strong_count() > 0);
+            s.turns.retain(|turn| turn.progress.strong_count() > 0);
         });
     }
 
@@ -510,7 +511,7 @@ impl Leader {
         }];
         memory.speaks = self.voice.is_some();
         lines.extend(model.note.take());
-        let listening = self.update(|s| {
+        let progress = self.update(|s| {
             s.busy = true;
             s.model = name;
             s.lines.extend(lines);
@@ -527,7 +528,7 @@ impl Leader {
                 &prompt[..],
                 &cancel.0,
             );
-            let outcome = prompt_turn_in(Some(epoch), model.backend.as_mut(), turn, &listening);
+            let outcome = prompt_turn_in(Some(epoch), model.backend.as_mut(), turn, &progress);
             Finished::Prompt(outcome, memory, reply)
         });
     }

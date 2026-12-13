@@ -14,6 +14,9 @@ pub struct SceneId(pub u32);
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Scene {
     pub id: SceneId,
+    /// Retained through edits, distinct when undo frees an id for a new scene.
+    #[serde(skip)]
+    pub(crate) allocation: std::sync::Arc<()>,
     pub name: String,
     /// An empty cell leaves this track playing its current clip.
     pub clips: BTreeMap<TrackId, ClipId>,

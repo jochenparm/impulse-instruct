@@ -588,16 +588,16 @@ impl ChatBackend for Player {
     }
 }
 
-/// Hold a model at its first round so the test can inspect the live band.
-struct FirstRound {
+/// Pause at the start of each turn and after a player has staged a part.
+struct PausedRound {
     agent: String,
     entered: Sender<(String, Sender<()>)>,
     backend: Box<dyn ChatBackend + Send>,
 }
 
-impl ChatBackend for FirstRound {
+impl ChatBackend for PausedRound {
     fn round(&mut self, request: &Request<'_>) -> Result<Reply, BackendError> {
-        if request.items.len() == 1 {
+        if request.items.len() == 1 || (self.agent != PRODUCER && request.items.len() == 3) {
             let (resume, wait) = bounded(1);
             if self.entered.send((self.agent.clone(), resume)).is_ok() {
                 let _ = wait.recv_timeout(WAIT);
@@ -615,7 +615,7 @@ fn scripted(entered: Sender<(String, Sender<()>)>) -> Models {
             (Role::Player, _) => Box::new(Player { track: 2 }),
         };
         Model {
-            backend: Box::new(FirstRound {
+            backend: Box::new(PausedRound {
                 agent: name.into(),
                 entered: entered.clone(),
                 backend,
@@ -716,8 +716,31 @@ fn a_jam_plans_composes_in_parallel_and_switches_on_the_bar() {
     until("the two outstanding parts", || sections().owed.len() == 2);
     assert_eq!(sections().current, Some(SceneId(4)));
     resume_first.send(()).unwrap();
+    let (writer, finish) = entered(Activity::Composing);
+    assert_eq!(writer, first);
+    let view = conductor.view();
+    let project = &view.session.project;
+    let draft = |project| agents.status(|s| s.draft(&writer, &view, project));
+    let parts = draft(project);
+    let [(track, clip)] = parts.as_slice() else {
+        panic!("one staged part for {writer}")
+    };
+    assert_eq!(clip.name, "B part");
+    assert_eq!(clip.notes.len(), 1);
+    let scene = sections().next.unwrap();
+    assert!(project.scene(scene).unwrap().clips.is_empty());
+    assert!(project.clip(clip.id).is_none());
+    let mut replaced = project.clone();
+    replaced.scene_mut(scene).unwrap().allocation = Arc::default();
+    assert!(draft(&replaced).is_empty());
+    let mut rehired = project.clone();
+    let owner = rehired.tracks.iter_mut().find(|t| t.id == *track).unwrap();
+    Arc::make_mut(owner).assignment = Arc::default();
+    assert!(draft(&rehired).is_empty());
+    finish.send(()).unwrap();
     let (touching, resume_touch) = entered(Activity::Touching);
     assert_eq!(touching, first);
+    assert!(draft(project).is_empty());
     until("one outstanding part", || {
         sections().owed == [second.as_str()]
     });

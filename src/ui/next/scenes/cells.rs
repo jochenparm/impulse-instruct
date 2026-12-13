@@ -1105,6 +1105,7 @@ mod tests {
             tracks: vec![Arc::new(lane)],
             scenes: vec![Arc::new(Scene {
                 id: scene,
+                allocation: Default::default(),
                 name: "Build".into(),
                 clips: [(track, id)].into(),
             })],

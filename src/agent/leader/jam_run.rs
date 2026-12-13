@@ -139,6 +139,8 @@ impl Leader {
             let switch = jam.state.switch_bar();
             if launched {
                 jam.due = Arc::new(AtomicU32::new(switch));
+                // A late worker still belongs to the old section, even if the next plan repeats it.
+                self.update(|s| s.turns.retain(|turn| turn.kind != Activity::Composing));
             } else {
                 jam.update_due();
             }
@@ -179,11 +181,11 @@ impl Leader {
                     agent: PRODUCER.into(),
                     work: Work::Plan,
                 });
-                let listening = self.update(|s| s.begin(PRODUCER, Activity::Planning));
+                let progress = self.update(|s| s.begin(PRODUCER, Activity::Planning));
                 self.start(move || {
                     let job = Job {
                         agent: PRODUCER,
-                        listening: &listening,
+                        progress: &progress,
                         scope: Scope::Producer,
                         limits: Limits::PRODUCER,
                         at: At::Now,
@@ -227,11 +229,11 @@ impl Leader {
                     agent: player.clone(),
                     work: Work::Compose,
                 });
-                let listening = self.update(|s| s.begin(&player, Activity::Composing));
+                let progress = self.update(|s| s.begin(&player, Activity::Composing));
                 self.start(move || {
                     let job = Job {
                         agent: &player,
-                        listening: &listening,
+                        progress: &progress,
                         scope: Scope::Player,
                         limits: Limits::PLAYER,
                         at: At::Now,
@@ -268,11 +270,11 @@ impl Leader {
                     agent: player.clone(),
                     work: Work::Touch,
                 });
-                let listening = self.update(|s| s.begin(&player, Activity::Touching));
+                let progress = self.update(|s| s.begin(&player, Activity::Touching));
                 self.start(move || {
                     let job = Job {
                         agent: &player,
-                        listening: &listening,
+                        progress: &progress,
                         scope: Scope::Player,
                         limits: Limits::TOUCH,
                         at: At::NextBar,

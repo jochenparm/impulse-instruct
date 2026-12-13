@@ -81,7 +81,7 @@ fn turn_on(base: Session, backend: &mut MockBackend, limits: Limits, cancel: boo
         limits,
         &AtomicBool::new(cancel),
         &|| None,
-        &AtomicBool::new(false),
+        &Default::default(),
     )
 }
 
@@ -502,7 +502,7 @@ fn a_turn_keeps_its_work_before_the_bar_line_and_drops_it_once_the_line_has_pass
             Limits::PRODUCER,
             &AtomicBool::new(false),
             &left,
-            &AtomicBool::new(false),
+            &Default::default(),
         )
     };
     let script = || {

@@ -120,9 +120,18 @@ pub fn run_turn(
     limits: Limits,
     cancel: &AtomicBool,
     left: &dyn Fn() -> Option<Duration>,
-    listening: &AtomicBool,
+    progress: &super::Progress,
 ) -> Turn {
     let original_tracks = stage.session.project.tracks.clone();
+    let target = stage.scene.and_then(|id| {
+        stage
+            .session
+            .project
+            .scenes
+            .iter()
+            .find(|s| s.id == id)
+            .cloned()
+    });
     let mut items = vec![Item::User(message)];
     let (mut text, mut calls, mut rounds) = (String::new(), 0u16, 0u8);
     let end = loop {
@@ -187,12 +196,20 @@ pub fn run_turn(
                                 .into(),
                     }
                 } else if call.name == "listen" {
-                    listening.store(true, Ordering::Relaxed);
+                    progress.listening.store(true, Ordering::Relaxed);
                     let result = run_tool(&mut stage, world, call);
-                    listening.store(false, Ordering::Relaxed);
+                    progress.listening.store(false, Ordering::Relaxed);
                     result
                 } else {
-                    run_tool(&mut stage, world, call)
+                    let before = stage.cmds.len();
+                    let result = run_tool(&mut stage, world, call);
+                    if result.ok
+                        && stage.cmds.len() != before
+                        && let Some(scene) = &target
+                    {
+                        progress.preview(&stage, &original_tracks, scene);
+                    }
+                    result
                 }
             })
             .collect();
