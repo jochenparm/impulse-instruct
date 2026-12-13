@@ -671,3 +671,59 @@ fn overdub_takes_over_the_audible_song_clip_and_keeps_its_phase() {
         matches!(&tx.cmds[..], [Command::AddNotes {clip, notes}] if *clip == b && notes[0].start == 90)
     );
 }
+
+#[test]
+fn overdubbing_a_trimmed_placement_keeps_the_offset_in_the_recorded_notes() {
+    use crate::{
+        command::apply,
+        model::{ClipId, SceneId},
+    };
+    let track = TrackId(0);
+    let clip = ClipId(1);
+    let scene = SceneId(2);
+    let mut session = Session::default();
+    for cmd in [
+        keys("Keys"),
+        Command::AddClip {
+            track,
+            name: None,
+            bars: Some(1),
+            notes: None,
+            launch: None,
+        },
+        Command::AddScene {
+            name: "Intro".into(),
+        },
+        Command::SetSceneClip {
+            scene,
+            track,
+            clip: Some(clip),
+        },
+        Command::PlaceClip {
+            clip,
+            start: 960,
+            len: 1920,
+            offset: Some(240),
+        },
+        Command::PlayTimeline,
+        Command::ArmTrack { track, armed: true },
+    ] {
+        session = apply(session, &cmd, &Author::User, 0).unwrap().0;
+    }
+    let session = apply(
+        session,
+        &Command::RecordScene { scene: Some(scene) },
+        &Author::User,
+        1080,
+    )
+    .unwrap()
+    .0;
+    assert_eq!(session.perf.active[&track].launch, 720);
+    let mut pass = Pass::begin(&session).unwrap();
+    pass.record(track, 1080., attack(67));
+    let finished = pass.finish(1200., four()).unwrap();
+    let (_, tx) = finished.into_edit(1, session.project.next_id);
+    assert!(
+        matches!(&tx.cmds[..], [Command::AddNotes {clip: c,notes}] if *c==clip && notes[0].start==360)
+    );
+}
