@@ -110,6 +110,7 @@ fn add_effect(
     project.next_id += 1;
     let insert = Insert {
         allocation: Default::default(),
+        knob_players: Default::default(),
         id,
         midi_effect,
         plugin: plugin.to_owned(),

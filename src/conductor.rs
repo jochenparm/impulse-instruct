@@ -12,6 +12,7 @@
 //! only thing that carries over is the revision count.
 
 pub(crate) mod history;
+mod knobs;
 
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -2877,7 +2878,8 @@ impl Conductor {
         tx: &Transaction,
         before: &mut Project,
         gesture_start: Option<f64>,
-    ) -> Result<(), Refusal> {
+    ) -> Result<Vec<knobs::Knob>, Refusal> {
+        let mut knobs = Vec::new();
         for (index, cmd) in tx.cmds.iter().enumerate() {
             match cmd {
                 Command::SetInstrument {
@@ -2938,16 +2940,12 @@ impl Conductor {
                         Refusal::Invalid(format!("{insert} has no parameter {id}"))
                     })?;
                     check_value(p, *value)?;
+                    let knob =
+                        knobs::Knob::new(SlotKey::Insert { insert: *insert }, p, gesture_start);
                     if let Some(i) = before.insert_mut(*insert) {
-                        if let Some(from) = gesture_start.filter(|v| (p.min..=p.max).contains(v)) {
-                            i.params.insert(*id, from);
-                        } else if p.value.is_finite() && !p.assumed {
-                            // What a plugin reports is not checked anywhere
-                            // else, and a project must stay writable. A
-                            // value the host only assumed is never written.
-                            i.params.entry(*id).or_insert(p.value);
-                        }
+                        knob.remember(&mut i.params, &mut i.knob_players);
                     }
+                    knobs.push(knob);
                 }
                 Command::SetParam {
                     track,
@@ -2962,18 +2960,17 @@ impl Conductor {
                         Refusal::Invalid(format!("{plugin} has no parameter {id}"))
                     })?;
                     check_value(p, *value)?;
+                    let knob =
+                        knobs::Knob::new(SlotKey::Instrument { track: *track }, p, gesture_start);
                     if let Some(t) = before.tracks.iter_mut().find(|t| t.id == *track)
                         && let Some(slot) = Arc::make_mut(t)
                             .instrument
                             .as_mut()
                             .filter(|i| &i.plugin == plugin)
                     {
-                        if let Some(from) = gesture_start.filter(|v| (p.min..=p.max).contains(v)) {
-                            slot.params.insert(*id, from);
-                        } else if p.value.is_finite() && !p.assumed {
-                            slot.params.entry(*id).or_insert(p.value);
-                        }
+                        knob.remember(&mut slot.params, &mut slot.knob_players);
                     }
+                    knobs.push(knob);
                 }
                 Command::Lock {
                     target: LockTarget::Param { track, id },
@@ -2993,7 +2990,7 @@ impl Conductor {
                 _ => {}
             }
         }
-        Ok(())
+        Ok(knobs)
     }
 
     /// Prepare both versions of a change, including the knob positions undo restores.
@@ -3006,9 +3003,9 @@ impl Conductor {
         gesture_start: Option<f64>,
         expect: Option<&[Created]>,
         tracks: &mut Vec<Arc<()>>,
-    ) -> Result<(Session, Applied), Refusal> {
+    ) -> Result<(Session, Applied, Vec<knobs::Knob>), Refusal> {
         let mut before = session.clone();
-        self.check_plugins(tx, &mut before.project, gesture_start)?;
+        let knobs = self.check_plugins(tx, &mut before.project, gesture_start)?;
         let mut applied = apply_tx(session.clone(), tx, at_tick)?;
         if expect.is_some_and(|ids| ids != applied.created) {
             return Err(Refusal::Invalid(IDS_MOVED.into()));
@@ -3016,7 +3013,14 @@ impl Conductor {
         adopt_track_allocations(&session.project, &mut applied.session.project, tracks);
         self.keep_knobs(tx, &mut before.project);
         self.keep_knobs(tx, &mut applied.session.project);
-        Ok((before, applied))
+        knobs::credit(
+            &knobs,
+            &tx.author,
+            &before.project,
+            &mut applied.session.project,
+            None,
+        );
+        Ok((before, applied, knobs))
     }
 
     /// An observed target must match in each snapshot to receive the edit.
@@ -3067,7 +3071,7 @@ impl Conductor {
             true => Err(Refusal::Invalid(STOPPED.into())),
             false => self.prepare(&self.session, &tx, at_tick, gesture_start, expect, tracks),
         };
-        let outcome = result.map(|(mut before, applied)| {
+        let outcome = result.map(|(mut before, applied, knobs)| {
             let mut session = applied.session;
             if from_tick.is_none()
                 && tx.cmds.iter().any(|cmd| {
@@ -3079,16 +3083,54 @@ impl Conductor {
             {
                 self.transport_source = None;
             }
-            let mut landed_entry = None;
-            if applied.edited {
-                if let Some(label) = self
+            if applied.edited
+                && let Some(label) = self
                     .history
                     .finish_departing(&before.project, &session.project)
-                {
-                    self.sound_step(label);
-                    before.project.rev = self.last_rev;
-                    session.project.rev = self.last_rev + 1;
+            {
+                self.sound_step(label);
+                before.project.rev = self.last_rev;
+                session.project.rev = self.last_rev + 1;
+            }
+            // Align attribution before recording either history snapshot.
+            self.retire_bar(playing, tick);
+            if bar.is_none()
+                && session.perf.playing
+                && let Some(switch) = &mut self.before_bar
+                && matches.is_none_or(|accepts| accepts(&switch.before.project))
+                && let Some(replay_tx) = bus_mix
+                    .map_or(Some(Cow::Borrowed(&tx)), |(target, edit)| {
+                        edit.resolve(target, &switch.before.project).map(Cow::Owned)
+                    })
+            {
+                let prepared = [&before.project, &session.project];
+                match replay_onto(
+                    &switch.before,
+                    prepared,
+                    &applied.created,
+                    &replay_tx,
+                    at_tick,
+                    tracks,
+                ) {
+                    Ok(mut sounding) => {
+                        knobs::credit(
+                            &knobs,
+                            &tx.author,
+                            &switch.before.project,
+                            &mut sounding.project,
+                            Some(&mut session.project),
+                        );
+                        switch.before = sounding;
+                    }
+                    Err(why) => log::info!(
+                        "{} ({}) is heard from the bar line on: {why}",
+                        tx.author,
+                        tx.label
+                    ),
                 }
+            }
+            let mut landed_entry = None;
+            if applied.edited {
                 self.last_rev = session.project.rev;
                 if self.journal.is_some()
                     && tx.cmds.iter().any(|c| {
@@ -3151,7 +3193,6 @@ impl Conductor {
                     playing: playing_now,
                 });
             }
-            self.retire_bar(playing, tick);
             self.before_bar
                 .take_if(|s| bar.is_some_and(|b| b != s.tick));
             if let Some(bar) = bar {
@@ -3163,29 +3204,6 @@ impl Conductor {
                 switch.authors.push(tx.author.clone());
             } else if !self.session.perf.playing {
                 self.before_bar = None;
-            } else if let Some(switch) = &mut self.before_bar
-                && matches.is_none_or(|accepts| accepts(&switch.before.project))
-                && let Some(replay_tx) = bus_mix
-                    .map_or(Some(Cow::Borrowed(&tx)), |(target, edit)| {
-                        edit.resolve(target, &switch.before.project).map(Cow::Owned)
-                    })
-            {
-                let prepared = [&before.project, &self.session.project];
-                match replay_onto(
-                    &switch.before,
-                    prepared,
-                    &applied.created,
-                    &replay_tx,
-                    at_tick,
-                    tracks,
-                ) {
-                    Ok(sounding) => switch.before = sounding,
-                    Err(why) => log::info!(
-                        "{} ({}) is heard from the bar line on: {why}",
-                        tx.author,
-                        tx.label
-                    ),
-                }
             }
             self.send_snapshot(bar);
             match (before.perf.playing, self.session.perf.playing) {
@@ -3386,7 +3404,7 @@ impl Conductor {
                     continue;
                 }
                 let tracks = &mut tracks.borrow_mut();
-                if let Ok((_, applied)) =
+                if let Ok((_, applied, _)) =
                     self.prepare(&session, tx, landing_bar, None, expect.as_deref(), tracks)
                 {
                     session = applied.session;

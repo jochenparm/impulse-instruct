@@ -4,6 +4,7 @@ mod card;
 mod links;
 mod modulation;
 mod parameters;
+mod players;
 mod track;
 
 use std::collections::BTreeMap;
@@ -67,6 +68,7 @@ struct Chain<'a> {
     handle: &'a Handle,
     engine: &'a EngineApi,
     view: &'a View,
+    tick: f64,
     track: &'a Arc<Track>,
     slots: &'a [StripInfo],
     color: Color32,
@@ -202,6 +204,7 @@ impl Devices {
             handle,
             engine,
             view,
+            tick: handle.clock().1,
             track,
             slots: &slots,
             color: tokens::TRACKS[usize::from(track.color) % tokens::TRACKS.len()].1,
@@ -210,7 +213,7 @@ impl Devices {
         let devices = devices::chain(project, strip, &engine.registry);
         ui.horizontal_wrapped(|ui| {
             let first_row = ui.cursor().top();
-            super::tabs(ui, selection, view, track, handle.clock().1);
+            super::tabs(ui, selection, view, track, chain.tick);
             ui.label(RichText::new(&track.name).strong());
             let count = match devices.len() {
                 0 => "no devices".to_owned(),
@@ -440,6 +443,7 @@ mod tests {
             .map(|id| Insert {
                 id: InsertId(id),
                 allocation: Default::default(),
+                knob_players: Default::default(),
                 plugin: "clap:delay".into(),
                 params: Default::default(),
                 midi_effect: false,

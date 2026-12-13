@@ -2,7 +2,7 @@
 //! tracks (after their fader) to buses; and clips' automation of plugin
 //! parameters.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, sync::Arc, time::Instant};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -36,6 +36,32 @@ impl std::fmt::Display for BusId {
     }
 }
 
+/// The last agent to change each knob. Lives with the device in Undo
+/// snapshots, so another plugin at the same slot starts unmarked.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct KnobPlayers(BTreeMap<u32, (Arc<str>, Instant)>);
+
+// Like the allocation, a window annotation is outside project equality.
+impl PartialEq for KnobPlayers {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl KnobPlayers {
+    pub(crate) fn get(&self, id: u32) -> Option<(&str, Instant)> {
+        self.0.get(&id).map(|(name, at)| (name.as_ref(), *at))
+    }
+
+    pub(crate) fn record(&mut self, id: u32, player: Option<(&str, Instant)>) {
+        if let Some((name, at)) = player {
+            self.0.insert(id, (name.into(), at));
+        } else {
+            self.0.remove(&id);
+        }
+    }
+}
+
 /// An effect plugin in a chain.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Insert {
@@ -47,6 +73,8 @@ pub struct Insert {
     /// keeps structural equality independent of the runtime plugin instance.
     #[serde(skip)]
     pub(crate) allocation: Arc<()>,
+    #[serde(skip)]
+    pub(crate) knob_players: KnobPlayers,
     /// A key from the plugin registry, `<format>:<id>`.
     pub plugin: String,
     /// Explicit values in plugin units, by the plugin's parameter id.

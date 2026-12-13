@@ -215,7 +215,7 @@ impl Gallery {
                     colour,
                     kit::KnobFace {
                         readout: Some(&cutoff),
-                        upcoming: self.preview,
+                        agent_ring: self.preview,
                         ..Default::default()
                     },
                 );

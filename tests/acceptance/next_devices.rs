@@ -9,6 +9,62 @@ const DELAY: &str = "clap:kapellmeister.test.delay";
 const PLAIN: &str = "clap:kapellmeister.test.plain";
 
 #[test]
+#[ignore = "drives the window on a virtual display: scripts/acceptance.sh"]
+fn ci_next_parameter_player() {
+    let app = App::start(Opts {
+        script: Some(json!({ "producer": [
+            { "calls": [
+                ["set_param", {"track":0,"plugin":SINE,"id":1,"value":0.25}],
+            ] },
+            { "text": "Bass gain lowered." }
+        ] })),
+        ..Opts::default()
+    });
+    submit(
+        &app,
+        json!([
+            {"cmd":"add_track","name":"Bass"},
+            {"cmd":"set_instrument","track":0,"plugin":SINE}
+        ]),
+    );
+    app.click(&app.by_id("track.0.select"));
+    let gain = "device.0.param.1";
+    let before = app.by_id(gain);
+    assert_eq!(before.name(), Some("gain"));
+    crate::producer::ask_next(&app, "turn the bass down");
+    let agent_gain = |a: &App| project(a)["tracks"][0]["instrument"]["params"]["1"].as_f64();
+    app.until("the Producer's edit lands", 10.0, |a| {
+        (agent_gain(a) == Some(0.25)).then_some(())
+    });
+    let check = |marked| {
+        app.hover(&app.by_id(gain));
+        app.until("the gain tooltip describes the last edit", 5.0, |a| {
+            a.tree()
+                .nodes
+                .iter()
+                .any(|n| {
+                    n.name().is_some_and(|s| {
+                        s.starts_with("gain · ") && s.contains("Producer changed gain") == marked
+                    })
+                })
+                .then_some(())
+        });
+    };
+    check(true);
+    app.shot("parameter-player");
+    app.drag(&app.by_id(gain), 0.0, -20.0);
+    app.until("the manual gain change lands", 5.0, |a| {
+        (agent_gain(a)? > 0.25).then_some(())
+    });
+    check(false);
+    app.key("ctrl+z");
+    app.until("Undo restores the Producer's gain", 5.0, |a| {
+        (agent_gain(a) == Some(0.25)).then_some(())
+    });
+    check(true);
+}
+
+#[test]
 #[ignore = "drives Browser drops into Scenes on a virtual display"]
 fn ci_drop_between_scene_tracks() {
     let app = App::start(Opts::default());

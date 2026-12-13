@@ -177,6 +177,8 @@ pub struct Instrument {
     /// Undo snapshots retain this allocation. Project files store only plugin data.
     #[serde(skip)]
     allocation: Arc<()>,
+    #[serde(skip)]
+    pub(crate) knob_players: mixer::KnobPlayers,
     pub plugin: String,
     /// Explicit values in plugin units, keyed by the plugin's parameter ID.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -187,6 +189,7 @@ impl Instrument {
     pub fn new(plugin: String) -> Self {
         Self {
             allocation: Arc::default(),
+            knob_players: Default::default(),
             plugin,
             params: BTreeMap::new(),
         }
