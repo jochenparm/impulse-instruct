@@ -28,6 +28,8 @@ struct Ride {
     source: Arc<TimelineLane>,
     written: Arc<TimelineLane>,
     held: Option<(u64, f64)>,
+    // Sorted, disjoint ranges remain visible after a Touch release.
+    spans: Vec<(u32, u32)>,
 }
 
 impl LaneTarget {
@@ -86,6 +88,7 @@ impl AutomationPass {
                         source: line.clone(),
                         written: line.clone(),
                         held,
+                        spans: Vec::new(),
                     },
                 );
             }
@@ -201,10 +204,41 @@ impl AutomationPass {
             tick
         };
         let written = self.extend(ride, end);
+        let ranges = ride.held.map(|(from, _)| self.ranges(from, end));
         let ride = self.rides.get_mut(&key).unwrap();
         ride.written = written;
+        if let Some(ranges) = ranges {
+            for (lo, hi) in ranges {
+                if lo < hi {
+                    let left = ride.spans.partition_point(|&(_, b)| b < lo);
+                    let right = ride.spans.partition_point(|&(a, _)| a <= hi);
+                    let span = ride.spans[left..right]
+                        .iter()
+                        .fold((lo, hi), |(lo, hi), &(a, b)| (lo.min(a), hi.max(b)));
+                    ride.spans.splice(left..right, [span]);
+                }
+            }
+        }
         ride.held = value.map(|v| (tick, v));
         Ok(())
+    }
+
+    pub(crate) fn written_ticks(
+        &self,
+        track: TrackId,
+        target: LaneTarget,
+        end: u64,
+    ) -> impl Fn(u32) -> bool + '_ {
+        let ride = &self.rides[&(track, target)];
+        let active = ride
+            .held
+            .map(|(from, _)| self.ranges(from, end))
+            .unwrap_or_default();
+        move |tick| {
+            let at = ride.spans.partition_point(|&(_, hi)| hi <= tick);
+            ride.spans.get(at).is_some_and(|&(lo, _)| lo <= tick)
+                || active.iter().any(|&(lo, hi)| (lo..hi).contains(&tick))
+        }
     }
 
     pub(crate) fn preview(

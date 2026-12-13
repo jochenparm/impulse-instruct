@@ -263,7 +263,8 @@ pub(super) fn show(
                     rows.push((track.as_ref(), lane));
                 }
                 let name = ui.interact(
-                    head.with_max_y(head.bottom() - BUTTON_HEIGHT - SPACE_XS).with_max_x(head.right()-BUTTON_HEIGHT-SPACE_SM),
+                    head.with_max_y(head.bottom() - BUTTON_HEIGHT - SPACE_XS)
+                        .with_max_x(head.right() - BUTTON_HEIGHT - SPACE_SM),
                     ui.scope_id().with(("timeline.track", track.id)),
                     Sense::click(),
                 );

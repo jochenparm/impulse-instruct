@@ -1003,6 +1003,20 @@ mod writing {
         assert!(!empty.edited);
         let down = move_at(session, 280, ride(Some(1.5))).session;
         let up = move_at(down, 320, ride(None)).session;
+        {
+            let written =
+                up.perf
+                    .writing
+                    .as_ref()
+                    .unwrap()
+                    .written_ticks(TRACK, LaneTarget::Volume, 450);
+            for tick in 0..400 {
+                assert_eq!(
+                    written(tick),
+                    (100..120).contains(&tick) || (280..300).contains(&tick)
+                );
+            }
+        }
         let saved = move_at(up, 450, Command::Stop).session;
         let line = &saved.project.tracks[0].automation_lanes[0];
         for t in [100., 119., 280., 299.] {
