@@ -93,6 +93,36 @@ impl<'a> Block<'a> {
         )
     }
 
+    pub fn locate(&self, ui: &mut Ui, body: &Response, id: &str) -> Response {
+        let area = self.area;
+        let p = ui.painter_at(area);
+        let mut x = area.left() - area.height();
+        while x < area.right() {
+            p.line_segment(
+                [pos2(x, area.bottom()), pos2(x + area.height(), area.top())],
+                Stroke::new(STROKE_WIDTH, METER_HOT.gamma_multiply(0.35)),
+            );
+            x += SPACE_SM;
+        }
+        let button = Rect::from_center_size(area.center(), vec2(LAUNCH_WIDTH, BUTTON_HEIGHT))
+            .intersect(area);
+        let locate = ui
+            .interact(button, body.id.with("locate"), Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text("Missing recording · Locate the file");
+        named(&locate, &format!("{id}.locate"), "Locate missing recording");
+        let bg = if locate.hovered() { CONTROL } else { PANEL };
+        p.rect_filled(button, RADIUS_PILL, bg);
+        p.text(
+            button.center(),
+            Align2::CENTER_CENTER,
+            "Locate…",
+            FontId::proportional(BODY),
+            METER_HOT,
+        );
+        locate
+    }
+
     pub fn paint(&self, painter: &Painter, audio: &AudioClip, ink: Color32) {
         let area = self.area;
         let paint = painter.with_clip_rect(painter.clip_rect().intersect(area));
