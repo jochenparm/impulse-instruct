@@ -1878,6 +1878,55 @@ fn ci_audio_input_monitor() {
             .contains("Auto")
             .then_some(())
     });
+    let source = || app.get("/api/project").1["performance"]["arming"]["audio"]["0"].clone();
+    let original = source();
+    assert_eq!(original["channel"], 1);
+    let channel = "timeline.track.0.input.channel";
+    let change = |id: &str| {
+        let mut selected = original.clone();
+        selected["device"] = json!(id);
+        command(
+            &app,
+            json!({"cmd":"set_audio_input","track":0,"input":selected}),
+        );
+        app.until("paint incoming device", 5., |a| {
+            let tree = a.tree();
+            tree.find(id).map(|_| ())
+        });
+    };
+    app.drag_then(&app.by_id(channel), 36., 0., || {
+        assert_eq!(
+            source(),
+            original,
+            "dragging must not open intermediate channels"
+        );
+        change("replacement");
+    });
+    let stable = || {
+        let sent = app.tree().frame;
+        app.until("refreshed selection", 5., |a| {
+            (a.tree().frame > sent).then_some(())
+        });
+        assert_eq!(source()["channel"], 1, "stale channel edit");
+    };
+    stable();
+    click(channel);
+    app.key("ctrl+a");
+    app.type_text("5");
+    change("alsa:pulse");
+    app.key("Return");
+    stable();
+    app.drag(&app.by_id(channel), 24., 0.);
+    app.until("release commits the new channel", 5., |_| {
+        (source()["channel"].as_u64()? > 1).then_some(())
+    });
+    click(channel);
+    app.key("ctrl+a");
+    app.type_text("1");
+    app.key("Return");
+    app.until("channel one restored", 5., |_| {
+        (source() == original).then_some(())
+    });
     app.key("Escape");
     assert!(!app.has_microphone_stream());
     click("timeline.track.0.arm");

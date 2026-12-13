@@ -321,7 +321,7 @@ pub enum Request {
     TxChecked {
         tx: Transaction,
         epoch: u64,
-        matches: Box<dyn Fn(&Project) -> bool + Send>,
+        matches: Box<dyn Fn(&Session) -> bool + Send>,
         changed: &'static str,
         reply: Reply,
     },
@@ -1155,6 +1155,17 @@ impl Handle {
         changed: &'static str,
         matches: impl Fn(&Project) -> bool + Send + 'static,
     ) -> Receiver<Result<Done, Refusal>> {
+        self.submit_session_checked(epoch, tx, changed, move |s| matches(&s.project))
+    }
+
+    /// Recording choices can change without a new project revision.
+    pub(crate) fn submit_session_checked(
+        &self,
+        epoch: u64,
+        tx: Transaction,
+        changed: &'static str,
+        matches: impl Fn(&Session) -> bool + Send + 'static,
+    ) -> Receiver<Result<Done, Refusal>> {
         let (reply, outcome) = bounded(1);
         // A newer inspector view cannot retarget an edit from an older frame.
         if self.edit_epoch.is_some_and(|bound| bound != epoch) {
@@ -1547,7 +1558,7 @@ struct CommitOptions<'a> {
     gesture_start: ParameterStart,
     expect: Option<&'a [Created]>,
     from_tick: Option<u64>,
-    matches: Option<&'a dyn Fn(&Project) -> bool>,
+    matches: Option<&'a dyn Fn(&Session) -> bool>,
     /// Rebuild this control's command using the sounding snapshot's bus id.
     bus_mix: Option<(&'a Bus, BusMixEdit)>,
     stopped: Option<&'a AtomicBool>,
@@ -1580,7 +1591,7 @@ struct Queued {
 
 struct TargetGuard {
     changed: &'static str,
-    matches: Box<dyn Fn(&Project) -> bool + Send>,
+    matches: Box<dyn Fn(&Session) -> bool + Send>,
 }
 
 struct BarSwitch {
@@ -2168,7 +2179,7 @@ impl Conductor {
                 reply,
             } => {
                 if self.still_open(Some(epoch), &tx, Some(&reply)) {
-                    if !(matches)(&self.session.project) {
+                    if !(matches)(&self.session) {
                         let _ = reply.send(Err(Refusal::Invalid(changed.into())));
                     } else {
                         self.schedule(
@@ -2880,7 +2891,7 @@ impl Conductor {
                     stopped: stopped.as_deref(),
                     matches: guard
                         .as_ref()
-                        .map(|g| g.matches.as_ref() as &dyn Fn(&Project) -> bool),
+                        .map(|g| g.matches.as_ref() as &dyn Fn(&Session) -> bool),
                     ..Default::default()
                 },
             );
@@ -3054,7 +3065,7 @@ impl Conductor {
         }) = self.pending.pop_front()
         {
             if let Some(guard) = &guard
-                && !(guard.matches)(&self.session.project)
+                && !(guard.matches)(&self.session)
             {
                 if let Some(reply) = reply {
                     let _ = reply.send(Err(Refusal::Invalid(guard.changed.into())));
@@ -3068,7 +3079,7 @@ impl Conductor {
                     bar: target,
                     matches: guard
                         .as_ref()
-                        .map(|g| g.matches.as_ref() as &dyn Fn(&Project) -> bool),
+                        .map(|g| g.matches.as_ref() as &dyn Fn(&Session) -> bool),
                     expect: expect.as_deref(),
                     stopped: stopped.as_deref(),
                     tracks: Some(&mut tracks.into_inner()),
@@ -3296,7 +3307,7 @@ impl Conductor {
             reply,
             CommitOptions {
                 gesture_start,
-                matches: Some(&matches),
+                matches: Some(&|s| matches(&s.project)),
                 ..Default::default()
             },
         );
@@ -3378,7 +3389,7 @@ impl Conductor {
             if bar.is_none()
                 && session.perf.playing
                 && let Some(switch) = &mut self.before_bar
-                && matches.is_none_or(|accepts| accepts(&switch.before.project))
+                && matches.is_none_or(|accepts| accepts(&switch.before))
                 && let Some(replay_tx) = bus_mix
                     .map_or(Some(Cow::Borrowed(&tx)), |(target, edit)| {
                         edit.resolve(target, &switch.before.project).map(Cow::Owned)
@@ -3767,10 +3778,7 @@ impl Conductor {
                 ..
             } in &self.pending
             {
-                if guard
-                    .as_ref()
-                    .is_some_and(|g| !(g.matches)(&session.project))
-                {
+                if guard.as_ref().is_some_and(|g| !(g.matches)(&session)) {
                     continue;
                 }
                 let tracks = &mut tracks.borrow_mut();
