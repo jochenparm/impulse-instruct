@@ -523,15 +523,30 @@ fn add_sine_track(app: &App) -> u64 {
 #[test]
 #[ignore = "requires the ALSA sequencer, a virtual display and private audio"]
 fn local_next_studio_learns_one_controller() {
-    let app = App::start(Opts::default());
-    let track = add_sine_track(&app);
+    let other = Keyboard::open();
     let keyboard = Keyboard::open();
+    let app = App::start(Opts {
+        midi_input: Some(keyboard.addr),
+        ..Opts::default()
+    });
+    let track = add_sine_track(&app);
     let (client, source) = app.until("test keyboard listed in the app", 10.0, |app| {
         let routes = app.get("/api/midi/routes").1;
         let client = i32::try_from(routes["client"].as_i64()?).ok()?;
         let source = routes["ports"].as_array()?.iter().find(|port| {
             port["client"] == keyboard.addr.client && port["port"] == keyboard.addr.port
         })?;
+        // Check before starting Learn so even a broken input filter cannot
+        // subscribe the test process to an unrelated controller.
+        assert!(source["input"].as_bool()?);
+        assert!(
+            routes["ports"].as_array()?.iter().all(|port| {
+                port["input"] != true
+                    || (port["client"] == keyboard.addr.client
+                        && port["port"] == keyboard.addr.port)
+            }),
+            "another MIDI input is visible to Learn"
+        );
         Some((client, source["name"].as_str()?.to_owned()))
     });
     let click = |id: &str| app.click(&app.by_id(id));
@@ -547,6 +562,7 @@ fn local_next_studio_learns_one_controller() {
     let dest = app.until("learning subscribed to our keyboard", 5.0, |_| {
         keyboard.subscriber(client)
     });
+    assert!(other.subscriber(client).is_none());
     click("studio.learn.cancel");
     app.by_id("studio.learn.start");
 
@@ -575,7 +591,17 @@ fn local_next_studio_learns_one_controller() {
 
     click("studio.learn.start");
     app.by_id("studio.learn.cancel");
+    // This addresses only our app and bypasses subscriptions. A stray
+    // controller must not win the first CC, even if addressed directly.
+    other.control_to(dest, 1, 21, 33);
     send(6, 74, 90);
+    let monitor = app.get("/api/midi/monitor?since=0").1;
+    assert!(
+        monitor.as_array().unwrap().iter().all(|e| {
+            e["dir"] != "in" || e["client"] != other.addr.client || e["port"] != other.addr.port
+        }),
+        "addressed traffic leaked from an unrelated controller"
+    );
     let bindings = app.until("the controller bound to the project", 5.0, |_| {
         project()["bindings"]
             .as_array()

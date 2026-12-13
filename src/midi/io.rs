@@ -7,9 +7,9 @@
 mod track_controls;
 mod worker;
 
-pub use worker::spawn;
 #[cfg(test)]
 pub(crate) use worker::spawn_with_ports;
+pub use worker::{spawn, spawn_with_input};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
