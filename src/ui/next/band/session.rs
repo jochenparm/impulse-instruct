@@ -17,6 +17,37 @@ pub(in crate::ui::next) struct JamCard {
     pub(in crate::ui::next) sections: Option<Sections>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::ui::next) enum Delivery {
+    Draft,
+    Owed,
+    Ready,
+    NoPart,
+}
+
+impl JamCard {
+    pub(in crate::ui::next) fn delivery(
+        &self,
+        player: &str,
+        draft: bool,
+        prepared: bool,
+    ) -> Delivery {
+        if draft {
+            Delivery::Draft
+        } else if self
+            .sections
+            .as_ref()
+            .is_some_and(|s| s.owed.iter().any(|name| name == player))
+        {
+            Delivery::Owed
+        } else if prepared {
+            Delivery::Ready
+        } else {
+            Delivery::NoPart
+        }
+    }
+}
+
 impl From<&agent::Status> for JamCard {
     fn from(s: &agent::Status) -> Self {
         Self {

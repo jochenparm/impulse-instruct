@@ -1,12 +1,17 @@
 //! Full-width performance view of the conductor clock and the band leader's published state.
 
+use std::sync::Arc;
+
 use egui::{
     Align, Color32, Direction, Frame, Layout, Rect, RichText, Sense, Stroke, Ui, pos2, vec2,
 };
 
 use super::{
     Workspace,
-    band::{self, session::JamCard},
+    band::{
+        self,
+        session::{Delivery, JamCard},
+    },
     kit, style, tokens as t,
 };
 use crate::{
@@ -14,13 +19,25 @@ use crate::{
     command::Author,
     conductor::View,
     engine::supervisor::{Level, ListenPoint},
-    model::{Clip, Project, Scene, SceneId, Track},
+    model::{Clip, Project, Scene, SceneId, Track, TrackId},
     ui::probe,
 };
 
+struct Member {
+    name: String,
+    activity: Activity,
+    draft: Vec<(TrackId, Arc<Clip>)>,
+}
+
+struct Part<'a> {
+    track: &'a Track,
+    clip: &'a Clip,
+    draft: bool,
+}
+
 struct Stage<'a> {
     band: JamCard,
-    agents: Vec<(String, Activity)>,
+    agents: Vec<Member>,
     view: &'a View,
     project: &'a Project,
     tick: u64,
@@ -35,9 +52,10 @@ pub(super) fn show(ui: &mut Ui, workspace: &Workspace, view: &View) {
     let (band, agents) = workspace.agent.status(|s| {
         let agents = std::iter::once(PRODUCER.to_owned())
             .chain(s.players.iter().filter(|name| *name != PRODUCER).cloned())
-            .map(|name| {
-                let activity = s.activity(&name);
-                (name, activity)
+            .map(|name| Member {
+                activity: s.activity(&name),
+                draft: s.draft(&name, view, project),
+                name,
             })
             .collect();
         (JamCard::from(s), agents)
@@ -129,9 +147,9 @@ pub(super) fn show(ui: &mut Ui, workspace: &Workspace, view: &View) {
                     .clamp(t::STAGE_CARD_SHORT, t::STAGE_CARD_TALL);
                 for row in stage.agents.chunks(across) {
                     ui.columns(across, |cols| {
-                        for ((name, activity), ui) in row.iter().zip(cols) {
-                            ui.push_id(name, |ui| {
-                                stage.card(ui, workspace, name, *activity, card_height, warmth)
+                        for (member, ui) in row.iter().zip(cols) {
+                            ui.push_id(&member.name, |ui| {
+                                stage.card(ui, workspace, member, card_height, warmth)
                             });
                         }
                     });
@@ -359,21 +377,6 @@ impl Stage<'_> {
             .map(AsRef::as_ref)
     }
 
-    fn delivery(&self, name: &str, prepared: bool) -> &'static str {
-        if self
-            .band
-            .sections
-            .as_ref()
-            .is_some_and(|s| s.owed.iter().any(|who| who == name))
-        {
-            "owes a part"
-        } else if prepared {
-            "ready"
-        } else {
-            "no part"
-        }
-    }
-
     fn ribbon(&self, ui: &mut Ui, height: f32) {
         let scenes = &self.project.scenes;
         let next = self.next_scene();
@@ -542,15 +545,9 @@ impl Stage<'_> {
         );
     }
 
-    fn card(
-        &self,
-        ui: &mut Ui,
-        workspace: &Workspace,
-        name: &str,
-        activity: Activity,
-        height: f32,
-        warmth: f32,
-    ) {
+    fn card(&self, ui: &mut Ui, workspace: &Workspace, member: &Member, height: f32, warmth: f32) {
+        let name = member.name.as_str();
+        let activity = member.activity;
         let busy = activity != Activity::Idle;
         let frame = style::panel()
             .fill(t::RAISED.lerp_to_gamma(t::HEAT, warmth * t::STAGE_CARD_TINT))
@@ -605,9 +602,21 @@ impl Stage<'_> {
             let next = self.next_scene();
             let parts: Vec<_> = tracks
                 .iter()
-                .filter_map(|&track| self.next_clip(track).map(|clip| (track, clip)))
+                .filter_map(|&track| {
+                    let draft = member.draft.iter().find(|(id, _)| *id == track.id);
+                    let clip = draft
+                        .map(|(_, clip)| clip.as_ref())
+                        .or_else(|| self.next_clip(track))?;
+                    Some(Part {
+                        track,
+                        clip,
+                        draft: draft.is_some(),
+                    })
+                })
                 .collect();
-            let delivery = self.delivery(name, !parts.is_empty());
+            let delivery = self
+                .band
+                .delivery(name, !member.draft.is_empty(), !parts.is_empty());
             let scene = scene_name(next, "the next part");
             let work = match activity {
                 Activity::Answering => "Answering".to_owned(),
@@ -618,9 +627,10 @@ impl Stage<'_> {
                 Activity::Idle if name == PRODUCER && next.is_some() => format!("{scene} is next"),
                 Activity::Idle if name == PRODUCER => "Leading the band".to_owned(),
                 Activity::Idle if next.is_some() => match delivery {
-                    "ready" => format!("{scene} is ready"),
-                    "owes a part" => format!("Owes {scene}"),
-                    _ => format!("No part in {scene}"),
+                    Delivery::Ready => format!("{scene} is ready"),
+                    Delivery::Owed => format!("Owes {scene}"),
+                    Delivery::Draft => format!("Writing {scene}"),
+                    Delivery::NoPart => format!("No part in {scene}"),
                 },
                 Activity::Idle if self.playing => "Playing".to_owned(),
                 Activity::Idle => "Idle".to_owned(),
@@ -631,16 +641,19 @@ impl Stage<'_> {
                 if name != PRODUCER
                     && let Some(scene) = next
                 {
-                    let state = delivery;
-                    let icon = match state {
-                        "ready" => kit::icon::Icon::Ready,
-                        "owes a part" => kit::icon::Icon::Waiting,
-                        _ => kit::icon::Icon::More,
+                    use kit::icon::Icon;
+                    let (status, icon) = match delivery {
+                        Delivery::Draft => ("draft", Icon::Draw),
+                        Delivery::Ready => ("ready", Icon::Ready),
+                        Delivery::Owed => ("owes a part", Icon::Waiting),
+                        Delivery::NoPart => ("no part", Icon::More),
                     };
-                    if state != "ready" {
-                        ink = t::TEXT_MUTED;
-                    }
-                    let status = format!("{} · {state}", scene.name);
+                    ink = match delivery {
+                        Delivery::Draft => t::AGENT,
+                        Delivery::Ready => t::TEXT,
+                        _ => t::TEXT_MUTED,
+                    };
+                    let status = format!("{} · {status}", scene.name);
                     let badge = ui
                         .label(icon.text().color(ink))
                         .accessible_name(&status)
@@ -673,7 +686,7 @@ impl Stage<'_> {
             if name == PRODUCER {
                 self.ribbon(ui, preview);
             } else {
-                self.player_part(ui, name, &tracks, parts, preview);
+                self.player_part(ui, name, &tracks, parts, delivery, preview);
             }
             if change {
                 band::history::last_change(ui, &workspace.handle, self.view, name, "stage");
@@ -729,20 +742,21 @@ impl Stage<'_> {
         ui: &mut Ui,
         name: &str,
         tracks: &[&'a Track],
-        mut parts: Vec<(&'a Track, &'a Clip)>,
+        mut parts: Vec<Part<'a>>,
+        delivery: Delivery,
         height: f32,
     ) {
-        let owed = self
-            .band
-            .sections
-            .as_ref()
-            .is_some_and(|s| s.owed.iter().any(|who| who == name));
+        let owed = matches!(delivery, Delivery::Draft | Delivery::Owed);
         let prepared = !parts.is_empty();
         if !prepared && !owed {
             parts.extend(tracks.iter().filter_map(|&track| {
                 let id = self.view.active_at(track.id, self.tick)?.clip;
                 let clip = track.clips.iter().find(|c| c.id == id)?;
-                Some((track, clip.as_ref()))
+                Some(Part {
+                    track,
+                    clip,
+                    draft: false,
+                })
             }));
         }
         Frame::new()
@@ -757,7 +771,9 @@ impl Stage<'_> {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().interact_size.y = t::SPACE_LG;
                     ui.label(
-                        RichText::new(if prepared {
+                        RichText::new(if delivery == Delivery::Draft {
+                            "Draft"
+                        } else if prepared {
                             "Next part"
                         } else if owed {
                             "Waiting for part"
@@ -873,7 +889,7 @@ fn track_color(track: &Track) -> Color32 {
 }
 
 /// Miniature piano rolls use the clip's actual timing and pitch, with one lane per track.
-fn notes(ui: &mut Ui, parts: &[(&Track, &Clip)], height: f32) {
+fn notes(ui: &mut Ui, parts: &[Part<'_>], height: f32) {
     if parts.is_empty() {
         ui.allocate_ui_with_layout(
             vec2(ui.available_width(), height),
@@ -885,7 +901,7 @@ fn notes(ui: &mut Ui, parts: &[(&Track, &Clip)], height: f32) {
         return;
     }
     let lane = height / parts.len() as f32;
-    for &(track, clip) in parts {
+    for &Part { track, clip, draft } in parts {
         let label = ui.add(
             egui::Label::new(RichText::new(&clip.name).color(track_color(track)).small())
                 .truncate(),
@@ -903,14 +919,33 @@ fn notes(ui: &mut Ui, parts: &[(&Track, &Clip)], height: f32) {
         let max = clip.notes.iter().map(|n| n.pitch).max().unwrap_or(min);
         let step = rect.height() / (f32::from(max - min) + 2.0);
         let half = step.clamp(t::SPACE_XS, t::SPACE_LG) * 0.5;
+        let x = |tick: u32| {
+            egui::lerp(
+                rect.x_range(),
+                (tick as f32 / clip.len.max(1) as f32).clamp(0.0, 1.0),
+            )
+        };
+        if draft {
+            let end = clip
+                .notes
+                .iter()
+                .map(|n| n.start.saturating_add(n.len))
+                .max()
+                .unwrap_or(0);
+            ui.painter().vline(
+                x(end),
+                rect.y_range(),
+                Stroke::new(t::STAGE_WORK_STROKE, t::AGENT),
+            );
+            probe::mark(
+                ui,
+                ("stage.draft", track.id),
+                format_args!("{} draft · {} notes", track.name, clip.notes.len()),
+                rect,
+            );
+        }
         for n in clip.notes.iter() {
             let pitch = f32::from(n.pitch - min + 1) / (f32::from(max - min) + 2.0);
-            let x = |tick: u32| {
-                egui::lerp(
-                    rect.x_range(),
-                    (tick as f32 / clip.len.max(1) as f32).clamp(0.0, 1.0),
-                )
-            };
             let x0 = x(n.start);
             let x1 = x(n.start.saturating_add(n.len))
                 .max(x0 + t::HAIRLINE)

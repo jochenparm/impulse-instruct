@@ -115,6 +115,7 @@ impl Band {
                     (
                         name,
                         s.activity(name),
+                        !s.draft(name, view, project).is_empty(),
                         last_line(s, name).map(str::to_owned),
                     )
                 })
@@ -165,7 +166,7 @@ impl Band {
                 if !self.hiring.error.is_empty() {
                     line(ui, "band.hire.error", &self.hiring.error);
                 }
-                for (name, activity, last) in &members {
+                for (name, activity, writing, last) in &members {
                     let name = *name;
                     let prefix = format!("band.agent.{name}");
                     ui.push_id(&prefix, |ui| {
@@ -212,18 +213,19 @@ impl Band {
                                 );
                             } else {
                                 tracks(ui, project, name, &prefix);
-                                if let Some((section, scene)) = jam
+                                if let Some(scene) = jam
                                     .sections
                                     .as_ref()
                                     .filter(|_| jam.running)
-                                    .and_then(|s| Some((s, project.scene(s.next?)?)))
+                                    .and_then(|s| project.scene(s.next?))
                                 {
-                                    let part = if section.owed.iter().any(|owed| owed == name) {
-                                        format!("Owes a part for {}", scene.name)
-                                    } else if jam::composed(project, scene.id, name) {
-                                        format!("Part ready for {}", scene.name)
-                                    } else {
-                                        format!("No part in {}", scene.name)
+                                    use session::Delivery;
+                                    let prepared = jam::composed(project, scene.id, name);
+                                    let part = match jam.delivery(name, *writing, prepared) {
+                                        Delivery::Draft => format!("Draft for {}", scene.name),
+                                        Delivery::Owed => format!("Owes a part for {}", scene.name),
+                                        Delivery::Ready => format!("Part ready for {}", scene.name),
+                                        Delivery::NoPart => format!("No part in {}", scene.name),
                                     };
                                     line(
                                         ui,
