@@ -15,6 +15,7 @@ use crate::model::{Clip, Insert, MAX_INSERTS, Note, Project, StripMix, Tempo, Tr
 /// Whether `project` keeps the rules; if not, the first one it breaks.
 pub fn check(project: &Project) -> Result<(), String> {
     ids(project)?;
+    project.checked_tree()?;
     tempo(&project.tempo)?;
     let mut last = 0;
     for change in &project.tempo_changes {
@@ -216,6 +217,7 @@ fn strip(mix: &StripMix, inserts: &[Insert], track: bool) -> Result<(), String> 
 }
 
 fn track(project: &Project, track: &Track) -> Result<(), String> {
+    track.check_kind()?;
     Track::check_color(track.color)?;
     strip(&track.mix, &track.inserts, true)?;
     if super::drum_map(&track.drums)? != track.drums {

@@ -16,7 +16,7 @@ use crate::model::routing::{Binding, Route};
 use crate::model::{
     Automation, Bus, Clip, ClipId, DrumName, Insert, InsertId, Instrument, LockTarget, LoopRegion,
     Marker, Master, MidiFile, MidiOut, Modulation, Performance, Placement, Project, Role, Scene,
-    Send, Song, StripMix, Tempo, TempoChange, Track, TrackId,
+    Send, Song, StripMix, Tempo, TempoChange, Track, TrackId, TrackKind,
 };
 
 /// The version of the folder's layout.  A newer one is refused, not guessed at.
@@ -84,6 +84,10 @@ struct ProjectDoc {
 #[derive(Serialize, Deserialize)]
 struct TrackDoc {
     id: TrackId,
+    #[serde(default)]
+    kind: TrackKind,
+    #[serde(default)]
+    parent: Option<TrackId>,
     name: String,
     #[serde(
         default = "crate::model::track_color::missing",
@@ -285,6 +289,12 @@ fn format_track(track: &Track) -> Result<Vec<u8>, String> {
     let mut out = String::from("{\n");
     let mut first = true;
     push_field(&mut out, &mut first, "id", &track.id)?;
+    if track.kind != TrackKind::Midi {
+        push_field(&mut out, &mut first, "kind", &track.kind)?;
+    }
+    if let Some(parent) = track.parent {
+        push_field(&mut out, &mut first, "parent", &parent)?;
+    }
     push_field(&mut out, &mut first, "name", &track.name)?;
     push_field(&mut out, &mut first, "color", &track.color)?;
     push_field(&mut out, &mut first, "role", &track.role)?;
@@ -592,6 +602,8 @@ pub(super) fn read_project(files: &Files) -> Result<Project, String> {
                     .collect();
                 Ok(Arc::new(Track {
                     id: doc.id,
+                    kind: doc.kind,
+                    parent: doc.parent,
                     allocation: Default::default(),
                     name: doc.name,
                     color: doc.color,
