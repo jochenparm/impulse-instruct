@@ -227,8 +227,19 @@ impl Panel {
             .drag
             .as_ref()
             .filter(|d| d.id == p.id && d.target.matches(device.place, bank));
+        let insert = match device.place {
+            Place::Instrument(_) => None,
+            Place::Insert(id) => Some(id),
+        };
+        let lane = crate::ui::next::writing::Control::new(
+            chain.handle,
+            chain.view,
+            chain.track,
+            crate::model::LaneTarget::Parameter { insert, id: p.id },
+        );
         let current = bank.current(p.id).unwrap_or(p.value);
-        let mut position = held.map_or_else(|| norm(p, current), |d| d.position);
+        let display = lane.as_ref().and_then(|l| l.value).unwrap_or(current);
+        let mut position = held.map_or_else(|| norm(p, display), |d| d.position);
         let before = held.map_or(current, |d| d.before);
         let modulator = device
             .modulators
@@ -259,7 +270,10 @@ impl Panel {
                 kit::parameter_knob(ui, &name, &p.name, &mut position, chain.color, caption)
             })
             .inner;
-        if response.changed() && (self.drag.is_none() || held.is_some()) {
+        let recorded = lane
+            .as_ref()
+            .is_some_and(|l| l.gesture(&response, plain_value(p, position)));
+        if !recorded && response.changed() && (self.drag.is_none() || held.is_some()) {
             let value = plain_value(p, position);
             let target = held
                 .map(|d| d.target.clone())
@@ -277,13 +291,7 @@ impl Panel {
                 });
             }
         }
-        let target = ParamTarget {
-            insert: match device.place {
-                Place::Instrument(_) => None,
-                Place::Insert(id) => Some(id),
-            },
-            id: p.id,
-        };
+        let target = ParamTarget { insert, id: p.id };
         let lock = LockTarget::Param {
             track: chain.track.id,
             id: p.id,

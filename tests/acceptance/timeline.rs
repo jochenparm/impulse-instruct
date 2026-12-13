@@ -1447,3 +1447,231 @@ fn ci_timeline_automation() {
         lines().as_array().is_some_and(|l| l.len() == 1)
     });
 }
+
+#[test]
+#[ignore = "write fader and pan automation together on a private display"]
+fn ci_timeline_write() {
+    let app = App::start(Opts {
+        no_audio: true,
+        private_midi: true,
+        ..Default::default()
+    });
+    app.fullscreen();
+    app.click(&app.by_id("view.timeline"));
+    command(&app, json!({"cmd":"add_track","name":"Lead"}));
+    for (target, mode, value) in [("volume", "touch", 1.), ("pan", "latch", 0.)] {
+        command(
+            &app,
+            json!({"cmd":"set_timeline_automation","track":0,
+            "target":{"kind":target},"mode":mode,"points":[{"tick":0,"value":value}]}),
+        );
+    }
+    command(
+        &app,
+        json!({"cmd":"set_loop_region","region":{"start":384,"end":15360}}),
+    );
+    command(&app, json!({"cmd":"set_loop_enabled","enabled":false}));
+    let project = || app.get("/api/project").1;
+    let track = || project()["project"]["tracks"][0].clone();
+    let before = track();
+    app.click(&app.by_id("timeline.track.0.automation"));
+    app.by_id("timeline.track.0.lane.pan.graph");
+    app.mixer();
+    let arm = "transport.arm_automation";
+    app.click(&app.by_id(arm));
+    app.until("automation is armed", 5., |a| {
+        (a.tree().by_id(arm)?.toggled == Some(true)).then_some(())
+    });
+    for (id, flag) in [
+        ("timeline.punch.in", "punch_in"),
+        ("timeline.punch.out", "punch_out"),
+    ] {
+        app.click(&app.by_id(id));
+        app.until(
+            "the armed automation pass follows the punch switches",
+            5.,
+            |a| {
+                (project()["performance"]["automation_arm"][flag] == true
+                    && a.tree().by_id(id)?.toggled == Some(true))
+                .then_some(())
+            },
+        );
+    }
+    app.click(&app.by_id("timeline.play"));
+    app.until("start a pass", 5., |_| {
+        (project()["performance"]["playing"] == true).then_some(())
+    });
+    app.drag_then(&app.by_id("mixer.track.0.gain"), 0., 24., || {
+        app.until("show the live fader gesture", 5., |a| {
+            let tree = a.tree();
+            (tree
+                .by_id("timeline.track.0.lane.volume.graph")?
+                .value
+                .as_deref()
+                == Some("Writing"))
+            .then_some(())
+        });
+        assert_eq!(
+            app.by_id("mixer.track.0.automation").name(),
+            Some("Volume · Touch")
+        );
+        app.shot("writing-volume");
+    });
+    app.until("Touch returns on release", 5., |a| {
+        (a.tree()
+            .by_id("timeline.track.0.lane.volume.graph")?
+            .value
+            .as_deref()
+            == Some("Touch"))
+        .then_some(())
+    });
+    app.drag(&app.by_id("mixer.track.0.pan"), 25., 0.);
+    app.until("Latch stays held after release", 5., |a| {
+        (a.tree()
+            .by_id("timeline.track.0.lane.pan.graph")?
+            .value
+            .as_deref()
+            == Some("Writing"))
+        .then_some(())
+    });
+    assert_eq!(track(), before);
+    app.click(&app.by_id("transport.stop"));
+    app.until("commit both lanes", 5., |_| {
+        let t = track();
+        let lines = t["automation_lanes"].as_array()?;
+        (lines.len() == 2
+            && lines
+                .iter()
+                .all(|l| l["points"].as_array().is_some_and(|p| p.len() > 1)))
+        .then_some(())
+    });
+    let recorded = track();
+    assert_eq!(recorded["mix"], before["mix"]);
+    let points = |i: usize| {
+        recorded["automation_lanes"][i]["points"]
+            .as_array()
+            .unwrap()
+    };
+    assert!(
+        points(0)
+            .iter()
+            .any(|p| p["value"].as_f64().unwrap() < 0.95)
+    );
+    assert_eq!(points(0).last().unwrap()["value"], 1.);
+    for pt in points(0) {
+        if pt["value"] != 1. {
+            assert!((384..15360).contains(&pt["tick"].as_u64().unwrap()));
+        }
+    }
+    assert!(
+        points(1)
+            .iter()
+            .any(|p| p["value"].as_f64().unwrap().abs() > 0.05)
+    );
+    app.key("ctrl+z");
+    app.until("restore both lanes in one Undo", 5., |_| {
+        (track() == before).then_some(())
+    });
+    app.key("ctrl+shift+z");
+    app.until("restore the pass", 5., |_| {
+        (track() == recorded).then_some(())
+    });
+}
+
+#[test]
+#[ignore = "write a live plugin parameter and a return level on a private display"]
+fn ci_timeline_write_controls() {
+    let app = App::start(Opts {
+        private_midi: true,
+        ..Default::default()
+    });
+    app.fullscreen();
+    let click = |id: &str| app.click(&app.by_id(id));
+    command(
+        &app,
+        json!({"cmds":[
+            {"cmd":"add_track","name":"Keys"},
+            {"cmd":"add_bus","name":"Plate"},
+            {"cmd":"set_send","track":0,"bus":1,"level":0.4},
+            {"cmd":"set_instrument","track":0,"plugin":crate::app::SINE},
+            {"cmd":"set_timeline_automation","track":0,"target":{"kind":"parameter","id":1},"mode":"touch","points":[{"tick":0,"value":0.5}]},
+            {"cmd":"set_timeline_automation","track":0,"target":{"kind":"send","bus":1},"mode":"read","points":[{"tick":0,"value":0.4}]}
+        ]}),
+    );
+    click("track.0.select");
+    app.by_id("device.0.param.1");
+    app.mixer();
+    let track = || app.get("/api/project").1["project"]["tracks"][0].clone();
+    let send = "mixer.track.0.send.1.level";
+    app.drag(&app.by_id(send), 0., -27.);
+    app.until(
+        "a manual adjustment turns off only the send lane",
+        5.,
+        |_| {
+            let t = track();
+            let lanes = t["automation_lanes"].as_array()?;
+            (lanes[0]["enabled"] == false
+                && lanes[1]["enabled"] == true
+                && t["sends"][0]["level"].as_f64()? > 0.4)
+                .then_some(())
+        },
+    );
+    command(
+        &app,
+        json!({"cmd":"set_timeline_automation","track":0,"target":{"kind":"send","bus":1},"enabled":true,"mode":"latch"}),
+    );
+    click("view.timeline");
+    app.by_id("timeline.track.0.automation");
+    if app.by_id("layout.panel.detail").toggled == Some(false) {
+        click("layout.panel.detail");
+    }
+    app.by_id("device.0.param.1");
+    let before = track();
+    click("transport.arm_automation");
+    app.until("arm for automation", 5., |a| {
+        (a.tree().by_id("transport.arm_automation")?.toggled == Some(true)).then_some(())
+    });
+    click("timeline.play");
+    click("timeline.track.0.automation");
+    let graph = "timeline.track.0.lane.instrument.1.graph";
+    app.until("a writable parameter lane", 5., |a| {
+        (a.tree().by_id(graph)?.value.as_deref() == Some("Touch")).then_some(())
+    });
+    app.drag_then(&app.by_id("device.0.param.1"), 0., -31., || {
+        app.until("record the instrument knob", 5., |a| {
+            (a.tree().by_id(graph)?.value.as_deref() == Some("Writing")).then_some(())
+        });
+    });
+    app.until("resume the parameter curve", 5., |a| {
+        (a.tree().by_id(graph)?.value.as_deref() == Some("Touch")).then_some(())
+    });
+    app.mixer();
+    let label = "mixer.track.0.automation";
+    app.drag(&app.by_id(send), 0., -25.);
+    app.until("hold the send after release", 5., |a| {
+        (a.tree().by_id(label)?.name()? == "Send · Latch").then_some(())
+    });
+    app.shot("writing-controls");
+    assert_eq!(track(), before);
+    click("transport.arm_automation");
+    app.until("disarm commits both lanes and keeps playing", 5., |a| {
+        let p = a.get("/api/project").1;
+        let t = &p["project"]["tracks"][0];
+        let lines = t["automation_lanes"].as_array()?;
+        (a.tree().by_id("transport.arm_automation")?.toggled == Some(false)
+            && p["performance"]["playing"] == true
+            && lines.iter().all(|l| {
+                l["points"]
+                    .as_array()
+                    .is_some_and(|pts| pts.iter().any(|pt| pt["value"].as_f64().unwrap() > 0.51))
+            }))
+        .then_some(())
+    });
+    assert_eq!(track()["sends"], before["sends"]);
+    assert_eq!(track()["instrument"], before["instrument"]);
+    click("transport.stop");
+    app.key("ctrl+z");
+    app.until("one Undo restores both automation lines", 5., |_| {
+        (track() == before).then_some(())
+    });
+}

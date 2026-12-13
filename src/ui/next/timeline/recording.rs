@@ -6,11 +6,18 @@ use kit::icon::Icon;
 impl Timeline {
     pub(in crate::ui::next) fn record_options(&self, view: &View) -> TimelineRecord {
         let region = view.session.project.loop_region.is_some();
-        let pass = view.session.perf.timeline_pass.as_ref();
+        let perf = &view.session.perf;
+        let (punch_in, punch_out) = if let Some(pass) = &perf.timeline_pass {
+            (pass.punch_in, pass.punch_out)
+        } else if let Some(arm) = perf.automation_arm {
+            (arm.punch_in, arm.punch_out)
+        } else {
+            (self.punch_in, self.punch_out)
+        };
         TimelineRecord {
             cursor: self.cursor,
-            punch_in: pass.map_or(region && self.punch_in, |p| p.punch_in),
-            punch_out: pass.map_or(region && self.punch_out, |p| p.punch_out),
+            punch_in: region && punch_in,
+            punch_out: region && punch_out,
         }
     }
 
@@ -52,13 +59,15 @@ impl Timeline {
                     move |p| p.loop_region == region && p.loop_disabled == disabled,
                 ));
             }
-            for (id, name, icon, flag, active) in [
+            for (id, name, icon, flag, active, punch_in, punch_out) in [
                 (
                     "timeline.punch.in",
                     "Punch in",
                     Icon::PunchIn,
                     &mut self.punch_in,
                     options.punch_in,
+                    !options.punch_in,
+                    options.punch_out,
                 ),
                 (
                     "timeline.punch.out",
@@ -66,11 +75,36 @@ impl Timeline {
                     Icon::PunchOut,
                     &mut self.punch_out,
                     options.punch_out,
+                    options.punch_in,
+                    !options.punch_out,
                 ),
             ] {
                 let button = kit::icon_button(ui, id, name, icon, active);
-                if kit::clicked_on(&button, (target, *flag)) {
-                    *flag = !*flag;
+                if kit::clicked_on(&button, (target, active, perf.automation_arm)) {
+                    *flag = !active;
+                    if perf.automation_arm.is_some() {
+                        let tx = Transaction {
+                            author: Author::User,
+                            at: At::Now,
+                            label: name.into(),
+                            cmds: vec![Command::ArmAutomation {
+                                armed: true,
+                                punch_in,
+                                punch_out,
+                            }],
+                        };
+                        let current = handle.clone();
+                        let arm = perf.automation_arm;
+                        self.changes.push(handle.submit_checked(
+                            view.epoch(),
+                            tx,
+                            "The automation arm or loop changed",
+                            move |p| {
+                                p.loop_region == region
+                                    && current.view().session.perf.automation_arm == arm
+                            },
+                        ));
+                    }
                 }
             }
         })

@@ -1,6 +1,7 @@
 //! The arrangement shares the conductor's clip ids with Scenes and the detail editor.
 mod arrange;
 mod automation;
+pub(super) use automation::mode_name;
 mod controls;
 mod geometry;
 mod header;
