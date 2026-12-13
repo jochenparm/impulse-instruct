@@ -244,6 +244,77 @@ async fn mcp(app: &Router, name: &str, args: Value) -> Value {
 }
 
 #[tokio::test]
+async fn mcp_history_cannot_interrupt_a_take_even_if_the_snapshot_was_already_loading() {
+    use super::journal_tests::tx_by;
+    use crate::conductor::{UNDO_DEPTH, history::Snapshot};
+    use crate::model::TrackId;
+    use crate::projects::journal::JournalEvent;
+
+    let (app, handle) = app();
+    let (writer, events) = crossbeam_channel::unbounded();
+    handle.attach_journal(writer);
+    tempo(&handle, 91.0);
+    let cold = handle.view();
+    let track = Command::AddTrack {
+        name: "Voice".into(),
+        role: None,
+    };
+    handle
+        .submit(tx_by(Author::User, "Voice", vec![track]))
+        .recv_timeout(WAIT)
+        .unwrap()
+        .unwrap();
+    for i in 0..=UNDO_DEPTH {
+        tempo(&handle, 100.0 + (i % 40) as f64);
+    }
+    handle.undo().recv_timeout(WAIT).unwrap().unwrap();
+    let before = handle.view();
+    let target = cold.current_step;
+    let recording = handle.clone();
+    let load = tokio::task::spawn_blocking(move || {
+        loop {
+            if let JournalEvent::LoadStep(id, done) = events.recv_timeout(WAIT).unwrap() {
+                assert_eq!(id, target);
+                let arm = Command::Record {
+                    track: Some(TrackId(0)),
+                };
+                recording
+                    .submit(tx_by(Author::User, "Record", vec![arm, Command::Play]))
+                    .recv_timeout(WAIT)
+                    .unwrap()
+                    .unwrap();
+                done(Ok(Snapshot::new(cold.session.project.clone(), vec![])));
+                break;
+            }
+        }
+    });
+    let loaded = mcp(&app, "goto_step", json!({"step":target})).await;
+    load.await.unwrap();
+    assert_eq!(loaded["isError"], true, "{loaded}");
+    for name in ["undo", "redo", "goto_step"] {
+        let args = if name == "goto_step" {
+            json!({"step":target})
+        } else {
+            json!({})
+        };
+        let result = mcp(&app, name, args).await;
+        assert!(
+            result["structuredContent"]["error"]
+                .as_str()
+                .unwrap()
+                .contains("record"),
+            "{result}"
+        );
+    }
+    let view = handle.view();
+    assert_eq!(view.current_step, before.current_step);
+    assert_eq!(view.session.project.rev, before.session.project.rev);
+    assert_eq!(view.session.perf.record, Some(TrackId(0)));
+    assert!(view.session.perf.playing);
+    handle.undo().recv_timeout(WAIT).unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn an_editor_error_warns_after_the_move_in_http_and_mcp() {
     let (app, handle) = app();
     tempo(&handle, 91.0);

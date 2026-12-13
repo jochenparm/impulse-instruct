@@ -197,16 +197,22 @@ impl Server {
                 };
                 return self
                     .2
-                    .undo_redo(&self.0, direction, body, super::history::WAIT)
+                    .undo_redo(&self.0, Author::Mcp, direction, body, super::history::WAIT)
                     .await
                     .map_err(|(_, why)| why);
             }
             "goto_step" => {
                 let body =
                     serde_json::from_value(Value::Object(args)).map_err(|e| e.to_string())?;
-                return super::history::go_to(&self.0, &self.2, body, super::history::WAIT)
-                    .await
-                    .map_err(|(_, why)| why);
+                return super::history::go_to(
+                    &self.0,
+                    &self.2,
+                    Author::Mcp,
+                    body,
+                    super::history::WAIT,
+                )
+                .await
+                .map_err(|(_, why)| why);
             }
             "get_log" => {
                 let since: Since =

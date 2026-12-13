@@ -249,7 +249,7 @@ impl Handle {
             if !current.journal.status().reopen_required {
                 return Ok(self.0.conductor.view().session.project.rev);
             }
-            self.wait_for_take()?;
+            self.wait_for_take(&author)?;
             let (view, _source) = self.capture(CaptureAt::Switch, lifecycle::WAIT)?;
             let rev = view.session.project.rev;
             let mut next = current;
@@ -274,7 +274,7 @@ impl Handle {
     pub fn duplicate(&self, name: &str, author: Author) -> Result<u64, String> {
         let _op = self.operation()?;
         valid_name(name)?;
-        self.wait_for_take()?;
+        self.wait_for_take(&author)?;
         let (view, mut source) = self.capture(CaptureAt::Switch, lifecycle::WAIT)?;
         let rev = view.session.project.rev;
         let stamp = source.as_ref().map(|s| (s.engine_instance, s.sequence));
@@ -413,12 +413,12 @@ impl Handle {
         })
     }
 
-    fn wait_for_take(&self) -> Result<(), String> {
+    fn wait_for_take(&self, author: &Author) -> Result<(), String> {
         let deadline = Instant::now() + Duration::from_secs(1);
         loop {
             let view = self.0.conductor.view();
-            if view.session.perf.playing && view.session.perf.record.is_some() {
-                return Err(RECORDING.into());
+            if let Some(why) = conductor::recording_conflict(&view.session, author) {
+                return Err(why.into());
             }
             if !self
                 .0
@@ -441,7 +441,7 @@ impl Handle {
         author: Author,
         prepare: impl FnOnce() -> Result<OpenFolder, String>,
     ) -> Result<u64, String> {
-        self.wait_for_take()?;
+        self.wait_for_take(&author)?;
         let (rev, _source) = self.persist(CaptureAt::Switch, None, lifecycle::WAIT)?;
         let next = prepare()?;
         self.install(&next, author, Some(rev))
