@@ -51,10 +51,26 @@ pub(in crate::ui::next) fn double_click(
 pub(in crate::ui::next) enum Destination {
     Unassigned,
     Slot(SceneId),
+    NewScene,
     Bar(u32),
 }
 
+pub(in crate::ui::next) fn new_scene(project: &Project) -> Command {
+    Command::AddScene {
+        name: format!("Scene {}", project.scenes.len() + 1),
+    }
+}
+
 impl Destination {
+    pub(in crate::ui::next) fn scene(self, project: &Project) -> Option<SceneId> {
+        match self {
+            Self::Slot(id) => Some(id),
+            // The clip and its row allocate consecutive IDs in one transaction.
+            Self::NewScene => Some(SceneId(project.next_id + 1)),
+            Self::Bar(_) | Self::Unassigned => None,
+        }
+    }
+
     pub(in crate::ui::next) fn transaction(self, project: &Project, track: TrackId) -> Transaction {
         let clip = ClipId(project.next_id);
         let mut cmds = vec![Command::AddClip {
@@ -64,26 +80,27 @@ impl Destination {
             notes: None,
             launch: Some(false),
         }];
-        match self {
-            Destination::Unassigned => {}
-            Destination::Slot(scene) => cmds.push(Command::SetSceneClip {
+        if let Some(scene) = self.scene(project) {
+            if matches!(self, Self::NewScene) {
+                cmds.push(new_scene(project));
+            }
+            cmds.push(Command::SetSceneClip {
                 scene,
                 track,
                 clip: Some(clip),
-            }),
-            Destination::Bar(start) => {
-                let meter = project.meter();
-                let len = meter.ticks_per_bar(meter.bar_of(start.into())) as u32;
-                if len != project.tempo.bar_ticks() {
-                    cmds.push(Command::SetClipLength { clip, len });
-                }
-                cmds.push(Command::PlaceClip {
-                    clip,
-                    start,
-                    len,
-                    offset: None,
-                });
+            });
+        } else if let Self::Bar(start) = self {
+            let meter = project.meter();
+            let len = meter.ticks_per_bar(meter.bar_of(start.into())) as u32;
+            if len != project.tempo.bar_ticks() {
+                cmds.push(Command::SetClipLength { clip, len });
             }
+            cmds.push(Command::PlaceClip {
+                clip,
+                start,
+                len,
+                offset: None,
+            });
         }
         Transaction {
             label: "Add clip".into(),
@@ -115,7 +132,7 @@ pub(in crate::ui::next) fn submit(
                         now.scene(id).is_some_and(|s| !s.clips.contains_key(&track))
                     }
                     // PlaceClip checks for overlaps inside the transaction.
-                    Destination::Unassigned | Destination::Bar(_) => true,
+                    Destination::Unassigned | Destination::NewScene | Destination::Bar(_) => true,
                 }
         },
     )
