@@ -134,10 +134,7 @@ impl DeviceProfile {
     ) -> Result<(), String> {
         // The review file is replaced atomically. Lock the stable chart across check and write.
         let file = profile_path(dir, id)?;
-        let chart = std::fs::File::open(&file).map_err(|e| format!("{}: {e}", file.display()))?;
-        chart
-            .try_lock()
-            .map_err(|e| format!("Cannot lock {} for review: {e}", file.display()))?;
+        let _lock = crate::paths::lock_file(&file)?;
         let mut current = self.check_current(dir, id)?;
         if let Some(name) = message {
             if !self

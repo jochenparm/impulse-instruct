@@ -32,14 +32,28 @@ pub fn km_host() -> PathBuf {
         .unwrap_or(beside)
 }
 
+pub(crate) struct SettingsLock(std::fs::File);
+
+impl Drop for SettingsLock {
+    fn drop(&mut self) {
+        // A fork can keep the open file description alive after this edit.
+        if let Err(why) = self.0.unlock() {
+            log::warn!("Could not release settings lock: {why}");
+        }
+    }
+}
+
+pub(crate) fn lock_file(path: &Path) -> Result<SettingsLock, String> {
+    let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    file.try_lock()
+        .map_err(|e| format!("Could not lock {}: {e}", path.display()))?;
+    Ok(SettingsLock(file))
+}
+
 /// Serialize preference edits across windows. The directory survives atomic file replacement.
-pub(crate) fn lock_settings(dir: &Path) -> Result<std::fs::File, String> {
+pub(crate) fn lock_settings(dir: &Path) -> Result<SettingsLock, String> {
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    let directory = std::fs::File::open(dir).map_err(|e| e.to_string())?;
-    directory
-        .try_lock()
-        .map_err(|e| format!("Could not lock settings: {e}"))?;
-    Ok(directory)
+    lock_file(dir)
 }
 
 /// Publish the complete file atomically. An existing destination is preserved unless replacement is requested.
@@ -64,4 +78,16 @@ pub(crate) fn write_file(path: &Path, bytes: &[u8], replace: bool) -> std::io::R
         let _ = std::fs::remove_file(temp);
     }
     result
+}
+
+#[test]
+fn settings_unlock_even_if_a_child_inherited_the_file() {
+    let dir = std::env::temp_dir().join(format!("km-settings-lock-{}", std::process::id()));
+    let lock = lock_settings(&dir).unwrap();
+    // Like fork, try_clone keeps the same open file description alive.
+    let _inherited = lock.0.try_clone().unwrap();
+    assert!(lock_settings(&dir).is_err());
+    drop(lock);
+    lock_settings(&dir).unwrap();
+    std::fs::remove_dir(dir).unwrap();
 }

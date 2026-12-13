@@ -527,7 +527,7 @@ fn studio_folders_scan_each_plugin_once_and_preserve_unreadable_preferences() {
     held.try_lock().unwrap();
     assert!(edit_folder(&dir, &plugin_dir, false).is_err());
     assert_eq!(extra_folders(&dir).unwrap(), extra);
-    drop(held);
+    held.unlock().unwrap();
     edit_folder(&dir, &plugin_dir, false).unwrap();
     assert!(extra_folders(&dir).unwrap().is_empty());
     let file = dir.join(FOLDERS_FILE);
