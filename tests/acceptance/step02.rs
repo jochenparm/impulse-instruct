@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use serde_json::Value;
 
 use crate::app::{App, Opts, PluginWindow, Signal};
+use crate::step01_surge::{a4_clip, heard};
 
 /// Surge XT's editor at the size it was calibrated at, the same in all
 /// three formats, and the Global Volume slider's handle in it.
@@ -97,10 +98,10 @@ pub fn until_running(app: &App, instrument: &str) {
     });
 }
 
-/// The first track's instrument parameter `name`: its id and value, live.
+/// The first track's live parameter, once the plugin has reported its value.
 fn live(app: &App, name: &str) -> Option<(u64, f64)> {
-    let (id, value, _) = live_and_assumed(app, name)?;
-    Some((id, value))
+    let (id, value, assumed) = live_and_assumed(app, name)?;
+    (!assumed).then_some((id, value))
 }
 
 /// Also whether that value is only the default the plugin declares.
@@ -122,18 +123,17 @@ pub fn held(app: &App) -> Value {
     view["project"]["tracks"][0]["instrument"]["params"].clone()
 }
 
-/// The drag in `win` from `from` by `by` moves parameter `name`: one log
-/// entry; Ctrl+Z takes it back to where it was, in
-/// the project and in the plugin, and Ctrl+Shift+Z brings the drag back.
-/// A start the host only assumed (an LV2 property the plugin never
-/// reported) is never written: undo then leaves the plugin as it is. Its
-/// value before the drag, if known, and after.
+/// One drag makes one entry. Undo and Redo must agree in the project and the plugin.
+/// Surge XT can restore a sound without reporting its LV2 volume. In that
+/// case compare the sound itself and keep the original override absent.
+/// Returns the value before the drag, if known, and after.
 fn one_undo_step(
     app: &App,
     win: &PluginWindow,
     from: (i32, i32),
     by: (i32, i32),
     name: &str,
+    initial_level: Option<f32>,
 ) -> (Option<f64>, f64) {
     let (id, before, assumed) = app.until(&format!("the parameter {name:?}"), 10.0, |a| {
         live_and_assumed(a, name)
@@ -153,10 +153,18 @@ fn one_undo_step(
         .as_f64()
         .expect("the dragged value in the project");
     assert_eq!(set.as_object().map(|p| p.len()), Some(1), "{set}");
-    assert!(!same(value, before), "the drag moved nothing");
     app.until("the plugin to have the dragged value", 10.0, |a| {
         same(live(a, name)?.1, value).then_some(())
     });
+    let levels = if assumed {
+        let full = initial_level.expect("a reference note for the unreported volume");
+        let lowered = heard(app, "after-drag");
+        assert!(lowered < full * 0.8, "volume went from {full} to {lowered}");
+        Some((full, lowered))
+    } else {
+        assert!(!same(value, before), "the drag moved nothing");
+        None
+    };
 
     app.key("ctrl+z");
     let undo = format!("undo {label}");
@@ -164,14 +172,13 @@ fn one_undo_step(
         (labels_since(a, rev) == [label.as_str(), undo.as_str()]).then_some(())
     });
     let key = id.to_string();
-    if assumed {
+    if let Some((full, _)) = levels {
         assert!(
             held(app)[&key].is_null(),
             "undo wrote a value: {}",
             held(app)
         );
-        let (_, now) = live(app, name).expect("the parameter");
-        assert!(same(now, value), "undo set {now}, the drag left {value}");
+        check_level(app, "undo", full);
     } else {
         app.until("the drag undone in the project", 10.0, |a| {
             same(held(a)[&key].as_f64()?, before).then_some(())
@@ -188,7 +195,18 @@ fn one_undo_step(
     app.until("the drag redone in the plugin", 10.0, |a| {
         same(live(a, name)?.1, value).then_some(())
     });
+    if let Some((_, lowered)) = levels {
+        check_level(app, "redo", lowered);
+    }
     ((!assumed).then_some(before), value)
+}
+
+fn check_level(app: &App, step: &str, expected: f32) {
+    let level = heard(app, step);
+    assert!(
+        (level / expected - 1.0).abs() < 0.1,
+        "{step} played at level {level}, expected {expected}"
+    );
 }
 
 #[test]
@@ -205,7 +223,7 @@ fn ci_02_plugin_window() {
     app.shot("editor-open");
 
     // Its width is a slider for gain: from x 4 to 192 of 256 is 0.75.
-    let gain = one_undo_step(&app, &win, (4, 32), (188, 0), "gain");
+    let gain = one_undo_step(&app, &win, (4, 32), (188, 0), "gain", None);
     assert_eq!(gain, (Some(0.5), 0.75));
     // Redone, the editor shows gain 0.75 again: x 150 is on the bar.
     app.raise(&win);
@@ -254,7 +272,14 @@ fn surge_window(bundle: &str, shot: &str) {
         ..Opts::default()
     });
     add_track(&app);
+    // Keep instrument installation as the last edit before the drag. Record
+    // the reference before opening the editor so playback cannot obscure it.
+    let lv2 = bundle.ends_with(".lv2");
+    if lv2 {
+        a4_clip(&app);
+    }
     load_instrument(&app, "Surge XT");
+    let initial_level = lv2.then(|| heard(&app, "before-drag"));
     open_editor(&app);
     let win = app.plugin_window("Track 1: Surge XT");
     assert_eq!(
@@ -263,7 +288,14 @@ fn surge_window(bundle: &str, shot: &str) {
     );
     surge_drawn(&app, &win);
     app.shot_of(&win, shot);
-    let (before, after) = one_undo_step(&app, &win, GLOBAL_VOLUME, (-60, 0), "Global Volume");
+    let (before, after) = one_undo_step(
+        &app,
+        &win,
+        GLOBAL_VOLUME,
+        (-60, 0),
+        "Global Volume",
+        initial_level,
+    );
     if let Some(before) = before {
         assert!(
             after < before,
