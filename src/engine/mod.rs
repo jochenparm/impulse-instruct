@@ -15,6 +15,7 @@
 mod automation;
 pub mod bounce;
 pub mod device;
+pub mod input;
 pub mod listen;
 pub mod meter;
 pub mod metronome;
@@ -134,6 +135,7 @@ pub struct Engine {
     /// What the browser plays, after the master and before the limiter.
     preview: Option<preview::Player>,
     click: Option<metronome::Player>,
+    inputs: Option<input::Player>,
 }
 
 impl Engine {
@@ -172,7 +174,13 @@ impl Engine {
             midi,
             preview: None,
             click: None,
+            inputs: None,
         }
+    }
+
+    pub fn with_inputs(mut self, handle: crate::conductor::Handle) -> Self {
+        self.inputs = Some(input::start(handle, self.sample_rate as u32));
+        self
     }
 
     /// The engine's rings, for the clock to take over when no device plays.
@@ -416,6 +424,9 @@ impl Engine {
                 }
             },
         );
+        if let Some(inputs) = &mut self.inputs {
+            inputs.mix(plan, epoch, frames);
+        }
         if was_playing && !self.state.playing {
             self.shared
                 .clock

@@ -41,7 +41,7 @@ pub const FRAMES: std::ops::RangeInclusive<u32> = 16..=2048;
 const BURST: Duration = Duration::from_secs(1);
 /// How long the audio system may take to describe a device (PipeWire can
 /// hang here when it is unwell).
-const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+pub(super) const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const SETTINGS_FILE: &str = "settings.json";
 
 /// The audio part of `~/.kapellmeister/settings.json`.
@@ -420,7 +420,7 @@ fn probe<T: Send + 'static, E: std::fmt::Display + Send + 'static>(
 
 /// [`BufferSize::Fixed`] `frames` if `offered` allows it, else the
 /// device's own.
-fn buffer_size(name: &str, offered: &SupportedBufferSize, frames: u32) -> BufferSize {
+pub(super) fn buffer_size(name: &str, offered: &SupportedBufferSize, frames: u32) -> BufferSize {
     match offered {
         SupportedBufferSize::Range { min, max } if !(*min..=*max).contains(&frames) => {
             log::warn!("audio: {name} takes {min}..={max} frames, not {frames}");
