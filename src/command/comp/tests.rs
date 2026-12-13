@@ -168,6 +168,117 @@ fn multi() -> Session {
     .0
 }
 
+fn hear(take: Option<u32>) -> Command {
+    Command::AuditionTake {
+        clip: CLIP,
+        take: take.map(crate::model::TakeId),
+    }
+}
+
+#[test]
+fn audition_preserves_the_performance_and_does_not_start_the_arrangement() {
+    let s = multi();
+    let content = Content::of(&s.project, &s.perf, vec![]);
+    let audition = hear(Some(1));
+    for author in [Author::Mcp, Author::Agent("Producer".into())] {
+        assert!(apply(s.clone(), &audition, &author, 0).is_err());
+    }
+    let mut armed = s.clone();
+    armed.perf.record = Some(TRACK);
+    assert!(apply(armed, &audition, &Author::User, 0).is_err());
+    let result = apply_tx(s.clone(), &transaction(vec![audition]), 900).unwrap();
+    let a = result.session;
+    assert!(!result.edited);
+    assert!(a.perf.playing);
+    assert_eq!(a.perf.audition.unwrap().launch, 0);
+    assert_eq!(Content::of(&a.project, &a.perf, vec![]), content);
+    assert!(apply(a.clone(), &Command::Play, &Author::Mcp, 0).is_err());
+    let (b, _) = apply(a.clone(), &hear(Some(2)), &Author::User, 100).unwrap();
+    assert_eq!(b.perf.audition.unwrap().launch, 100);
+    let (stopped, _) = apply(b, &hear(None), &Author::User, 200).unwrap();
+    assert_eq!(stopped, s);
+    let (cancelled, _) = apply(
+        a.clone(),
+        &Command::StopClip { track: TRACK },
+        &Author::User,
+        50,
+    )
+    .unwrap();
+    assert!(!cancelled.perf.playing);
+    let deleted = edit(a, delete(1));
+    assert!(deleted.perf.audition.is_none());
+    assert!(!deleted.perf.playing);
+}
+
+#[test]
+fn switching_passes_and_returning_to_the_comp_releases_notes_and_sustain() {
+    use crate::model::routing::Msg;
+    use crate::sequencer::render::{
+        EventKind, Events, RenderState, compile_playback, render_block,
+    };
+    let mut held = take(60, 0);
+    held.midi.push(MidiEvent {
+        lane: MidiLane::Control { controller: 64 },
+        point: MidiPoint::new(0, 127, MidiShape::Step),
+    });
+    let mut other = held.clone();
+    other.notes[0].pitch = 62;
+    let mut plain = take(64, 0);
+    plain.midi.clear();
+    let s = apply_tx(
+        track(),
+        &transaction(vec![
+            record(vec![held, other, plain]),
+            Command::LaunchClip { clip: CLIP },
+            Command::Play,
+        ]),
+        0,
+    )
+    .unwrap()
+    .session;
+    let mut state = RenderState::default();
+    state.play_from(0.0);
+    let mut events = Events::with_capacity(64);
+    let (a, _) = apply(s.clone(), &hear(Some(1)), &Author::User, 0).unwrap();
+    let mut snap = compile_playback(&a.project, &a.perf, None);
+    render_block(&snap, None, &mut state, 250, 48_000., &mut events);
+    let pedal = |event: EventKind, value| matches!(event, EventKind::Expression(e) if matches!(e.message(), Msg::Control{controller:64,value:v,..} if v==value));
+    assert!(events.as_slice().iter().any(|e| pedal(e.kind, 127)));
+    let (b, _) = apply(a, &hear(Some(2)), &Author::User, 10).unwrap();
+    let (comp, _) = apply(b.clone(), &hear(None), &Author::User, 20).unwrap();
+    assert_eq!(comp, s);
+    for (session, pitch) in [(b, 60), (comp, 62)] {
+        let next = compile_playback(&session.project, &session.perf, None);
+        if session.perf.audition.is_some() {
+            assert_eq!(
+                render_block(&snap, Some(&next), &mut state, 250, 48_000., &mut events),
+                Some(0)
+            );
+        } else {
+            // BeforeBar replaces the current snapshot before a pending edit.
+            render_block(&next, None, &mut state, 250, 48_000., &mut events);
+        }
+        assert!(
+            events
+                .as_slice()
+                .iter()
+                .any(|e| e.frame == 0 && e.kind == EventKind::NoteOff { pitch }),
+            "{:?}",
+            events.as_slice()
+        );
+        assert!(
+            events
+                .as_slice()
+                .iter()
+                .any(|e| e.frame == 0 && pedal(e.kind, 0)),
+            "{:?}",
+            events.as_slice()
+        );
+        snap = next;
+    }
+    assert_eq!(snap.tracks[0].notes[0].pitch, 64);
+}
+
 fn pick(take: u32, from: u32, to: u32) -> Command {
     Command::PickTake {
         clip: CLIP,

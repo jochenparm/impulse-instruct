@@ -29,6 +29,9 @@ pub(super) fn apply(
     if author.automated() {
         return invalid("only the user may arm or disarm a track or control recording");
     }
+    if perf.audition.is_some() {
+        return invalid("stop auditioning the take before changing recording controls");
+    }
     if matches!(cmd, Command::RecordScene { scene: None }) {
         perf.scene_pass = None;
         return Ok(());

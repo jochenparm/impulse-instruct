@@ -554,6 +554,7 @@ impl View {
     pub fn seconds_between(&self, from: f64, to: f64) -> f64 {
         let project = &self.session.project;
         let snap = PlaybackSnapshot {
+            audition: None,
             epoch: 0,
             rev: project.rev,
             tempo: crate::model::Tempo {
@@ -2001,6 +2002,7 @@ impl Conductor {
                 && self.song.is_some()
             {
                 self.session.perf.playing = false;
+                self.session.perf.audition = None;
                 self.session.perf.scene_pass = None;
                 self.emit_journal(JournalEvent::Transport { playing: false });
                 self.publish();
@@ -2743,6 +2745,7 @@ impl Conductor {
         let Session { project, perf } = &mut session;
         perf.playing = false;
         perf.song = None;
+        perf.audition = None;
         perf.retain_inputs(|_| false);
         perf.active.retain(|track, active| {
             active.launch = 0;
@@ -3280,6 +3283,7 @@ impl Conductor {
                             | Command::PlaySong
                             | Command::PlayTimeline
                             | Command::RecordScene { scene: Some(_) }
+                            | Command::AuditionTake { .. }
                     )
                 })
             {
@@ -3372,12 +3376,14 @@ impl Conductor {
                     .clock
                     .song_finished
                     .store(false, Ordering::Release);
-                // Playback starts from the top: every playing clip with it.
-                for active in session.perf.active.values_mut() {
-                    active.launch = 0;
-                }
-                if let Some(song) = &mut session.perf.song {
-                    song.start = 0;
+                if session.perf.audition.is_none() {
+                    // Playback starts from the top: every playing clip with it.
+                    for active in session.perf.active.values_mut() {
+                        active.launch = 0;
+                    }
+                    if let Some(song) = &mut session.perf.song {
+                        song.start = 0;
+                    }
                 }
             }
             let playing_now = session.perf.playing;
@@ -3548,6 +3554,13 @@ impl Conductor {
             CursorStatus::Ready
         };
         let perf = &mut self.session.perf;
+        if perf.audition.is_some() {
+            perf.end_audition();
+            if !perf.playing {
+                self.shared.metronome.cancel();
+                self.unsent.push_back(ClockMsg::Stop);
+            }
+        }
         perf.retain_inputs(|id| {
             self.session.project.track(id).is_some_and(|before| {
                 project

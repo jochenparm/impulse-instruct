@@ -124,6 +124,7 @@ async fn mcp_lists_typed_tools_and_the_conductor_attributes_their_transactions()
         "arm_track",
         "set_record_input",
         "record_takes",
+        "audition_take",
         "set_record_settings",
         "record_scene",
     ] {

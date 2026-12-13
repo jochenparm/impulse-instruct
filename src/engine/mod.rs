@@ -113,6 +113,8 @@ pub struct Engine {
     /// The master after the limiter, for listening.
     heard: [Vec<f32>; 2],
     limiter: StereoLimiter,
+    /// Delay still carrying a take preview after returning to the arrangement.
+    audition_tail: usize,
     /// Share of a block's period the chains get.
     deadline: f64,
     /// Time each block gets whatever its length, when rendering offline.
@@ -158,6 +160,7 @@ impl Engine {
             master: [vec![0.0; MAX_FRAMES], vec![0.0; MAX_FRAMES]],
             heard: [vec![0.0; MAX_FRAMES], vec![0.0; MAX_FRAMES]],
             limiter: StereoLimiter::new(SAFETY, sample_rate as f32),
+            audition_tail: 0,
             deadline: DEADLINE,
             timeout: None,
             missed: 0,
@@ -310,7 +313,7 @@ impl Engine {
             if let Some(tick) = start {
                 self.state.play_from(tick);
             }
-            self.run_block(frames, at);
+            let share = self.run_block(frames, at);
             if let Some(preview) = &mut self.preview {
                 let [left, right] = &mut self.master;
                 preview.mix(&mut left[..frames], &mut right[..frames]);
@@ -330,7 +333,7 @@ impl Engine {
                     frame[2..].fill(0.0);
                 }
             }
-            if let Some(ring) = &self.plan.master.listen {
+            if share && let Some(ring) = &self.plan.master.listen {
                 ring.write(&heard_l[..frames], &heard_r[..frames]);
             }
             if let Some(meter) = &self.plan.master.meter {
@@ -366,13 +369,14 @@ impl Engine {
     }
 
     /// One block of at most `MAX_FRAMES`, its first frame heard at `heard`.
-    fn run_block(&mut self, frames: usize, heard: Instant) {
+    /// Return whether this block belongs in the mix's listening rings.
+    fn run_block(&mut self, frames: usize, heard: Instant) -> bool {
         let block_start = Instant::now();
         let [left, right] = &mut self.master;
         left[..frames].fill(0.0);
         right[..frames].fill(0.0);
         let Some(cur) = self.cur.as_deref() else {
-            return;
+            return true;
         };
         let sr = self.sample_rate;
         let fall = meter::fall(frames as f64 / sr);
@@ -409,6 +413,15 @@ impl Engine {
             false => 0.0,
         };
         let playing_now = switched.and(next).unwrap_or(cur);
+        // A switch can split the block. Keep both sides and their delayed
+        // samples out of every tap without touching the live device or meters.
+        let audition = cur.audition.is_some() || playing_now.audition.is_some();
+        let share = !audition && self.audition_tail == 0;
+        self.audition_tail = if audition {
+            self.plan.latency + self.limiter.delay()
+        } else {
+            self.audition_tail.saturating_sub(frames)
+        };
         if was_playing
             && self.shared.metronome.enabled.load(Ordering::Relaxed)
             && let Some(click) = &mut self.click
@@ -530,7 +543,7 @@ impl Engine {
                     *p = s * strip.gains[c];
                 }
             }
-            if let Some(ring) = &strip.listen {
+            if share && let Some(ring) = &strip.listen {
                 ring.write(&post[0][..frames], &post[1][..frames]);
             }
             if let Some(meter) = &strip.meter {
@@ -543,7 +556,7 @@ impl Engine {
                 [&mut near_l[..frames], &mut near_r[..frames]],
                 [&mut far_l[..frames], &mut far_r[..frames]],
             );
-            if let Some(ring) = &strip.stem {
+            if share && let Some(ring) = &strip.stem {
                 ring.write(&far[0][..frames], &far[1][..frames]);
             }
             for &(at, level) in &strip.sends {
@@ -596,7 +609,7 @@ impl Engine {
                     *p = s * bus.gains[c];
                 }
             }
-            if let Some(ring) = &bus.listen {
+            if share && let Some(ring) = &bus.listen {
                 ring.write(&post[0][..frames], &post[1][..frames]);
             }
             if let Some(meter) = &bus.meter {
@@ -609,7 +622,7 @@ impl Engine {
                 [&mut near_l[..frames], &mut near_r[..frames]],
                 [&mut far_l[..frames], &mut far_r[..frames]],
             );
-            if let Some(ring) = &bus.stem {
+            if share && let Some(ring) = &bus.stem {
                 ring.write(&near[0][..frames], &near[1][..frames]);
             }
             for (m, n) in left[..frames].iter_mut().zip(&near[0][..frames]) {
@@ -645,5 +658,6 @@ impl Engine {
         {
             let _ = self.clock.retire.push(old);
         }
+        share
     }
 }
