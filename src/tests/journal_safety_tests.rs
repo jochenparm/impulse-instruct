@@ -5,13 +5,14 @@
 // never answers, a git a killed app left running, a failed read at start,
 // and a folder of thousands of files.
 
+use super::wait_until;
 use std::path::Path;
 use std::process::{Command as ProcessCommand, Stdio};
 use std::time::{Duration, Instant};
 
 use super::journal_tests::{
     WRITER_WAIT, git_ok, git_out, have_git, known_none, landed, tempo_sessions, test_dir, tx_by,
-    wait_until, write_script,
+    write_script,
 };
 use crate::command::{Author, Command, Session, apply_tx};
 use crate::conductor;
@@ -287,6 +288,26 @@ fn recovery_requires_a_regular_recognized_marker_and_manifest() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// Release a blocked writer only when its successor has opened the same lock file.
+fn on_open(path: &Path, release: impl FnOnce() + Send + 'static) -> std::thread::JoinHandle<()> {
+    use rustix::fs::inotify::{self, CreateFlags, Reader, WatchFlags};
+
+    let watch = inotify::init(CreateFlags::NONBLOCK | CreateFlags::CLOEXEC).unwrap();
+    inotify::add_watch(&watch, path, WatchFlags::OPEN).unwrap();
+    std::thread::spawn(move || {
+        let mut buf = [std::mem::MaybeUninit::uninit(); 512];
+        let mut events = Reader::new(watch, &mut buf);
+        wait_until("Git to open the lock file", WRITER_WAIT, || {
+            match events.next() {
+                Ok(event) => event.events().contains(inotify::ReadFlags::OPEN),
+                Err(rustix::io::Errno::AGAIN) => false,
+                Err(e) => panic!("watching the lock file: {e}"),
+            }
+        });
+        release();
+    })
+}
+
 #[test]
 fn recovery_refuses_a_git_lock_conflict_and_incomplete_output() {
     use crate::projects::git::{Fail, Git};
@@ -311,10 +332,7 @@ fn recovery_refuses_a_git_lock_conflict_and_incomplete_output() {
         timeout: Duration::from_secs(2),
         ..git.clone()
     };
-    let release = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(100));
-        drop(lock);
-    });
+    let release = on_open(&errors, move || drop(lock));
     assert_eq!(quick.run(&["version"]).unwrap(), b"ready");
     release.join().unwrap();
     assert!(matches!(git.run(&["version"]), Err(Fail::Stalled(_))));
@@ -868,8 +886,9 @@ fn recovery_waits_for_a_git_a_killed_app_left_running() {
         );
         let session = tempo_sessions(1).remove(0);
         journal.sender().send(landed(session, 1, "One")).unwrap();
-        std::thread::sleep(Duration::from_secs(60));
-        return;
+        // The parent kills this process while its Git child holds the ref lock.
+        let result = journal.flush(WRITER_WAIT);
+        panic!("journal finished before the simulated crash: {result:?}");
     }
     if !have_git() {
         return;
@@ -883,8 +902,14 @@ fn recovery_waits_for_a_git_a_killed_app_left_running() {
             "#!/bin/sh
 for arg in \"$@\"; do
   if [ \"$arg\" = \"for-each-ref\" ] && [ -f \"$GIT_DIR/refs/heads/main.lock\" ]; then
-    touch '{}'
-    sleep 1
+    gate='{}'
+    touch \"$gate\"
+    i=0
+    while [ -e \"$gate\" ] && [ \"$i\" -lt 1000 ]; do
+      i=$((i + 1))
+      sleep 0.01
+    done
+    [ ! -e \"$gate\" ] || exit 1
   fi
 done
 exec git \"$@\"
@@ -914,9 +939,13 @@ exec git \"$@\"
     // Only the app dies: its git goes on.
     child.kill().unwrap();
     child.wait().unwrap();
+    let release = on_open(&dir.join("local/git-errors"), move || {
+        std::fs::remove_file(entered).unwrap();
+    });
     let rec = reopen_repo(&dir)
         .unwrap()
         .expect("the commit the left git finished");
+    release.join().unwrap();
     assert!(!lock.exists());
     assert!(!payload.exists());
     assert_eq!(rec.rev, 1);

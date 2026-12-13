@@ -5,6 +5,7 @@
 // folded backlogs.  Safety tests: journal_safety_tests.rs; kills:
 // journal_crash_tests.rs.
 
+use super::wait_until;
 use std::path::{Path, PathBuf};
 use std::process::Command as ProcessCommand;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -111,15 +112,6 @@ pub(super) fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
         .unwrap();
     assert!(status.success());
     path
-}
-
-/// Wait up to `limit` for `ok`.
-pub(super) fn wait_until(what: &str, limit: Duration, ok: impl Fn() -> bool) {
-    let until = Instant::now() + limit;
-    while !ok() {
-        assert!(Instant::now() < until, "timed out waiting for {what}");
-        std::thread::sleep(Duration::from_millis(10));
-    }
 }
 
 pub(super) fn landed(session: Session, rev: u64, label: &str) -> JournalEvent {

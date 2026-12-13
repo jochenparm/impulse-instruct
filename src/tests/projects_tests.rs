@@ -1,5 +1,6 @@
 // Project folders through the same handle used by the window, HTTP and the
 // Producer. Each test owns its conductor and data directory.
+use super::wait_until;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -202,7 +203,7 @@ fn cursor_moves_while_a_checkpoint_is_stuck() {
     add(&conductor, "First");
     let first = conductor.view().history.last().unwrap().id;
     add(&conductor, "Second");
-    super::journal_tests::wait_until("writer is inside the Git transaction", WAIT, || {
+    wait_until("writer is inside the Git transaction", WAIT, || {
         local.join("write-set/intent.json").is_file()
     });
     let (arrived, waiting) = crossbeam_channel::bounded(1);
@@ -759,7 +760,9 @@ fn pending_midi_takes_and_active_recording_keep_the_outgoing_project_selected() 
     pending.store(true, Ordering::Release);
     std::thread::scope(|s| {
         s.spawn(|| {
-            std::thread::sleep(Duration::from_millis(100));
+            wait_until("the project switch to start", WAIT, || {
+                projects.status().busy
+            });
             add(&conductor, "Final take");
             pending.store(false, Ordering::Release);
         });
@@ -842,7 +845,7 @@ fn check_departing_sound(block_parent: bool) {
     }
     edit(&conductor, vec![Command::SetTempo { bpm: 149.0 }]);
     if block_parent {
-        super::journal_tests::wait_until("parent write is queued", WAIT, || {
+        wait_until("parent write is queued", WAIT, || {
             projects.status().error.is_some()
         });
         std::fs::remove_file(lock).unwrap();
@@ -952,7 +955,7 @@ fn a_late_cursor_capture_cannot_replace_either_sound() {
 
 #[test]
 fn a_missed_cursor_capture_keeps_only_the_last_confirmed_deferred_sound() {
-    use super::journal_tests::{git_ok, git_out, wait_until};
+    use super::journal_tests::{git_ok, git_out};
     use crate::engine::supervisor::{CaptureAt, CapturedStates, SettledState};
     if !have_git() {
         return;
@@ -1047,7 +1050,7 @@ fn a_missed_cursor_capture_keeps_only_the_last_confirmed_deferred_sound() {
 
 #[test]
 fn large_states_wait_for_a_checkpoint_an_undo_or_close() {
-    use super::journal_tests::{git_out, wait_until};
+    use super::journal_tests::git_out;
     use crate::engine::supervisor::{CapturedStates, SettledState};
     use crate::projects::journal::LARGE_STATE_BYTES;
     if !have_git() {
@@ -2236,7 +2239,7 @@ fn the_first_observed_knob_value_survives_reopen_without_moving_its_checkpoint()
 
 #[test]
 fn the_first_observed_previous_sound_survives_cold_undo_and_a_folder_only_reopen() {
-    use super::journal_tests::{git_out, wait_until};
+    use super::journal_tests::git_out;
     use crate::engine::supervisor::{CaptureAt, CapturedStates, SettledState};
     if !have_git() {
         return;
@@ -2650,7 +2653,7 @@ fn a_before_load_observation_updates_only_the_current_step() {
 
 #[test]
 fn retrying_a_blocked_journal_preserves_each_landed_step() {
-    use super::journal_tests::{git_out, wait_until};
+    use super::journal_tests::git_out;
     if !have_git() {
         return;
     }

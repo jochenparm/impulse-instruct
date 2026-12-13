@@ -3,6 +3,7 @@
 // every reopen gives a prefix of the history, with the folder on disk as the
 // last commit holds it, whatever the kill left behind.
 
+use super::wait_until;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, Stdio};
@@ -10,7 +11,7 @@ use std::time::Duration;
 
 use rustix::process::{Pid, Signal, kill_process_group};
 
-use super::journal_tests::{git_out, have_git, landed, test_dir, tx_by, wait_until, write_script};
+use super::journal_tests::{git_out, have_git, landed, test_dir, tx_by, write_script};
 use crate::command::{Author, Command, NoteSpec, Session, apply_tx};
 use crate::model::{ClipId, Performance, Role, TrackId};
 use crate::projects::file::Content;

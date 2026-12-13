@@ -1,6 +1,8 @@
 // ─── tests/mod.rs ────────────────────────────────────────────────────────────
 // Unit tests, one file per area; no network, no audio device, no display.
 
+use std::time::{Duration, Instant};
+
 mod agent_device_tests;
 mod agent_tests;
 mod analysis_tests;
@@ -80,3 +82,12 @@ mod tts_tests;
 mod turn_tests;
 mod ui_probe_tests;
 mod voice_tests;
+
+/// Wait up to `limit` for `ok`.
+fn wait_until(what: &str, limit: Duration, mut ok: impl FnMut() -> bool) {
+    let until = Instant::now() + limit;
+    while !ok() {
+        assert!(Instant::now() < until, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
