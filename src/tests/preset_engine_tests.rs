@@ -40,6 +40,39 @@ fn a_device_preset_stays_with_its_project_installation_and_helper() {
 }
 
 #[test]
+fn an_inactive_instrument_applies_queued_controls_before_a_preset() {
+    let Some(mut rig) = Rig::start(128, 50.0, a4_all_bar()) else {
+        return;
+    };
+    let power = |bypass| Command::BypassInstrument {
+        track: TRACK,
+        plugin: SINE.into(),
+        bypass,
+    };
+    let quiet = rig
+        .supervisor
+        .presets_for(TRACK, SINE)
+        .unwrap()
+        .into_iter()
+        .find(|p| p.name == "Quiet")
+        .unwrap();
+    rig.submit(vec![power(true)]);
+    rig.sync();
+    rig.submit(vec![Command::SetParam {
+        track: TRACK,
+        plugin: SINE.into(),
+        id: 1,
+        value: 0.75,
+    }]);
+    rig.supervisor
+        .slot_load_preset(SlotKey::Instrument { track: TRACK }, &quiet.id)
+        .unwrap();
+    rig.submit(vec![power(false)]);
+    rig.sync();
+    assert_eq!(rig.supervisor.state(TRACK).unwrap(), sine_state(0.25, 0.0));
+}
+
+#[test]
 fn a_preset_loads_by_its_id_and_its_sound_becomes_the_state() {
     let Some(mut rig) = Rig::start(128, 50.0, a4_all_bar()) else {
         return;

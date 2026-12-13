@@ -180,6 +180,13 @@ pub enum Command {
         track: TrackId,
         plugin: Option<String>,
     },
+    /// Switch the named instrument off or on without unloading it. Audio
+    /// inserts can still ring out and external MIDI routing is unchanged.
+    BypassInstrument {
+        track: TrackId,
+        plugin: String,
+        bypass: bool,
+    },
     /// Set a parameter of this track's current instrument, in plugin units.
     SetParam {
         track: TrackId,
@@ -900,6 +907,21 @@ fn edit_track(
     Ok(project)
 }
 
+fn edit_instrument(
+    project: Project,
+    track: TrackId,
+    plugin: &str,
+    edit: impl FnOnce(&mut Instrument),
+) -> Result<Project, Refusal> {
+    edit_track(project, track, |mut t| {
+        let Some(slot) = t.instrument.as_mut().filter(|i| i.plugin == plugin) else {
+            return invalid(format!("track {} does not use {plugin}", track.0));
+        };
+        edit(slot);
+        Ok(t)
+    })
+}
+
 /// Replace clip `id` with `f` of it, after checking `author` may.
 fn edit_clip(
     project: Project,
@@ -1082,6 +1104,14 @@ pub fn apply(
                 project = edit_track(project, *track, |t| Ok(Track { instrument, ..t }))?;
             }
         }
+        Command::BypassInstrument {
+            track,
+            plugin,
+            bypass,
+        } => {
+            writable_track(&project, author, *track)?;
+            project = edit_instrument(project, *track, plugin, |slot| slot.bypass = *bypass)?;
+        }
         Command::SetParam {
             track,
             plugin,
@@ -1099,12 +1129,8 @@ pub fn apply(
             if !value.is_finite() {
                 return invalid("a parameter value must be finite");
             }
-            project = edit_track(project, *track, |mut t| {
-                let Some(slot) = t.instrument.as_mut().filter(|i| &i.plugin == plugin) else {
-                    return invalid(format!("track {} does not use {plugin}", track.0));
-                };
+            project = edit_instrument(project, *track, plugin, |slot| {
                 slot.params.insert(*id, *value);
-                Ok(t)
             })?;
         }
         Command::SetMix {

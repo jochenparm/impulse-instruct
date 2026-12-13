@@ -61,6 +61,38 @@ pub(super) fn assert_cosine(left: &[f32], at: usize, amplitude: f64) {
 }
 
 #[test]
+fn instrument_power_stops_held_notes_and_drains_inserts_without_reloading() {
+    for (parallel, delay) in [(false, false), (false, true), (true, true)] {
+        let Some(mut rig) = Rig::start(128, 50.0, a4_all_bar()) else {
+            return;
+        };
+        rig.engine = rig.engine.with_parallel_chains(parallel);
+        if delay {
+            rig.add_delay(StripRef::Track { track: TRACK });
+        }
+        let helper = rig.strip().pid.unwrap();
+        let power = |bypass| Command::BypassInstrument {
+            track: TRACK,
+            plugin: SINE.into(),
+            bypass,
+        };
+        assert!(peak(&rig.play(8)) > 0.4);
+        rig.submit(vec![power(true)]);
+        rig.sync();
+        assert_eq!(
+            peak(&rig.run(4)),
+            0.0,
+            "an insert cannot replay the previous block"
+        );
+        rig.submit(vec![power(false)]);
+        rig.sync();
+        assert_eq!(peak(&rig.run(4)), 0.0, "a held note cannot resume");
+        assert!(peak(&rig.bar(1)) > 0.4);
+        assert_eq!(rig.strip().pid, Some(helper));
+    }
+}
+
+#[test]
 fn an_insert_delays_and_scales_its_track_until_it_is_bypassed() {
     let Some(mut rig) = Rig::start(128, 50.0, a4_on_the_second_sixteenth()) else {
         return;

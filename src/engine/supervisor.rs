@@ -74,6 +74,21 @@ pub enum SlotKey {
 }
 
 impl SlotKey {
+    fn bypassed(self, project: &Project) -> bool {
+        match self {
+            Self::Instrument { track } => project.instrument(track).is_some_and(|i| i.bypass),
+            Self::Insert { insert } => project.insert(insert).is_some_and(|(strip, _, i)| {
+                if let StripRef::Track { track } = strip
+                    && i.midi_effect
+                    && project.instrument(track).is_some_and(|s| s.bypass)
+                {
+                    return true;
+                }
+                i.bypass
+            }),
+        }
+    }
+
     fn overrides(self, project: &Project) -> Option<&BTreeMap<u32, f64>> {
         match self {
             Self::Instrument { track } => Some(&project.track(track)?.instrument.as_ref()?.params),
@@ -422,14 +437,17 @@ pub fn mix_plan(project: &Project, running: &[Running], taps: &Taps, fed: &Feeds
         .iter()
         .filter_map(|t| {
             let strip = StripRef::Track { track: t.id };
-            if t.instrument.is_some() {
-                let (chain, latency) = chain_plan(running, strip, true, &t.inserts)?;
-                return Some((t, Some(chain), latency, None));
-            }
-            let pcm = fed.get(&t.id)?.clone();
+            let pcm = match &t.instrument {
+                Some(i) if !i.bypass => {
+                    let (chain, latency) = chain_plan(running, strip, true, &t.inserts)?;
+                    return Some((t, Some(chain), latency, None));
+                }
+                Some(_) => None,
+                None => Some(fed.get(&t.id)?.clone()),
+            };
             let chain = chain_plan(running, strip, false, &t.inserts);
             let latency = chain.as_ref().map_or(0, |c| c.1);
-            Some((t, chain.map(|c| c.0), latency, Some(pcm)))
+            Some((t, chain.map(|c| c.0), latency, pcm))
         })
         .collect();
     let buses: Vec<_> = project
@@ -2706,13 +2724,12 @@ impl State {
 
     /// An editor can survive bypass or the loss of its track's source. Once
     /// its last audible plan and block have retired, give its DSP worker the
-    /// same pending controls without sending audio through the insert.
-    fn service_inactive_editors(&mut self, view: &View) {
+    /// pending controls without audio. A preset load needs the same barrier.
+    fn service_inactive_controls(&mut self, view: &View, loading: Option<SlotKey>) {
         let project = &view.session.project;
         let destination = (view.epoch(), view.cursor_revision);
         for (key, slot) in &mut self.slots {
-            if !matches!(key, SlotKey::Insert { .. })
-                || !slot.editor
+            if (!slot.editor && loading != Some(*key))
                 || slot.state != SlotState::Running
                 || slot.parameters.project_applied()
                 || slot.cursor != view.cursor_revision
@@ -2828,7 +2845,7 @@ impl State {
         let made_of = plan_inputs(epoch, project, &running, &taps, fed);
         // A full ring: the engine is not running; try again next time.
         if self.sent == Some(made_of) {
-            self.service_inactive_editors(view);
+            self.service_inactive_controls(view, None);
             return;
         }
         if self.plans.plans.slots() == 0 {
@@ -2860,17 +2877,17 @@ impl State {
             .chain([ListenPoint::Master])
             .collect();
         let lifetime = Arc::downgrade(&plan.lifetime);
-        let audible_inserts: Vec<_> = plan
+        let audible: BTreeSet<_> = plan
             .strips
             .iter()
             .filter_map(|s| s.chain.as_ref())
             .chain(plan.buses.iter().filter_map(|b| b.chain.as_ref()))
             .chain(plan.master.chain.as_ref())
-            .flat_map(|chain| chain.stages.iter().filter_map(|stage| stage.insert))
+            .flat_map(|chain| chain.stages.iter().map(|stage| stage.helper_instance))
             .collect();
         if self.plans.plans.push(Box::new(plan)).is_ok() {
-            for insert in audible_inserts {
-                if let Some(slot) = self.slots.get_mut(&SlotKey::Insert { insert }) {
+            for slot in self.slots.values_mut() {
+                if audible.contains(&slot.helper_instance) {
                     slot.audible_plan = lifetime.clone();
                     slot.draining_cycle = None;
                 }
@@ -2946,14 +2963,15 @@ impl State {
             // A full retired-plan ring can keep the callback from taking the current bank.
             while self.plans.retired.pop().is_ok() {}
             self.send_plan(view, &self.feeds());
+            if target.is_some_and(|key| key.bypassed(&view.session.project)) {
+                self.service_inactive_controls(view, target);
+            }
             let pending = self.slots.iter().find(|(key, slot)| {
                 target.is_none_or(|target| target == **key)
                     && slot.state == SlotState::Running
                     && !slot.parameters.project_applied()
-                    // A bypassed insert's sound is its current opaque state plus the
-                    // project's overrides, which take effect when it rejoins the chain.
-                    && !(target.is_none() && matches!(key, SlotKey::Insert { insert }
-                        if view.session.project.insert(*insert).is_some_and(|(_, _, i)| i.bypass)))
+                    // Snapshots keep a bypassed device's bytes and pending overrides separately.
+                    && (target.is_some() || !key.bypassed(&view.session.project))
             });
             let Some((_, slot)) = pending else {
                 return require_snapshot(view, &self.conductor.view());
@@ -3461,7 +3479,7 @@ fn plan_inputs(
         let sends: Vec<_> = t.sends.iter().map(|s| (s.bus, s.level.to_bits())).collect();
         (
             t.id,
-            t.instrument.is_some(),
+            t.instrument.as_ref().map(|i| i.bypass),
             bits(t.mix.channel_gains(any_solo)),
         )
             .hash(&mut h);
