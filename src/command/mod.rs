@@ -1441,6 +1441,7 @@ pub fn apply(
             project.next_id += 1;
             project.scenes.push(Arc::new(Scene {
                 id,
+                allocation: Default::default(),
                 name: name.clone(),
                 clips: Default::default(),
             }));

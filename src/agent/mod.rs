@@ -18,6 +18,7 @@ mod leader;
 pub mod listen;
 pub mod outside;
 pub mod profile;
+mod progress;
 pub mod schedule;
 pub mod sounds;
 pub mod tools;
@@ -26,7 +27,7 @@ mod turns;
 pub mod voice;
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -43,6 +44,7 @@ pub(crate) use handle::Input;
 pub use handle::{Answer, Asked, Cancel, Handle};
 pub use leader::{spawn, spawn_with};
 pub use outside::{Ears, Outside, ears};
+pub use progress::Progress;
 use tools::Effect;
 pub use turns::{Due, Job, Outcome, label, prompt_turn, take_turn};
 
@@ -94,7 +96,7 @@ struct ActiveTurn {
     agent: String,
     kind: Activity,
     /// Dropped by the worker when the turn ends.
-    listening: Weak<AtomicBool>,
+    progress: Weak<Progress>,
 }
 
 /// What the panel shows.
@@ -108,6 +110,8 @@ pub struct Status {
     pub jam: bool,
     /// Changes on each start and stop, even within the same project and bar.
     pub jam_generation: u64,
+    /// Project the band is playing in.
+    epoch: u64,
     /// 0..=1: how often and how far a jam changes the music.
     pub heat: f32,
     pub players: Vec<String>,
@@ -123,31 +127,33 @@ pub struct Status {
 }
 
 impl Status {
-    pub fn activity(&self, agent: &str) -> Activity {
+    fn active(&self, agent: &str) -> Option<(Activity, Arc<Progress>)> {
         // A stopped jam's worker may finish after a new turn for the same agent.
         self.turns
             .iter()
             .rev()
             .filter(|turn| turn.agent == agent)
-            .find_map(|turn| {
-                let listening = turn.listening.upgrade()?;
-                Some(if listening.load(Ordering::Relaxed) {
-                    Activity::Listening
-                } else {
-                    turn.kind
-                })
-            })
-            .unwrap_or_default()
+            .find_map(|turn| Some((turn.kind, turn.progress.upgrade()?)))
     }
 
-    fn begin(&mut self, agent: &str, kind: Activity) -> Arc<AtomicBool> {
-        let listening = Arc::new(AtomicBool::new(false));
+    pub fn activity(&self, agent: &str) -> Activity {
+        match self.active(agent) {
+            Some((_, progress)) if progress.listening.load(Ordering::Relaxed) => {
+                Activity::Listening
+            }
+            Some((kind, _)) => kind,
+            None => Activity::Idle,
+        }
+    }
+
+    fn begin(&mut self, agent: &str, kind: Activity) -> Arc<Progress> {
+        let progress = Arc::new(Progress::default());
         self.turns.push(ActiveTurn {
             agent: agent.to_owned(),
             kind,
-            listening: Arc::downgrade(&listening),
+            progress: Arc::downgrade(&progress),
         });
-        listening
+        progress
     }
 }
 

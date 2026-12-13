@@ -39,7 +39,7 @@ pub struct Job<'a> {
     pub agent: &'a str,
     pub scope: Scope,
     pub limits: Limits,
-    pub listening: &'a AtomicBool,
+    pub progress: &'a super::Progress,
     pub at: At,
     pub label: String,
     /// The scene a player writes its part for, in a compose turn.
@@ -224,7 +224,7 @@ pub fn take_turn(
         job.limits,
         cancel,
         &left,
-        job.listening,
+        job.progress,
     );
 
     let said = match job.scope {
@@ -439,7 +439,7 @@ pub fn prompt_turn(
     cancel: &Arc<AtomicBool>,
 ) -> Outcome {
     let turn = (conductor, plugins, outside, memory, prompt, cancel);
-    prompt_turn_in(None, backend, turn, &AtomicBool::new(false))
+    prompt_turn_in(None, backend, turn, &super::Progress::default())
 }
 
 /// [`prompt_turn`] for a prompt given while the project of `epoch` was
@@ -456,7 +456,7 @@ pub(super) fn prompt_turn_in(
         &str,
         &Arc<AtomicBool>,
     ),
-    listening: &AtomicBool,
+    progress: &super::Progress,
 ) -> Outcome {
     let view = conductor.view();
     let recent: Vec<Exchange> = memory.recent.drain(..).collect();
@@ -471,7 +471,7 @@ pub(super) fn prompt_turn_in(
         agent: PRODUCER,
         scope: Scope::Producer,
         limits: Limits::PRODUCER,
-        listening,
+        progress,
         at: At::NextBar,
         label: label(prompt.strip_suffix(voice::SPOKEN).unwrap_or(prompt)),
         scene: None,
