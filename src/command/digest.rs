@@ -649,7 +649,7 @@ pub fn describe(cmd: &Command, project: &Project) -> String {
             let action = if *armed { "armed" } else { "disarmed" };
             format!("{action} {}", track_name(*track))
         }
-        Command::SetRecordInput { track, .. } => {
+        Command::SetRecordInput { track, .. } | Command::SetAudioInput { track, .. } => {
             format!("set the recording input on {}", track_name(*track))
         }
     }

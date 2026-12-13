@@ -1036,3 +1036,93 @@ fn a_color_outside_the_palette_is_refused_by_command_and_project_check() {
     assert!(reason.contains("colour"));
     assert!(broken.contains(&reason));
 }
+
+#[test]
+fn the_musician_chooses_independent_audio_inputs_and_monitor_modes() {
+    use crate::model::{AudioInput, InputMonitor, RecordInput};
+    let audio = TrackId(2);
+    let midi = TrackId(0);
+    let song = run(
+        bass(),
+        Author::User,
+        vec![Command::AddAudioTrack {
+            name: "Voice".into(),
+            role: None,
+        }],
+    )
+    .unwrap()
+    .session;
+    let input = AudioInput {
+        device: "Interface".into(),
+        channel: 2,
+        stereo: true,
+        monitor: InputMonitor::Auto,
+    };
+    let choose = |track, source| Command::SetAudioInput {
+        track,
+        input: source,
+    };
+    let arm = Command::ArmTrack {
+        track: audio,
+        armed: true,
+    };
+    let set = choose(audio, Some(input.clone()));
+    for who in [Author::Agent("Producer".into()), Author::Mcp] {
+        assert!(run(song.clone(), who, vec![set.clone()]).is_err());
+    }
+    for bad in [
+        choose(midi, Some(input.clone())),
+        choose(
+            audio,
+            Some(AudioInput {
+                channel: 0,
+                ..input.clone()
+            }),
+        ),
+        choose(
+            audio,
+            Some(AudioInput {
+                channel: u16::MAX,
+                ..input.clone()
+            }),
+        ),
+        choose(
+            audio,
+            Some(AudioInput {
+                device: " ".into(),
+                ..input.clone()
+            }),
+        ),
+        Command::SetRecordInput {
+            track: audio,
+            input: RecordInput::Free,
+        },
+        arm.clone(),
+    ] {
+        assert!(run(song.clone(), Author::User, vec![bad]).is_err());
+    }
+    let armed = run(
+        song.clone(),
+        Author::Api,
+        vec![
+            Command::ArmTrack {
+                track: midi,
+                armed: true,
+            },
+            set,
+            arm,
+        ],
+    )
+    .unwrap()
+    .session;
+    assert_eq!(song.project, armed.project);
+    assert_eq!(armed.perf.arming.audio[&audio], input);
+    assert!(input.monitored(armed.perf.armed(audio)));
+    assert!(!input.monitored(false));
+    let off = run(armed, Author::User, vec![choose(audio, None)])
+        .unwrap()
+        .session;
+    assert!(!off.perf.armed(audio));
+    assert!(off.perf.armed(midi));
+    assert!(off.perf.arming.audio.is_empty());
+}

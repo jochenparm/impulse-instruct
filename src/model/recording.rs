@@ -21,10 +21,39 @@ pub enum RecordInput {
     Routed,
 }
 
+/// Auto follows the arm switch. Off still allows a silent recording.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum InputMonitor {
+    In,
+    #[default]
+    Auto,
+    Off,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AudioInput {
+    pub device: String,
+    /// First channel, numbered from one like the device's sockets.
+    pub channel: u16,
+    #[serde(default)]
+    pub stereo: bool,
+    #[serde(default)]
+    pub monitor: InputMonitor,
+}
+
+impl AudioInput {
+    pub fn monitored(&self, armed: bool) -> bool {
+        self.monitor == InputMonitor::In || (armed && self.monitor == InputMonitor::Auto)
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Arming {
     pub tracks: BTreeSet<TrackId>,
     pub inputs: BTreeMap<TrackId, RecordInput>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub audio: BTreeMap<TrackId, AudioInput>,
     #[serde(default)]
     pub settings: RecordSettings,
 }

@@ -714,7 +714,10 @@ pub struct Active {
 
 mod recording;
 pub(crate) use recording::Slot;
-pub use recording::{Arming, RecordInput, RecordSettings, ScenePass, TimelinePass, TimelineRecord};
+pub use recording::{
+    Arming, AudioInput, InputMonitor, RecordInput, RecordSettings, ScenePass, TimelinePass,
+    TimelineRecord,
+};
 
 /// What is playing: not part of the project, not saved, not undone.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -776,6 +779,7 @@ impl Performance {
         self.record = self.record.filter(|id| keep(*id));
         self.arming.tracks.retain(|id| keep(*id));
         self.arming.inputs.retain(|id, _| keep(*id));
+        self.arming.audio.retain(|id, _| keep(*id));
     }
 
     pub fn take_over(&mut self, track: TrackId) {
