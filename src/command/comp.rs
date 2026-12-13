@@ -79,10 +79,49 @@ fn source(clip: &Clip, take: TakeId) -> Result<&Comp, Refusal> {
     let Some(comp) = clip.comp.as_deref() else {
         return invalid(format!("{} has no takes", clip.id));
     };
-    if !comp.takes.iter().any(|t| t.id == take) {
+    if comp.take(take).is_none() {
         return invalid(format!("{} has no take {}", clip.id, take.0));
     }
     Ok(comp)
+}
+
+pub(super) fn audition(
+    project: &crate::model::Project,
+    perf: &mut crate::model::Performance,
+    author: &super::Author,
+    clip: ClipId,
+    take: Option<TakeId>,
+    at_tick: u64,
+) -> Result<(), Refusal> {
+    if author.automated() {
+        return invalid("only the user may audition a take");
+    }
+    let Some(take) = take else {
+        if perf.audition.is_none_or(|a| a.clip != clip) {
+            return invalid("that clip is not being auditioned");
+        }
+        perf.end_audition();
+        return Ok(());
+    };
+    if perf.record.is_some() || perf.recording() {
+        return invalid(
+            "finish recording and disarm the Studio recording track before auditioning",
+        );
+    }
+    let (track, c) = project.clip(clip).ok_or(Refusal::NoClip(clip))?;
+    source(c, take)?;
+    if !track.mix.audible(project.tracks.iter().any(|t| t.mix.solo)) {
+        return invalid("unmute the track or clear the other solos to audition it");
+    }
+    perf.audition = Some(crate::model::Audition {
+        track: track.id,
+        clip,
+        take,
+        launch: if perf.playing { at_tick } else { 0 },
+        resume: perf.audition.map_or(perf.playing, |a| a.resume),
+    });
+    perf.playing = true;
+    Ok(())
 }
 
 pub(super) fn pick(clip: &Clip, take: TakeId, from: u32, to: u32) -> Result<Clip, Refusal> {

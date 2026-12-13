@@ -98,6 +98,7 @@ fn prepare(mut session: Session) -> Session {
     session.project.loop_region = None;
     let perf = &mut session.perf;
     perf.playing = false;
+    perf.audition = None;
     perf.retain_inputs(|_| false);
     for active in perf.active.values_mut() {
         active.launch = 0;

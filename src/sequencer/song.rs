@@ -27,6 +27,15 @@ pub(crate) fn active_with_offset(
     track: TrackId,
     tick: u64,
 ) -> Option<(Active, u32)> {
+    if let Some(a) = perf.audition {
+        return (a.track == track).then_some((
+            Active {
+                clip: a.clip,
+                launch: a.launch,
+            },
+            0,
+        ));
+    }
     if let Some(song) = song
         && let Some(lane) = song.lanes.get(&track)
         && let Some((part, launch)) = song.active(lane, tick)

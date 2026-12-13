@@ -3,7 +3,17 @@ use std::sync::Arc;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::{MidiEvent, Note};
+use super::{ClipId, MidiEvent, Note, TrackId};
+
+/// A live solo. The arrangement and the clip's assembled material stay intact.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct Audition {
+    pub track: TrackId,
+    pub clip: ClipId,
+    pub take: TakeId,
+    pub launch: u64,
+    pub(crate) resume: bool,
+}
 
 /// The pass number within a clip. Deleting a take never renumbers the others.
 #[derive(
@@ -36,6 +46,10 @@ pub struct Pick {
 }
 
 impl Comp {
+    pub fn take(&self, id: TakeId) -> Option<&Take> {
+        self.takes.iter().find(|t| t.id == id)
+    }
+
     /// The complete sequence of half-open ranges heard on the comp lane.
     pub fn ranges(&self, len: u32) -> impl Iterator<Item = Pick> + '_ {
         let take = self.takes.last().expect("a comp has a take").id;

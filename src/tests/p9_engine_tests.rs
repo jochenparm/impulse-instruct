@@ -368,6 +368,51 @@ fn a_listen_ring_keeps_the_newest_frames_and_leaves_out_what_was_overwritten() {
 }
 
 #[test]
+fn audition_reaches_the_device_but_stays_out_of_listening_and_stems() {
+    use crate::command::TakeSpec;
+    use crate::engine::supervisor::ListenPoint;
+    use crate::model::TakeId;
+    let Some(mut rig) = Rig::start(128, 50.0, vec![]) else {
+        return;
+    };
+    let done = rig.submit(vec![Command::RecordTakes {
+        track: TRACK,
+        name: "Chorus".into(),
+        len: 3840,
+        takes: vec![TakeSpec {
+            notes: a4_on_the_second_sixteenth(),
+            midi: vec![],
+        }],
+    }]);
+    let Created::Clip(clip) = done.created[0] else {
+        panic!("no clip")
+    };
+    let track = ListenPoint::Track(TRACK);
+    rig.supervisor.listen(track, 1.0).unwrap();
+    let stem = rig.supervisor.stem(track).unwrap();
+    rig.sync();
+    let start = stem.written();
+    rig.submit(vec![Command::AuditionTake {
+        clip,
+        take: Some(TakeId(1)),
+    }]);
+    assert!(first_sound(&rig.run(60)).is_some());
+    rig.submit(vec![Command::AuditionTake { clip, take: None }]);
+    rig.run(4);
+    assert!(stem.written() > start, "the ring resumes after the switch");
+    for point in [track, ListenPoint::Master] {
+        let heard = rig.supervisor.listen(point, 1.0).unwrap();
+        assert!(heard.frames.iter().all(|f| f == &[0.; 2]), "{point:?}");
+    }
+    assert!(
+        stem.read_since(start)
+            .unwrap()
+            .iter()
+            .all(|f| f == &[0.; 2])
+    );
+}
+
+#[test]
 fn listening_keeps_the_master_as_heard_and_a_track_from_its_first_listen() {
     use crate::engine::supervisor::ListenPoint;
     let Some(mut rig) = Rig::start(128, 50.0, a4_on_the_second_sixteenth()) else {

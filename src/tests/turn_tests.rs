@@ -286,6 +286,7 @@ fn the_tool_list_is_every_command_but_the_users_own_plus_the_read_tools() {
         "arm_track",
         "set_record_input",
         "record_takes",
+        "audition_take",
         "record_scene",
         "set_record_settings",
     ];

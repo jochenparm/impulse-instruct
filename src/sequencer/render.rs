@@ -55,6 +55,7 @@ pub struct TrackPlay {
 /// Everything the renderer reads; replaced whole, never edited in place.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PlaybackSnapshot {
+    pub audition: Option<crate::model::Audition>,
     /// Project identity stamped by the conductor, including while transport is stopped.
     pub epoch: u64,
     pub rev: u64,
@@ -109,30 +110,47 @@ pub fn compile_playback(
         .filter(|t| !t.mix.audible(any_solo))
         .map(|t| t.id)
         .collect();
-    let tracks = perf
-        .active
-        .iter()
-        .filter(|(id, _)| {
-            perf.song
-                .as_ref()
-                .is_none_or(|s| !s.timeline || s.overrides.contains(id))
+    let part = |track: TrackId, id, launch, take| {
+        let (owner, clip) = project.clip(id)?;
+        if owner.id != track || muted.contains(&track) {
+            return None;
+        }
+        let (notes, midi) = match take {
+            Some(id) => {
+                let t = clip.comp.as_ref()?.take(id)?;
+                (&t.notes, &t.midi)
+            }
+            None => (&clip.notes, &clip.midi),
+        };
+        Some(TrackPlay {
+            track,
+            clip: id,
+            len: clip.len.max(1),
+            launch,
+            duration: None,
+            offset: 0,
+            notes: notes.clone(),
+            automation: Arc::new(clip.automation.clone()),
+            midi: Arc::new(crate::model::MidiEvent::lanes(midi)),
         })
-        .filter_map(|(track, active)| {
-            let (owner, clip) = project.clip(active.clip)?;
-            (owner.id == *track && owner.mix.audible(any_solo)).then(|| TrackPlay {
-                track: *track,
-                clip: clip.id,
-                len: clip.len.max(1),
-                launch: active.launch,
-                duration: None,
-                offset: 0,
-                notes: clip.notes.clone(),
-                automation: Arc::new(clip.automation.clone()),
-                midi: Arc::new(clip.midi_lanes()),
+    };
+    let tracks = match perf.audition {
+        Some(a) => part(a.track, a.clip, a.launch, Some(a.take))
+            .into_iter()
+            .collect(),
+        None => perf
+            .active
+            .iter()
+            .filter(|(id, _)| {
+                perf.song
+                    .as_ref()
+                    .is_none_or(|s| !s.timeline || s.overrides.contains(id))
             })
-        })
-        .collect();
+            .filter_map(|(&track, active)| part(track, active.clip, active.launch, None))
+            .collect(),
+    };
     PlaybackSnapshot {
+        audition: perf.audition,
         epoch: 0,
         rev: project.rev,
         tempo: project.tempo,
@@ -146,6 +164,7 @@ pub fn compile_playback(
         song: perf
             .song
             .as_ref()
+            .filter(|_| perf.audition.is_none())
             .and_then(|s| super::song::SongPlay::compile(project, s, any_solo))
             .map(Arc::new),
         muted,
@@ -716,6 +735,7 @@ impl Sounding {
 /// tempo changes its course (on the exact, fractional sample it does), and
 /// on each block that starts inside a ramp.
 pub struct RenderState {
+    audition: Option<crate::model::Audition>,
     pub(crate) recheck_mutes: bool,
     release_modulators: bool,
     release_on_seek: bool,
@@ -745,6 +765,7 @@ pub struct RenderState {
 impl Default for RenderState {
     fn default() -> Self {
         RenderState {
+            audition: None,
             recheck_mutes: false,
             release_modulators: false,
             release_on_seek: false,
@@ -1173,6 +1194,16 @@ fn render_span(
     let swing = snap.tempo.swing;
     if span.from >= span.to {
         return None;
+    }
+    // A bar preview can also replace the current snapshot directly. Compare
+    // with what sounded, since different takes can share a clip and launch.
+    if state.audition != snap.audition {
+        state.audition = snap.audition;
+        for i in (0..state.sounding.len()).rev() {
+            note_off(state, i, span.frame, out);
+        }
+        state.midi.pedals.stop(span.frame, out);
+        state.chase_midi = true;
     }
     let Some(song) = &snap.song else {
         state

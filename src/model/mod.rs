@@ -12,7 +12,7 @@ pub(crate) use track_color::TrackColors;
 pub mod midi;
 pub use midi::{MidiEvent, MidiLane, MidiPoint, MidiShape};
 mod comp;
-pub use comp::{Comp, Pick, Take, TakeId};
+pub use comp::{Audition, Comp, Pick, Take, TakeId};
 pub mod mixer;
 pub mod modulation;
 pub use modulation::{ModTarget, Modulation, Modulator};
@@ -714,9 +714,17 @@ pub struct Performance {
     pub arming: Arming,
     #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
     pub scene_pass: Option<Arc<ScenePass>>,
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub audition: Option<Audition>,
 }
 
 impl Performance {
+    pub(crate) fn end_audition(&mut self) {
+        if let Some(a) = self.audition.take() {
+            self.playing &= a.resume;
+        }
+    }
+
     pub fn armed(&self, track: TrackId) -> bool {
         self.record == Some(track) || self.arming.tracks.contains(&track)
     }

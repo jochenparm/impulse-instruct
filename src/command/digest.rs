@@ -320,6 +320,10 @@ pub fn describe(cmd: &Command, project: &Project) -> String {
             notes.as_ref().map_or(0, Vec::len),
             track_name(*track)
         ),
+        Command::AuditionTake { clip, take } => match take {
+            Some(id) => format!("auditioned take {} of {}", id.0, clip_name(*clip)),
+            None => format!("stopped auditioning {}", clip_name(*clip)),
+        },
         Command::RecordTakes { track, takes, .. } => {
             format!("recorded {} takes on {}", takes.len(), track_name(*track))
         }

@@ -228,6 +228,7 @@ For a musician's MIDI controller, send these commands to `POST /api/cmd/<name>` 
 | `set_record_settings` | `{"settings":{"grid":240,"replace":false}}` | Snap new notes to sixteenths and overdub a playing clip. Use `null` for the original timing or `true` for replacement. |
 | `record_scene` | `{"scene":3}` | Start a pass in the armed cells of scene 3. Each must be empty or playing. Send `{"scene":null}` to finish without stopping playback. |
 | `record_takes` | `{"track":0,"name":"Voice","len":3840,"takes":[{"notes":[{"start":0,"len":480,"pitch":60}],"midi":[]}]}` | Make one clip from passes in recording order. Notes and MIDI ticks are relative to the start of the clip. |
+| `audition_take` | `{"clip":1,"take":2}` | Hear just that pass on the live transport. Omit `take` to return to the mix or to stop if playback was stopped. |
 
 Stop or launch another scene to finish a pass. One Undo removes the pass across all recorded tracks. Finish recording before moving through history. Studio’s single-track `record` control still records on Play.
 

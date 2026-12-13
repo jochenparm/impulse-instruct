@@ -376,6 +376,11 @@ pub enum Command {
         len: u32,
         takes: Vec<TakeSpec>,
     },
+    /// Hear one take alone. Omit the take to return to the previous transport.
+    AuditionTake {
+        clip: ClipId,
+        take: Option<crate::model::TakeId>,
+    },
     /// Use a pass for the range from the first tick up to but excluding the last.
     PickTake {
         clip: ClipId,
@@ -747,6 +752,7 @@ impl Command {
                 | Command::ArmTrack { .. }
                 | Command::SetRecordInput { .. }
                 | Command::SetRecordSettings { .. }
+                | Command::AuditionTake { .. }
                 | Command::RecordScene { .. }
         )
     }
@@ -1065,6 +1071,24 @@ pub fn apply(
     } = session;
     let was_playing = perf.playing;
     let pass = perf.scene_pass.clone();
+    if perf.audition.is_some()
+        && matches!(
+            cmd,
+            Command::Play
+                | Command::Stop
+                | Command::PlaySong
+                | Command::PlayTimeline
+                | Command::LaunchScene { .. }
+                | Command::LaunchClip { .. }
+                | Command::BackToTimeline { .. }
+                | Command::StopClip { .. }
+        )
+    {
+        if author.automated() {
+            return invalid("only the user may stop a take audition");
+        }
+        perf.end_audition();
+    }
     let mut created = None;
     match cmd {
         Command::AddTrack { name, role } | Command::InsertTrack { name, role, .. } => {
@@ -1293,6 +1317,9 @@ pub fn apply(
                 );
             }
             created = Some(Created::Clip(id));
+        }
+        Command::AuditionTake { clip, take } => {
+            comp::audition(&project, &mut perf, author, *clip, *take, at_tick)?;
         }
         Command::RecordTakes {
             track,
@@ -1831,6 +1858,17 @@ pub fn apply(
         | Command::StampChord { .. } => {
             (project, created) = editing::apply(project, cmd, author)?;
         }
+    }
+    if let Some(a) = perf.audition
+        && (!perf.playing
+            || project
+                .clip(a.clip)
+                .is_none_or(|(_, clip)| clip.comp.as_ref().and_then(|c| c.take(a.take)).is_none()))
+    {
+        if author.automated() {
+            return invalid("only the user may stop a take audition");
+        }
+        perf.end_audition();
     }
     if let Some(pass) = pass {
         if !pass.matches(&project) {
