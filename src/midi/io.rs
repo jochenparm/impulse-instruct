@@ -271,6 +271,13 @@ pub enum MidiRequest {
     },
     /// Send these to `to` now.
     Send { to: Endpoint, msgs: Vec<Msg> },
+    /// Play `msg` on the track with this allocation (`Track::allocation`) while
+    /// project `epoch` is open; never on a track that has taken its place.
+    Audition {
+        epoch: u64,
+        track: Arc<()>,
+        msg: Msg,
+    },
     /// Take these as if they had just arrived from `from`: through its
     /// routes.
     /// `at`: when they arrived (default now), for recording.
@@ -687,6 +694,17 @@ impl Routing {
                 Some(end) => msgs.into_iter().for_each(|m| self.send(client, &end, m)),
                 None => log::warn!("MIDI: nothing to send to: no {to}"),
             },
+            MidiRequest::Audition { epoch, track, msg } => {
+                // Queued in `self.epoch`, which the engine plays only in that project.
+                let view = handle.view();
+                let to = (self.epoch == epoch && view.epoch() == epoch)
+                    .then(|| view.session.project.track_by_allocation(&track))
+                    .flatten();
+                match to {
+                    Some(t) => self.send(client, &End::Track(t.id), msg),
+                    None => log::debug!("MIDI: the auditioned track is gone"),
+                }
+            }
             MidiRequest::Arrive { from, msgs, at } => match self.resolve(&from, true) {
                 Some(origin) => {
                     let shown = self.shown(client, &origin).unwrap_or(client.addr());

@@ -2,6 +2,7 @@
 mod automation;
 mod ghosts;
 mod header;
+mod keyboard;
 mod roll;
 mod scale;
 mod steps;
@@ -42,6 +43,7 @@ pub(in crate::ui::next) struct Editors {
     header: header::Header,
     /// Last frame's editor was taller than the panel, so the panel scrolls.
     crowded: bool,
+    auditions: keyboard::Outbox,
 }
 
 impl Default for Editors {
@@ -57,6 +59,7 @@ impl Default for Editors {
             automation: Default::default(),
             header: Default::default(),
             crowded: false,
+            auditions: Default::default(),
         }
     }
 }
@@ -74,9 +77,19 @@ struct ClipView<'a> {
     playhead: Option<u32>,
     upcoming: Option<&'a Clip>,
     ghost_notes: &'a [(crate::model::Note, ghosts::Change)],
+    auditions: &'a keyboard::Outbox,
     agent_preview: bool,
     /// The panel scrolls with the vertical wheel; the canvases leave it alone.
     crowded: bool,
+}
+
+impl Editors {
+    /// After each frame: a held key ends when its keyboard is no longer shown, and the
+    /// MIDI thread takes what it can of the auditions. True while some still wait.
+    pub(in crate::ui::next) fn finish(&mut self, shared: &crate::conductor::Shared) -> bool {
+        self.roll.finish();
+        self.auditions.flush(shared)
+    }
 }
 
 impl ClipView<'_> {
@@ -108,7 +121,7 @@ impl ClipView<'_> {
         let painter = ui.painter_at(area);
         painter.rect_filled(area, tokens::RADIUS_MARKER, tokens::GROUND);
         for (pitch, row) in keys.into_iter().flat_map(|rows| rows.iter()) {
-            let fill = scale::row_color(self, pitch, false);
+            let fill = scale::row_color(self, pitch);
             if fill != tokens::GROUND {
                 painter.rect_filled(row, egui::CornerRadius::ZERO, fill);
             }
@@ -207,8 +220,11 @@ pub(super) fn show(
     let selection = &mut workspace.selection;
     let editors = &mut workspace.editors;
     if editors.active != Some((view.epoch(), clip_id)) {
-        let mut viewport =
-            Viewport::new(clip.notes.first().map_or(48, |n| n.pitch.saturating_sub(3)));
+        // A clip opens at its first note; an empty one where the editors were.
+        if let Some(note) = clip.notes.first() {
+            state.roll_low = note.pitch.saturating_sub(3);
+        }
+        let mut viewport = Viewport::new(state.roll_low);
         if editors
             .active
             .is_some_and(|(epoch, _)| epoch == view.epoch())
@@ -220,6 +236,7 @@ pub(super) fn show(
             mode: editors.mode,
             grid: editors.grid,
             viewport,
+            auditions: editors.auditions.clone(),
             ..Default::default()
         };
     }
@@ -247,6 +264,7 @@ pub(super) fn show(
         agent_preview: upcoming
             .is_some_and(|u| u.authors.iter().any(|a| matches!(a, Author::Agent(_)))),
         ghost_notes: &editors.ghosts.notes,
+        auditions: &editors.auditions,
         upcoming: upcoming.and(after.map(AsRef::as_ref)),
         crowded: editors.crowded,
     };
@@ -309,18 +327,15 @@ pub(super) fn show(
                             probe::identify(&ui.label(label), &ctx.id("upcoming"));
                         }
                     }
-                    if editors.mode != Mode::Automation {
+                    // The piano roll scrolls its pitches on its keyboard.
+                    if editors.mode == Mode::Steps {
                         control(
                             ui.add(
                                 egui::DragValue::new(&mut viewport.low)
                                     .prefix("Lowest key ")
                                     .range(0..=127),
                             ),
-                            &ctx.id(if editors.mode == Mode::Steps {
-                                "steps.range"
-                            } else {
-                                "view.range"
-                            }),
+                            &ctx.id("steps.range"),
                             "Lowest key",
                         );
                     }
@@ -373,6 +388,7 @@ pub(super) fn show(
                             .show(ui, &ctx, viewport, &mut state.roll_zoom, selection)
                     }
                 }
+                state.roll_low = viewport.low;
             });
         editors.crowded = scroll.content_size.y > scroll.inner_rect.height().ceil();
     });

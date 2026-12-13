@@ -269,6 +269,13 @@ impl eframe::App for Shell {
                 });
             }
         }
+        if self
+            .workspace
+            .editors
+            .finish(self.workspace.handle.shared())
+        {
+            root.ctx().request_repaint();
+        }
         self.sheet.show(root.ctx());
         self.workspace.clipboard.finish(root.ctx());
         if let Some(projects) = projects {
