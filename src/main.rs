@@ -348,7 +348,19 @@ fn run(args: Args) -> anyhow::Result<()> {
         .map_err(anyhow::Error::msg)?;
     let (to_midi, from_clock) = rtrb::RingBuffer::new(4096);
     midi::studio::open(handle.shared(), midi::studio::path());
-    midi::io::spawn(from_clock, handle.clone());
+    // The test window can listen to its own virtual keyboard without
+    // subscribing to a musician's controllers. Ordinary launches ignore it.
+    let input = if args.ui_test
+        && let Some(addr) = std::env::var_os("KM_TEST_MIDI_INPUT")
+    {
+        Some(
+            midi::io::find_port(&[], &addr.to_string_lossy())
+                .ok_or_else(|| anyhow::anyhow!("KM_TEST_MIDI_INPUT needs a client:port"))?,
+        )
+    } else {
+        None
+    };
+    midi::io::spawn_with_input(from_clock, handle.clone(), input);
     if args.link {
         kapellmeister::sync::spawn(handle.clone())?;
     }

@@ -1052,7 +1052,17 @@ fn publish_offline(shared: &Shared, project: &Project) {
 
 /// Run the MIDI thread.  Without an ALSA sequencer it logs why and
 /// discards events.
-pub fn spawn(mut events: Consumer<Timed>, handle: Handle) -> JoinHandle<()> {
+pub fn spawn(events: Consumer<Timed>, handle: Handle) -> JoinHandle<()> {
+    spawn_with_input(events, handle, None)
+}
+
+/// Optionally restrict inputs to one sequencer address. Keep outputs and
+/// port-change notifications visible so hotplug and output lookup still work.
+pub fn spawn_with_input(
+    mut events: Consumer<Timed>,
+    handle: Handle,
+    input_source: Option<Addr>,
+) -> JoinHandle<()> {
     std::thread::Builder::new()
         .name("midi-io".into())
         .spawn(move || {
@@ -1097,6 +1107,12 @@ pub fn spawn(mut events: Consumer<Timed>, handle: Handle) -> JoinHandle<()> {
                 routing.follow_recording(&view);
                 while let Some(input) = output.out.read() {
                     match input {
+                        // Addressed messages bypass subscriptions.
+                        Input::Midi { from, .. } | Input::SysEx { from, .. }
+                            if input_source.is_some_and(|source| source != from) =>
+                        {
+                            continue;
+                        }
                         Input::Changed => routing.rescan = true,
                         Input::ClientChanged(client) => {
                             routing.rescan |= routing.ports.iter().any(|p| p.client == client);
@@ -1162,7 +1178,15 @@ pub fn spawn(mut events: Consumer<Timed>, handle: Handle) -> JoinHandle<()> {
                 let rescan = std::mem::take(&mut routing.rescan);
                 if rescan {
                     match scan_ports(Some(output.out.client())) {
-                        Ok(ports) => routing.ports = ports,
+                        Ok(mut ports) => {
+                            if let Some(source) = input_source {
+                                ports.retain_mut(|p| {
+                                    p.input &= p.addr() == source;
+                                    p.input || p.output
+                                });
+                            }
+                            routing.ports = ports;
+                        }
                         Err(e) => log::warn!("MIDI: cannot list ports: {e}"),
                     }
                     // Track outputs look their ports up again as well.
