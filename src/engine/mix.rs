@@ -163,6 +163,7 @@ pub(super) struct GroupSend {
 /// A track: its instrument and inserts, its fader, its sends.
 pub struct Strip {
     pub track: TrackId,
+    pub(super) owner: Arc<()>,
     /// Its instrument and inserts; `None` for sound from outside the
     /// plugins with no insert running.
     pub chain: Option<ChainPlan>,
@@ -393,7 +394,11 @@ impl MixPlan {
             key.adopt(&mut old.keys);
         }
         for strip in &mut self.strips {
-            let Some(before) = old.strips.iter_mut().find(|o| o.track == strip.track) else {
+            let Some(before) = old
+                .strips
+                .iter_mut()
+                .find(|o| o.track == strip.track && Arc::ptr_eq(&o.owner, &strip.owner))
+            else {
                 continue;
             };
             if let (Input::Audio(new), Input::Audio(old)) = (&mut strip.input, &before.input) {

@@ -409,6 +409,7 @@ impl Engine {
             &mut |piece| {
                 if piece.epoch() == plan.epoch
                     && let Some(&index) = plan.audio.get(&piece.track())
+                    && piece.belongs_to(&plan.strips[index].owner)
                     && let mix::Input::Audio(voice) = &mut plan.strips[index].input
                 {
                     voice.write(piece, start_sample, frames, sr as u32);

@@ -223,25 +223,17 @@ fn an_export_at_the_source_rate_uses_the_original_recording() {
     }
 }
 
-#[test]
-fn live_audio_runs_on_its_own_mix_plan_and_survives_a_fader_change() {
+fn playing_audio() -> (Handle, Engine, crate::engine::PlanSender) {
     let (handle, ports, _thread) = conductor::spawn(audio_song(false), Box::new(|_| true));
-    let (mut plans, plan_ports) = plan_rings();
+    let (plans, plan_ports) = plan_rings();
     let (midi, _) = rtrb::RingBuffer::new(32);
-    let mut engine = Engine::new(
+    let engine = Engine::new(
         f64::from(RATE),
         ports,
         handle.shared().clone(),
         plan_ports,
         midi,
     );
-    let view = handle.view();
-    let mut install = |project: &crate::model::Project, epoch| {
-        let mut plan = supervisor::mix_plan(project, &[], &Default::default(), &Default::default());
-        plan.epoch = epoch;
-        assert!(plans.plans.push(Box::new(plan)).is_ok());
-    };
-    install(&view.session.project, view.epoch());
     handle
         .submit(Transaction {
             author: Author::User,
@@ -257,6 +249,19 @@ fn live_audio_runs_on_its_own_mix_plan_and_survives_a_fader_change() {
         .set_closing(false)
         .recv_timeout(Duration::from_secs(5))
         .unwrap();
+    (handle, engine, plans)
+}
+
+#[test]
+fn live_audio_runs_on_its_own_mix_plan_and_survives_a_fader_change() {
+    let (handle, mut engine, mut plans) = playing_audio();
+    let view = handle.view();
+    let mut install = |project: &crate::model::Project, epoch| {
+        let mut plan = supervisor::mix_plan(project, &[], &Default::default(), &Default::default());
+        plan.epoch = epoch;
+        assert!(plans.plans.push(Box::new(plan)).is_ok());
+    };
+    install(&view.session.project, view.epoch());
     let mut out = [0.; 128];
     engine.process(&mut out, 2, Duration::ZERO);
     let first = out;
@@ -282,4 +287,32 @@ fn live_audio_runs_on_its_own_mix_plan_and_survives_a_fader_change() {
     install(&changed, view.epoch() + 1);
     engine.process(&mut out, 2, Duration::ZERO);
     assert!(out[2 * LIMITER_DELAY..].iter().all(|v| *v == 0.));
+}
+
+#[test]
+fn neither_dry_nor_delayed_audio_can_cross_a_reused_track_id() {
+    // After Undo and adding a track the snapshot or the plan can arrive first.
+    let mut leaks = Vec::new();
+    for (snapshot_first, delay) in [(true, 0), (false, 0), (false, 64)] {
+        let (handle, mut engine, mut plans) = playing_audio();
+        let view = handle.view();
+        let mut install = |project| {
+            let mut plan =
+                supervisor::mix_plan(project, &[], &Default::default(), &Default::default());
+            plan.epoch = view.epoch();
+            plan.strips[0].delay = crate::engine::Delay::new(delay, delay);
+            assert!(plans.plans.push(Box::new(plan)).is_ok());
+        };
+        let mut out = [0.; 128];
+        if !snapshot_first {
+            install(&view.session.project);
+            engine.process(&mut out, 2, Duration::ZERO);
+        }
+        install(&audio_song(false).project);
+        engine.process(&mut out, 2, Duration::ZERO);
+        if out[2 * LIMITER_DELAY..].iter().any(|v| *v != 0.) {
+            leaks.push((snapshot_first, delay));
+        }
+    }
+    assert!(leaks.is_empty(), "leaks (snapshot first, delay) {leaks:?}");
 }

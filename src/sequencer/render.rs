@@ -47,7 +47,7 @@ pub struct TrackPlay {
     pub launch: u64,
     /// Length of a linear placement. A live or scene clip keeps playing until replaced.
     pub duration: Option<u32>,
-    pub audio: Option<Arc<crate::model::AudioClip>>,
+    pub audio: Option<audio::Source>,
     /// Ticks of the clip played before `launch`: a placement's offset.
     pub offset: u32,
     pub notes: Arc<Vec<Note>>,
@@ -129,7 +129,7 @@ pub fn compile_playback(
             len: clip.len.max(1),
             launch,
             duration: None,
-            audio: clip.audio.clone(),
+            audio: audio::Source::for_clip(owner, clip),
             offset: 0,
             notes: notes.clone(),
             automation: Arc::new(clip.automation.clone()),
@@ -1066,11 +1066,11 @@ fn play_clip(
             }
         }
     }
-    if let Some(clip) = track.audio.as_deref() {
+    if let Some(source) = &track.audio {
         audio(audio::Piece {
             snap,
             track,
-            clip,
+            source,
             launch: launch_tick,
             span,
         });
