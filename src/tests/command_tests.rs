@@ -524,6 +524,21 @@ fn audio_edits_are_atomic_and_keep_the_recording_and_clip_identity() {
         (50, 450, 0.5, false, true)
     );
     assert_eq!((a.fade_in.ticks, a.fade_out.curve), (3, 0.5));
+    let pins = |tick: u32| {
+        let args = json!({"clip":1, "warp":{"enabled":true, "mode":"tones", "bpm":120., "transpose":-1, "detune":-50, "markers":[{"frame":200,"tick":tick}]}});
+        from_named("set_audio_warp", args.as_object().unwrap().clone()).unwrap()
+    };
+    assert!(matches!(
+        run(after.clone(), Author::Api, vec![pins(20)]),
+        Err(Refusal::Invalid(_))
+    ));
+    let warped = run(after.clone(), Author::Api, vec![pins(10)])
+        .unwrap()
+        .session;
+    let shifted = warped.project.tracks[0].clips[0].audio.as_ref().unwrap();
+    assert!(Arc::ptr_eq(&pcm, shifted.media.pcm().unwrap()));
+    assert_eq!(shifted.warped().unwrap().warp.semitones(), -1.5);
+    assert!(a.warp.is_none());
     let changed = run(
         after.clone(),
         Author::User,
@@ -557,6 +572,14 @@ fn audio_edits_are_atomic_and_keep_the_recording_and_clip_identity() {
     )
     .unwrap()
     .session;
+    assert!(matches!(
+        run(
+            locked.clone(),
+            Author::Agent("Producer".into()),
+            vec![pins(10)]
+        ),
+        Err(Refusal::Locked(_))
+    ));
     assert!(matches!(
         run(locked, Author::Agent("Producer".into()), vec![patch]),
         Err(Refusal::Locked(_))

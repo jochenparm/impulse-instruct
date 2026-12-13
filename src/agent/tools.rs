@@ -57,6 +57,7 @@ const PLAYER_COMMANDS: &[&str] = &[
     "delete_take",
     "duplicate_clip",
     "edit_audio_clip",
+    "set_audio_warp",
     "edit_notes",
     "flatten_comp",
     "fold_to_scale",

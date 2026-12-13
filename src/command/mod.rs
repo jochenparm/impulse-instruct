@@ -475,6 +475,12 @@ pub enum Command {
         fade_in: Option<crate::model::audio::Fade>,
         fade_out: Option<crate::model::audio::Fade>,
     },
+    /// Pin source frames to beats. Disable warp to play at the recorded
+    /// speed while retaining the marker positions and pitch settings.
+    SetAudioWarp {
+        clip: ClipId,
+        warp: crate::model::audio::Warp,
+    },
     /// Loop length in ticks; notes starting at or after it are removed.
     SetClipLength {
         clip: ClipId,
@@ -1504,6 +1510,7 @@ pub fn apply(
                     media: media.clone(),
                     start: 0,
                     end: media.frames,
+                    warp: None,
                     ..audio.as_ref().clone()
                 };
                 replacement.check(c.len).map_err(Refusal::Invalid)?;
@@ -1606,6 +1613,17 @@ pub fn apply(
                 audio.fade_in = fade_in.unwrap_or(audio.fade_in);
                 audio.fade_out = fade_out.unwrap_or(audio.fade_out);
                 audio.check(c.len).map_err(Refusal::Invalid)?;
+                Ok(edited)
+            })?;
+        }
+        Command::SetAudioWarp { clip, warp } => {
+            project = edit_clip(project, author, *clip, |c| {
+                let mut edited = c.clone();
+                let Some(audio) = &mut edited.audio else {
+                    return invalid(format!("{clip} is not an audio clip"));
+                };
+                warp.check(&audio.media).map_err(Refusal::Invalid)?;
+                Arc::make_mut(audio).warp = Some(warp.clone());
                 Ok(edited)
             })?;
         }

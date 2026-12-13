@@ -115,9 +115,7 @@ fn converted(source: &MediaRef, pcm: &Arc<Pcm>, rate: u32) -> Result<Arc<Pcm>, S
     let count = source.at_rate(source.frames, rate);
     let mut samples = result.as_chunks::<2>().0.to_vec();
     samples.resize(count, [0.; 2]);
-    let mut prepared = Pcm::new(rate, samples);
-    prepared.original = Some(native.clone());
-    Ok(Arc::new(prepared))
+    Ok(Arc::new(Pcm::converted(rate, samples, native.clone())))
 }
 
 pub(crate) fn prepare(
