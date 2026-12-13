@@ -388,11 +388,13 @@ impl Timeline {
 }
 
 pub(super) fn track_header(
+    timeline: &mut Timeline,
     ui: &mut Ui,
     track: &Arc<Track>,
     selected: bool,
     button: &Response,
     frame: &LaneFrame<'_>,
+    source: Option<&takes::Source>,
 ) {
     let rect = button.rect;
     let card = rect
@@ -425,10 +427,13 @@ pub(super) fn track_header(
     );
     label(&paint, name, &track.name, TEXT);
     let clips = track.clips.len();
-    let caption = track
-        .owner
-        .clone()
-        .unwrap_or_else(|| format!("{clips} clip{}", if clips == 1 { "" } else { "s" }));
+    let caption = match source {
+        Some(source) => source.caption(),
+        None => track
+            .owner
+            .clone()
+            .unwrap_or_else(|| format!("{clips} clip{}", if clips == 1 { "" } else { "s" })),
+    };
     button.widget_info(|| {
         WidgetInfo::selected(Role::Button, button.enabled(), selected, &track.name)
     });
@@ -464,7 +469,8 @@ pub(super) fn track_header(
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
     row.spacing_mut().item_spacing.x = SPACE_XS;
-    if buttons.width() >= 4. * BUTTON_HEIGHT + 3. * SPACE_XS {
+    let slots = if source.is_some() { 5. } else { 4. };
+    if buttons.width() >= slots * BUTTON_HEIGHT + (slots - 1.) * SPACE_XS {
         controls.switches(&mut row, &base, Some(locked));
     } else {
         let more = kit::icon_action(
@@ -476,6 +482,9 @@ pub(super) fn track_header(
         egui::Popup::menu(&more).show(|ui| {
             ui.horizontal(|ui| controls.switches(ui, &base, Some(locked)));
         });
+    }
+    if let Some(source) = source {
+        timeline.flatten_button(&mut row, frame, source);
     }
 }
 
@@ -562,8 +571,17 @@ fn clip_block(
         StrokeKind::Inside,
     );
     let mut name_rect = r.shrink2(egui::Vec2::X * SPACE_XS);
-    name_rect.max.y = name_rect.center().y;
+    name_rect.max.y = if clip.comp.is_some() {
+        r.top() + SPACE_XL
+    } else {
+        name_rect.center().y
+    };
     label(&paint, name_rect, &clip.name, TEXT);
+    if clip.comp.is_some() {
+        let body = r.with_min_y(name_rect.bottom());
+        takes::paint(&paint, axis, body, placement, clip, color, None);
+        return;
+    }
     if clip.notes.is_empty() || clip.len == 0 {
         return;
     }
@@ -598,9 +616,23 @@ fn clip_block(
     }
 }
 
-/// The notes a placement's miniature shows from tick `from` to `to`: start
-/// and end on the timeline, and pitch, as its clip loops in it from its
-/// offset on.
+/// Visible loop origins, including the partly trimmed first pass.
+pub(super) fn loops(
+    placement: Placement,
+    len: u32,
+    from: f64,
+    to: f64,
+) -> impl Iterator<Item = f64> {
+    let first = f64::from(placement.start) - f64::from(placement.offset);
+    let ticks = f64::from(len.max(1));
+    let first_loop = ((from - first) / ticks).floor().max(0.0) as u64;
+    let end = to.min(f64::from(placement.end()));
+    (first_loop..)
+        .map(move |pass| first + pass as f64 * ticks)
+        .take_while(move |origin| *origin < end)
+}
+
+/// Visible note starts, ends and pitches in song ticks.
 fn shown(
     placement: Placement,
     clip: &Clip,
@@ -608,21 +640,15 @@ fn shown(
     to: f64,
 ) -> impl Iterator<Item = (f64, f64, u8)> + '_ {
     let start = f64::from(placement.start);
-    let first = start - f64::from(placement.offset);
-    let loop_ticks = f64::from(clip.len.max(1));
-    let first_loop = ((from - first) / loop_ticks).floor().max(0.0) as u64;
     let end = to.min(f64::from(placement.end()));
-    (first_loop..)
-        .map(move |pass| first + pass as f64 * loop_ticks)
-        .take_while(move |origin| *origin < end)
-        .flat_map(move |origin| {
-            clip.notes
-                .iter()
-                .map(move |n| (origin + f64::from(n.start), n))
-                .take_while(move |(at, _)| *at < end)
-                .filter(move |(at, _)| *at >= start)
-                .map(|(at, n)| (at, at + f64::from(n.len), n.pitch))
-        })
+    loops(placement, clip.len, from, to).flat_map(move |origin| {
+        clip.notes
+            .iter()
+            .map(move |n| (origin + f64::from(n.start), n))
+            .take_while(move |(at, _)| *at < end)
+            .filter(move |(at, _)| *at >= start)
+            .map(|(at, n)| (at, at + f64::from(n.len), n.pitch))
+    })
 }
 
 #[cfg(test)]

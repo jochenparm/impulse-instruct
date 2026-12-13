@@ -87,6 +87,53 @@ fn note(start: u32, len: u32, pitch: u8) -> NoteSpec {
 }
 
 #[test]
+fn a_live_solo_never_substitutes_a_take_in_the_exported_mix_or_stem() {
+    use crate::{
+        command::TakeSpec,
+        model::{ClipId, TakeId},
+    };
+    let session = song(1, vec![], None);
+    let clip = ClipId(session.project.next_id);
+    let tx = Transaction {
+        author: Author::User,
+        label: "Preview".into(),
+        at: At::Now,
+        cmds: vec![
+            Command::RecordTakes {
+                track: TRACK,
+                name: "Hook".into(),
+                len: 960,
+                takes: [0, 240]
+                    .map(|start| TakeSpec {
+                        notes: vec![note(start, 120, 69)],
+                        midi: vec![],
+                    })
+                    .into(),
+            },
+            Command::PlaceClip {
+                clip,
+                start: 0,
+                len: 960,
+                offset: None,
+            },
+            Command::PlayTimeline,
+            Command::AuditionTake {
+                clip,
+                take: Some(TakeId(1)),
+            },
+        ],
+    };
+    let live = apply_tx(session, &tx, 0).unwrap().session;
+    assert_eq!(live.perf.audition.unwrap().take, TakeId(1));
+    let mut job = job(live, 0, 960, 0.);
+    job.stems = vec![ListenPoint::Track(TRACK)];
+    let Some(rendered) = bounce(&job) else { return };
+    for frames in [&rendered.master, &rendered.stems[0].1] {
+        assert_eq!(first_sound(&left(frames)), Some(240 * SAMPLES_PER_TICK));
+    }
+}
+
+#[test]
 fn a_bypassed_instrument_keeps_a_silent_stem_and_leaves_other_tracks_alone() {
     let mut session = song(2, a4_all_bar(), Some(0));
     std::sync::Arc::make_mut(&mut session.project.tracks[0])
