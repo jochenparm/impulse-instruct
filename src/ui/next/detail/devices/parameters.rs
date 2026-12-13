@@ -2,16 +2,16 @@ use super::{Actions, Chain, Device, Place, identify, kit, modulation, prefix, to
 use crate::ui::next::kit::icon::Icon;
 use crate::{
     agent::profile::Profile,
-    command::{Author, Command},
+    command::Command,
     conductor::{Handle, InsertParamTarget},
     engine::{params::Parameters, supervisor::SlotKey},
     midi::router::LearnTarget,
-    model::{LockTarget, ParamTarget, Project, TrackId},
+    model::{LockTarget, ParamTarget, TrackId},
     ui::{instrument::plain_value, next::devices::first_params},
 };
 use egui::{Key, Ui};
 use km_ipc::wire::ParamInfo;
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, sync::Arc, time::Instant};
 
 #[derive(Default)]
 pub(super) struct Panel {
@@ -77,23 +77,6 @@ struct Drag {
     before: f64,
     value: f64,
     position: f32,
-}
-
-fn configured(project: &Project, place: Place, plugin: &str, id: u32) -> Option<f64> {
-    match place {
-        Place::Instrument(track) => {
-            let instr = project.track(track)?.instrument.as_ref()?;
-            (instr.plugin == plugin)
-                .then(|| instr.params.get(&id).copied())
-                .flatten()
-        }
-        Place::Insert(insert) => {
-            let (_, _, effect) = project.insert(insert)?;
-            (effect.plugin == plugin)
-                .then(|| effect.params.get(&id).copied())
-                .flatten()
-        }
-    }
 }
 
 /// A lock at the top right of a knob's dial: agents leave this parameter alone.
@@ -252,18 +235,14 @@ impl Panel {
             .iter()
             .find(|(id, _)| *id == p.id)
             .map(|(_, m)| m);
-        let prepared = chain.view.upcoming.as_ref().filter(|up| {
-            up.authors.iter().any(|a| matches!(a, Author::Agent(_)))
-                && configured(&up.project, device.place, &device.plugin, p.id).is_some_and(|next| {
-                    Some(next)
-                        != configured(
-                            chain.view.project_at(chain.handle.clock().1),
-                            device.place,
-                            &device.plugin,
-                            p.id,
-                        )
-                })
-        });
+        let player = super::players::hint(
+            chain.view,
+            chain.track,
+            device.place,
+            chain.tick,
+            p,
+            Instant::now(),
+        );
         let value = format!("{:.3} {}", plain_value(p, position), p.unit)
             .trim_end()
             .to_owned();
@@ -272,7 +251,7 @@ impl Panel {
             readout: Some(&value),
             hover_keys: true,
             modulation: modulator.map(|m| (norm(p, m.min), norm(p, m.max))),
-            upcoming: prepared.is_some(),
+            agent_ring: player.is_some(),
             step: (p.steps > 0).then(|| 1.0 / p.steps as f32),
         };
         let response = ui
@@ -383,20 +362,11 @@ impl Panel {
         if let Some(m) = modulator {
             hint.push_str(&format!(" · {:?} {:.3}–{:.3}", m.shape, m.min, m.max));
         }
-        if let Some(up) = prepared {
-            let authors = up
-                .authors
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(", ");
-            hint.push_str(&format!(
-                " · {authors}, bar {}",
-                (chain.view.session.project)
-                    .bars(&chain.view.session.perf)
-                    .bar_of(up.landing_bar)
-                    + 1
-            ));
+        if let Some(player) = player {
+            hint.push_str(" · ");
+            hint.push_str(&player);
+            ui.ctx()
+                .accesskit_node_builder(response.id, |node| node.set_description(player));
         }
         let rect = response.on_hover_text(hint).rect;
         modulator.map(|_| {

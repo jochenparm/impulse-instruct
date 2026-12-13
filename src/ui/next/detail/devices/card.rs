@@ -782,6 +782,7 @@ mod tests {
         track.inserts = [1, 2]
             .map(|id| Insert {
                 allocation: Default::default(),
+                knob_players: Default::default(),
                 midi_effect: false,
                 id: InsertId(id),
                 plugin: "clap:delay".into(),

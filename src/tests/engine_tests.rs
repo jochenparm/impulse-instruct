@@ -571,6 +571,7 @@ fn every_path_in_the_mix_plan_is_as_late_as_the_latest() {
     use crate::model::{Bus, BusId, Insert, Send};
     let insert = |id, bypass| Insert {
         allocation: Default::default(),
+        knob_players: Default::default(),
         midi_effect: false,
         id: InsertId(id),
         plugin: "clap:kapellmeister.test.delay".into(),

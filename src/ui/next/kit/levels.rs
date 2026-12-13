@@ -382,8 +382,7 @@ pub fn knob(ui: &mut Ui, id: &str, name: &str, value: &mut f32, color: Color32) 
     parameter_knob(ui, id, name, value, color, KnobFace::default())
 }
 
-/// A device may modulate part of its parameter range or have a change queued
-/// for the next bar. Both decorations describe published project data.
+/// A device can show its modulation range and the last or pending agent edit.
 #[derive(Default)]
 pub struct KnobFace<'a> {
     pub hover_keys: bool,
@@ -391,7 +390,7 @@ pub struct KnobFace<'a> {
     pub compact: bool,
     pub readout: Option<&'a str>,
     pub modulation: Option<(f32, f32)>,
-    pub upcoming: bool,
+    pub agent_ring: bool,
     pub step: Option<f32>,
 }
 
@@ -503,8 +502,18 @@ pub fn parameter_knob(
                 .collect();
             painter.add(Shape::line(points, Stroke::new(tokens::SPACE_XS, color)));
         };
+        // The player ring reaches the sides of the control. Keep the
+        // hover and keyboard outline behind it.
+        outline(ui, &response, tokens::RADIUS_SMALL);
         arc(1.0, tokens::GROUND);
         arc(*value, color);
+        if face.agent_ring {
+            painter.circle_stroke(
+                center,
+                radius + tokens::SPACE_XS - tokens::STROKE_WIDTH * 0.5,
+                Stroke::new(tokens::STROKE_WIDTH, tokens::AGENT),
+            );
+        }
         if let Some((low, high)) = face.modulation {
             let outer = radius + tokens::STROKE_WIDTH;
             for i in 0..=32 {
@@ -517,13 +526,6 @@ pub fn parameter_knob(
                     );
                 }
             }
-        }
-        if face.upcoming {
-            painter.circle_stroke(
-                center,
-                radius + tokens::SPACE_XS,
-                Stroke::new(tokens::HAIRLINE, tokens::AGENT),
-            );
         }
         let face_radius = radius - tokens::SPACE_XS;
         let body = Rect::from_center_size(center, Vec2::splat(face_radius * 2.0));
@@ -558,7 +560,6 @@ pub fn parameter_knob(
                 tokens::TEXT_MUTED,
             );
         }
-        outline(ui, &response, tokens::RADIUS_SMALL);
         response.widget_info(|| WidgetInfo::slider(response.enabled(), f64::from(*value), name));
         ui.ctx().accesskit_node_builder(response.id, |node| {
             node.set_min_numeric_value(0.0);
