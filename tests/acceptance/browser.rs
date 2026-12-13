@@ -265,8 +265,11 @@ fn ci_next_browser_midi_files() {
             10.0,
             |app| {
                 let tree = app.tree();
-                let [right, top, _, bottom] = tree.by_id("panel.browser.resize")?.bounds?;
-                // Each file control remains in the Browser, regardless of the center view.
+                let [rail_right, rail_top, _, rail_bottom] =
+                    tree.by_id("panel.browser.resize")?.bounds?;
+                let [left, top, right, bottom] = tree.by_id("browser.actions.viewport")?.bounds?;
+                // The inspector scrolls inside the rail. A control can be within
+                // the rail's bounds while only its bottom edge is visible.
                 for id in [
                     "midi-file",
                     "midi-file.path",
@@ -274,7 +277,11 @@ fn ci_next_browser_midi_files() {
                     "midi-file.export",
                 ] {
                     let [x, y, end, lower] = tree.by_id(id)?.bounds?;
-                    if x < 0.0 || y < top || end > right || lower > bottom {
+                    if x < left.max(0.0)
+                        || y < top.max(rail_top)
+                        || end > right.min(rail_right)
+                        || lower > bottom.min(rail_bottom)
+                    {
                         return None;
                     }
                 }
