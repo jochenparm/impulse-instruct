@@ -434,6 +434,12 @@ fn apply_files(
         }
         changes.push((path, held, desired, before));
     }
+    if changes.is_empty() {
+        return Ok(());
+    }
+    // Exclude folder inspection only during installation, never while running Git.
+    let folder = fs::File::open(&git.dir).map_err(|e| e.to_string())?;
+    folder.lock().map_err(|e| e.to_string())?;
     for (path, held, desired, before) in changes {
         if desired.is_some() {
             create_parent(path.parent().expect("project file has a parent"))

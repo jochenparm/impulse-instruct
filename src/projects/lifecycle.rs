@@ -671,6 +671,54 @@ impl Handle {
 
 #[cfg(test)]
 #[test]
+fn listing_observes_a_complete_save_and_still_reports_a_lost_track() {
+    use super::{folder, recovery};
+    use std::sync::mpsc;
+
+    let home = recovery::staging_dir(&std::env::temp_dir()).unwrap();
+    let directory = Directory::new(home.clone()).unwrap();
+    let dir = directory.root.join("Song");
+    let mut content = Content::default();
+    content
+        .project
+        .tracks
+        .push(Arc::new(crate::model::Track::new(
+            crate::model::TrackId(0),
+            "Bass".into(),
+            crate::model::Role::Bass,
+        )));
+    content.project.next_id = 1;
+    let mut files = folder::files(&content).unwrap();
+    let track = "tracks/0/track.json";
+    let bytes = files.remove(track).unwrap();
+    fs::create_dir_all(dir.join("tracks/0")).unwrap();
+    fs::create_dir(dir.join("local")).unwrap();
+    let writer = fs::File::open(&dir).unwrap();
+    writer.lock().unwrap();
+    for (path, data) in files {
+        fs::write(dir.join(path), data).unwrap();
+    }
+    std::thread::scope(|scope| {
+        let (send, receive) = mpsc::channel();
+        let listing = &directory;
+        scope.spawn(move || send.send(listing.list()).unwrap());
+        assert!(matches!(
+            receive.recv_timeout(Duration::from_millis(100)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+        fs::write(dir.join(track), bytes).unwrap();
+        drop(writer);
+        let rows = receive.recv_timeout(WAIT).unwrap().unwrap();
+        assert_eq!(rows[0].error, None);
+    });
+    fs::remove_file(dir.join(track)).unwrap();
+    let rows = directory.list().unwrap();
+    assert!(rows[0].error.as_ref().unwrap().contains("track 0"));
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[cfg(test)]
+#[test]
 fn a_failed_duplicate_keeps_its_stage_while_a_git_helper_holds_it() {
     let home = super::recovery::staging_dir(&std::env::temp_dir()).unwrap();
     let directory = Directory::new(home.clone()).unwrap();

@@ -373,10 +373,15 @@ pub(super) fn rename_new(old: &Path, new: &Path) -> Result<(), String> {
 }
 
 pub(super) fn inspect_folder(dir: &Path) -> Result<(), String> {
+    // Take one snapshot of the files across the journal's multi-file install.
+    let folder = fs::File::open(dir).map_err(|e| e.to_string())?;
+    folder.lock_shared().map_err(|e| e.to_string())?;
     if let Owner::Foreign(why) = owner(dir) {
         return Err(why);
     }
-    read(&project_files(dir, &mut Vec::new())?)?;
+    let files = project_files(dir, &mut Vec::new())?;
+    drop(folder);
+    read(&files)?;
     offline_revision(dir)?;
     Ok(())
 }
