@@ -640,7 +640,8 @@ impl App {
             self.display.button(button, false);
         }
         self.display.sync();
-        self.wait_frames(tree.frame);
+        // Input can arrive several frames after we read the control's bounds.
+        self.wait_frames(self.frame());
     }
 
     pub fn expand_rail(&self, name: &str) {
