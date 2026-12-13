@@ -24,6 +24,12 @@ const SHIFT: u32 = 0xffe1;
 /// A point in a plugin window and its expected RGB colour.
 pub type PanelPixel = ((i32, i32), [u8; 3]);
 
+/// X11 pads each RGB pixel to four bytes. Only visible changes count.
+fn has_multiple_colours(data: &[u8]) -> bool {
+    let pixels = data.as_chunks::<4>().0;
+    pixels.windows(2).any(|pair| pair[0][..3] != pair[1][..3])
+}
+
 impl Display {
     pub fn open() -> Self {
         let (conn, screen) = x11rb::connect(None).expect("the virtual display answers");
@@ -141,9 +147,8 @@ impl Display {
         (geometry.width, geometry.height)
     }
 
-    /// How many different colours the `width` by `height` pixels at `x`, `y`
-    /// of the screen show (1 for an area not painted yet).
-    pub fn colours(&self, x: i32, y: i32, width: u16, height: u16) -> usize {
+    /// Whether this part of the screen shows more than a blank canvas.
+    pub fn painted(&self, x: i32, y: i32, width: u16, height: u16) -> bool {
         let image = self
             .conn
             .get_image(
@@ -158,16 +163,7 @@ impl Display {
             .expect("get_image")
             .reply()
             .expect("the screen's pixels");
-        let mut seen: Vec<[u8; 3]> = image
-            .data
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|&[b, g, r, _]| [r, g, b])
-            .collect();
-        seen.sort_unstable();
-        seen.dedup();
-        seen.len()
+        has_multiple_colours(&image.data)
     }
 
     /// The colour of the screen's pixel at `x`, `y`.
@@ -362,6 +358,7 @@ impl Display {
                 expected,
                 "plugin panel is covered at ({px}, {py})"
             );
+            assert!(has_multiple_colours(&image.data), "plugin panel is blank");
         }
         let rgb: Vec<u8> = image
             .data
@@ -532,6 +529,14 @@ pub fn char_keysym(c: char) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_blank_panel_stays_blank_when_only_the_padding_bytes_differ() {
+        let mut pixels = [212, 206, 205, 0, 212, 206, 205, 255, 212, 206, 205, 0];
+        assert!(!has_multiple_colours(&pixels));
+        pixels[10] += 1;
+        assert!(has_multiple_colours(&pixels));
+    }
 
     #[test]
     fn chords_name_modifiers_then_the_key() {
