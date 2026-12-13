@@ -8,11 +8,13 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
+use super::router::RouterStatus;
+use crate::model::Track;
 use crate::model::routing::{Kind, Match, Msg};
 
 /// How many bytes of a SysEx packet the monitor keeps: any parameter's whole
@@ -228,8 +230,79 @@ pub fn stats(records: &[Record], now: u64, hanging_after: u64) -> Vec<PortStats>
         .collect()
 }
 
+pub(crate) type PortNames = BTreeMap<(i32, i32), Arc<PortName>>;
+
+pub(crate) struct PortName {
+    // The address prefix can appear or disappear between note-on and note-off.
+    pub source: Option<Arc<str>>,
+    pub label: Arc<str>,
+}
+
+/// Use the same names in the port picker and in the event stream. Put the
+/// address first when a short label could refer to more than one port.
+pub(crate) fn port_names(status: &RouterStatus, tracks: &[Arc<Track>]) -> PortNames {
+    let mut names = BTreeMap::new();
+    for p in &status.ports {
+        names.insert((p.client, p.port), p.name.as_str());
+    }
+    if let Some(client) = status.client {
+        for p in &status.virtual_ports {
+            names.insert((client, p.port), p.name.as_str());
+        }
+    }
+    for track in tracks {
+        names.insert((TRACK_CLIENT, track.id.0 as i32), track.name.as_str());
+    }
+    let mut counts = BTreeMap::new();
+    for &name in names.values() {
+        *counts.entry(name).or_insert(0) += 1;
+    }
+    names
+        .into_iter()
+        .map(|(addr @ (client, port), name)| {
+            let source: Arc<str> = name.into();
+            let label = if counts[name] == 1 {
+                source.clone()
+            } else if client == TRACK_CLIENT {
+                Arc::from(format!("Track {port} · {name}"))
+            } else {
+                Arc::from(format!("{client}:{port} · {name}"))
+            };
+            (
+                addr,
+                Arc::new(PortName {
+                    source: Some(source),
+                    label,
+                }),
+            )
+        })
+        .collect()
+}
+
+/// Copy just the label, before an ALSA address can be reused. Unknown
+/// addresses stay unknown even if the monitor thread drains after a rescan.
+pub(crate) struct NamedTap {
+    tap: Tap,
+    name: Option<Arc<PortName>>,
+}
+
+impl Tap {
+    pub(crate) fn named(self, names: &PortNames) -> NamedTap {
+        NamedTap {
+            name: names.get(&(self.client, self.port)).cloned(),
+            tap: self,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct Entry {
+    pub record: Record,
+    pub name: Arc<PortName>,
+}
+
 struct Log {
-    records: VecDeque<Record>,
+    records: VecDeque<Entry>,
     next: u64,
     capture: Option<(PathBuf, std::io::BufWriter<std::fs::File>)>,
 }
@@ -237,6 +310,7 @@ struct Log {
 /// The log the API and the window read.
 pub struct Monitor {
     epoch: Instant,
+    names: RwLock<Arc<PortNames>>,
     log: Mutex<Log>,
 }
 
@@ -244,6 +318,7 @@ impl Default for Monitor {
     fn default() -> Self {
         Monitor {
             epoch: Instant::now(),
+            names: RwLock::default(),
             log: Mutex::new(Log {
                 records: VecDeque::new(),
                 next: 1,
@@ -268,15 +343,28 @@ impl Monitor {
         self.ns(Instant::now())
     }
 
-    /// Add what the MIDI thread saw, in order.
+    pub(crate) fn set_names(&self, names: Arc<PortNames>) {
+        *self.names.write().unwrap_or_else(|e| e.into_inner()) = names;
+    }
+
+    pub(crate) fn names(&self) -> Arc<PortNames> {
+        self.names.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Direct writers take the current names once per batch.
     pub fn push(&self, taps: impl IntoIterator<Item = Tap>) {
+        let names = self.names();
+        self.push_named(taps.into_iter().map(|tap| tap.named(&names)));
+    }
+
+    pub(crate) fn push_named(&self, taps: impl IntoIterator<Item = NamedTap>) {
         let mut log = self.log();
         let Log {
             records,
             next,
             capture,
         } = &mut *log;
-        for mut tap in taps {
+        for NamedTap { mut tap, name } in taps {
             let decoded = tap
                 .profile
                 .as_ref()
@@ -308,28 +396,84 @@ impl Monitor {
             if records.len() == LOG {
                 records.pop_front();
             }
-            records.push_back(record);
+            let name = name.unwrap_or_else(|| {
+                Arc::new(PortName {
+                    source: None,
+                    label: if record.client == TRACK_CLIENT {
+                        format!("track {}", record.port).into()
+                    } else {
+                        format!("{}:{}", record.client, record.port).into()
+                    },
+                })
+            });
+            records.push_back(Entry { record, name });
         }
     }
 
     /// Records after `seq` that `filter` keeps, the oldest first, at most
     /// `limit` of the newest.
     pub fn since(&self, seq: u64, filter: &Filter, limit: usize) -> Vec<Record> {
-        let log = self.log();
-        let kept: Vec<Record> = log
+        self.recent(seq, filter, limit, |entry| entry.record.clone())
+    }
+
+    pub(crate) fn entries_since(&self, seq: u64, limit: usize) -> Vec<Entry> {
+        self.recent(seq, &Filter::default(), limit, Entry::clone)
+    }
+
+    fn recent<T>(
+        &self,
+        seq: u64,
+        filter: &Filter,
+        limit: usize,
+        read: impl Fn(&Entry) -> T,
+    ) -> Vec<T> {
+        let mut records: Vec<_> = self
+            .log()
             .records
             .iter()
-            .filter(|r| r.seq > seq && filter.keeps(r))
-            .cloned()
+            .rev()
+            .take_while(|entry| entry.record.seq > seq)
+            .filter(|entry| filter.keeps(&entry.record))
+            .take(limit)
+            .map(read)
             .collect();
-        let skip = kept.len().saturating_sub(limit);
-        kept[skip..].to_vec()
+        records.reverse();
+        records
     }
 
     /// Statistics over the whole log; notes held a second count as hanging.
     pub fn stats(&self) -> Vec<PortStats> {
-        let records: Vec<Record> = self.log().records.iter().cloned().collect();
+        let records: Vec<Record> = self
+            .log()
+            .records
+            .iter()
+            .map(|e| e.record.clone())
+            .collect();
         stats(&records, self.now(), 1_000_000_000)
+    }
+
+    /// The API groups by address. Studio labels activity and held notes by
+    /// device, so keep messages from previous occupants out of its counts.
+    pub(crate) fn named_stats(&self) -> Vec<(Arc<PortName>, PortStats)> {
+        let current = self.names();
+        let mut sources = BTreeMap::new();
+        for Entry { name, record } in self.entries_since(0, LOG) {
+            let id = (record.client, record.port);
+            let records = sources.entry((id, name.source.clone())).or_insert_with(|| {
+                let display = current.get(&id).filter(|p| p.source == name.source);
+                (display.cloned().unwrap_or(name), Vec::new())
+            });
+            records.1.push(record);
+        }
+        let now = self.now();
+        sources
+            .into_values()
+            .flat_map(|(name, records)| {
+                stats(&records, now, 1_000_000_000)
+                    .into_iter()
+                    .map(move |stat| (name.clone(), stat))
+            })
+            .collect()
     }
 
     pub fn clear(&self) {

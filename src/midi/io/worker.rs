@@ -12,7 +12,12 @@ use super::{
     track_controls::TrackControls, track_notes_in, track_output,
 };
 use crate::clock::Timed;
-use crate::midi::{clock_sync::Motion, modulation, monitor::Observed, seq::Input};
+use crate::midi::{
+    clock_sync::Motion,
+    modulation,
+    monitor::{NamedTap, Observed},
+    seq::Input,
+};
 
 /// Taps the MIDI thread can hand the monitor before it drains them.
 const TAPS: usize = 8192;
@@ -81,7 +86,7 @@ impl Routing {
 }
 
 /// Drain the MIDI thread's taps into the monitor until the thread ends.
-fn spawn_monitor(mut drained: Consumer<Tap>, shared: Arc<Shared>) {
+fn spawn_monitor(mut drained: Consumer<NamedTap>, shared: Arc<Shared>) {
     let drain = move || {
         let mut batch = Vec::new();
         while !drained.is_abandoned() || !drained.is_empty() {
@@ -89,7 +94,7 @@ fn spawn_monitor(mut drained: Consumer<Tap>, shared: Arc<Shared>) {
                 batch.push(tap);
             }
             if !batch.is_empty() {
-                shared.monitor.push(batch.drain(..));
+                shared.monitor.push_named(batch.drain(..));
             }
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -201,7 +206,7 @@ pub(crate) fn spawn_with_ports(
                             time,
                         } => {
                             let at = time.map_or_else(Instant::now, |t| arrival(output.origin, t));
-                            let _ = routing.taps.push(Tap {
+                            routing.observe(Tap {
                                 at,
                                 dir: Dir::In,
                                 client: from.client,

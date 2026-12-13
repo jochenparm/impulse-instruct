@@ -6,53 +6,27 @@ use crate::library::Destination;
 use egui::{ComboBox, Label};
 
 impl MonitorPanel {
-    pub(super) fn port_names(
-        &self,
-        status: &RouterStatus,
-        project: &Project,
-        new: &[Record],
-    ) -> Ports {
-        let mut names = Ports::new();
-        for p in &status.ports {
-            let label = p.name.clone();
-            names.insert((p.client, p.port), label);
-        }
-        if let Some(client) = status.client {
-            for p in &status.virtual_ports {
-                names.insert((client, p.port), p.name.clone());
-            }
-        }
-        for (c, p) in self
-            .shown
+    pub(super) fn port_names(&self, current: &PortNames) -> PortNames {
+        let mut names: PortNames = current
             .iter()
-            .map(|(record, _)| record)
-            .chain(new)
-            .map(|r| (r.client, r.port))
-            .chain(self.stats.iter().map(|s| (s.client, s.port)))
-        {
+            .filter(|((client, _), _)| *client != TRACK_CLIENT)
+            .map(|(&id, name)| (id, name.clone()))
+            .collect();
+        // Keep disconnected endpoints selectable. A live replacement gets
+        // its own name in the picker, never on a previous endpoint's row.
+        for entry in self.shown.iter().rev() {
+            let id = (entry.record.client, entry.record.port);
             names
-                .entry((c, p))
-                .or_insert_with(|| port_name(status, project, c, p));
+                .entry(id)
+                .or_insert_with(|| current.get(&id).unwrap_or(&entry.name).clone());
         }
-        // Put the address first so the short chip and truncated log column
-        // still distinguish two ports with the same long name.
-        let mut counts = BTreeMap::new();
-        for name in names.values() {
-            *counts.entry(name.as_str()).or_insert(0) += 1;
+        for (name, stat) in &self.stats {
+            let id = (stat.client, stat.port);
+            names
+                .entry(id)
+                .or_insert_with(|| current.get(&id).unwrap_or(name).clone());
         }
         names
-            .iter()
-            .map(|(&(client, port), name)| {
-                let label = if counts[name.as_str()] == 1 {
-                    name.clone()
-                } else if client == TRACK_CLIENT {
-                    format!("Track {port} · {name}")
-                } else {
-                    format!("{client}:{port} · {name}")
-                };
-                ((client, port), label)
-            })
-            .collect()
     }
 
     pub(super) fn sidebar(&self, ui: &mut Ui, view: &View, handle: &Handle) -> bool {
@@ -69,7 +43,8 @@ impl MonitorPanel {
             if names.is_empty() {
                 ui.weak("No MIDI ports connected");
             }
-            for (&id, name) in names {
+            for (&id, port_name) in names {
+                let name = port_name.label.as_ref();
                 ui.separator();
                 ui.horizontal(|ui| {
                     let width = ui.available_width() - tokens::SPACE_XXL * 2.0;
@@ -89,8 +64,8 @@ impl MonitorPanel {
                             .shown
                             .iter()
                             .rev()
-                            .filter(|(_, port)| port == name)
-                            .map(|(record, _)| record)
+                            .filter(|entry| entry.name.source == port_name.source)
+                            .map(|entry| &entry.record)
                             .find(|r| (r.client, r.port) == id && r.dir == dir)
                             .is_some_and(|r| now.saturating_sub(r.at) < 500_000_000);
                         let ink = if active {
@@ -114,8 +89,8 @@ impl MonitorPanel {
                 let activity = self
                     .stats
                     .iter()
-                    .filter(|s| (s.client, s.port) == id)
-                    .map(|s| {
+                    .filter(|(port, s)| (s.client, s.port) == id && port.source == port_name.source)
+                    .map(|(_, s)| {
                         let dir = if s.dir == Dir::In { "in" } else { "out" };
                         match s.clock {
                             Some(c) => format!(
@@ -136,10 +111,10 @@ impl MonitorPanel {
             ui.set_min_width(ui.available_width());
             ui.strong("Held notes");
             let mut any = false;
-            for s in &self.stats {
+            for (port, s) in &self.stats {
+                let name = &port.label;
                 for note in &s.hanging {
                     any = true;
-                    let name = &names[&(s.client, s.port)];
                     let seconds = now.saturating_sub(note.since) / 1_000_000_000;
                     let way = if s.dir == Dir::In { "in" } else { "out" };
                     ui.label(

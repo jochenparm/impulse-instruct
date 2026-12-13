@@ -37,7 +37,7 @@ use crate::engine::supervisor::{
 use crate::history::Step;
 use crate::history_tree::StepInfo;
 use crate::midi::io::MidiRequest;
-use crate::midi::monitor::Monitor;
+use crate::midi::monitor::{Monitor, PortNames, port_names};
 use crate::midi::record::Recording;
 use crate::midi::router::{LearnTarget, RouterStatus};
 use crate::midi::studio::Studio;
@@ -814,7 +814,18 @@ impl Shared {
     }
 
     pub(crate) fn publish_routing(&self, status: RouterStatus) {
+        self.publish_routing_with_tracks(status, &[]);
+    }
+
+    pub(crate) fn publish_routing_with_tracks(
+        &self,
+        status: RouterStatus,
+        tracks: &[Arc<Track>],
+    ) -> Arc<PortNames> {
+        let names = Arc::new(port_names(&status, tracks));
+        self.monitor.set_names(names.clone());
         *self.routing.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(status);
+        names
     }
 
     pub fn controls(&self, track: TrackId, plugin: &str) -> Option<Arc<Parameters>> {

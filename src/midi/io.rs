@@ -21,7 +21,7 @@ use rtrb::Producer;
 
 use super::clock_sync::{Follower, Sender as ClockSender};
 use super::device_monitor::PortProfile;
-use super::monitor::{Dir, TRACK_CLIENT, Tap};
+use super::monitor::{Dir, NamedTap, PortNames, TRACK_CLIENT, Tap};
 use super::record::Take;
 use super::router::{End, Key, LearnTarget, PortInfo, RouterStatus, Table, VirtualPort};
 use super::rules::Held;
@@ -307,7 +307,8 @@ struct Routing {
     follower: Follower,
     clock_sender: ClockSender,
     /// Everything that comes in or goes out, for the monitor.
-    taps: Producer<Tap>,
+    taps: Producer<NamedTap>,
+    names: Arc<PortNames>,
     /// Live track events, to the renderer.
     live: Option<Producer<(u64, OutEvent)>>,
     shared: Arc<Shared>,
@@ -340,7 +341,7 @@ struct Routing {
     studio: Option<Arc<Studio>>,
     project: Vec<Route>,
     /// The project's tracks, which routes can end at.
-    tracks: Vec<TrackId>,
+    tracks: Vec<(TrackId, String)>,
     /// Ports came or went since the last scan.
     rescan: bool,
 }
@@ -353,7 +354,7 @@ impl Drop for Routing {
 }
 
 impl Routing {
-    fn new(taps: Producer<Tap>, handle: Handle) -> Routing {
+    fn new(taps: Producer<NamedTap>, handle: Handle) -> Routing {
         let shared = handle.shared().clone();
         Routing {
             epoch: handle.view().epoch(),
@@ -362,6 +363,7 @@ impl Routing {
             follower: Follower::default(),
             clock_sender: ClockSender::default(),
             taps,
+            names: Arc::default(),
             live: shared.take_live_in(),
             shared,
             handle,
@@ -387,10 +389,14 @@ impl Routing {
         }
     }
 
-    /// Show the monitor `msg`; when its ring is full, it misses it.
+    /// Identify the endpoint on the MIDI thread, before the next scan.
+    fn observe(&mut self, tap: Tap) {
+        let _ = self.taps.push(tap.named(&self.names));
+    }
+
     fn tap(&mut self, at: Instant, dir: Dir, addr: Addr, msg: Msg) {
         let (client, port) = (addr.client, addr.port);
-        let _ = self.taps.push(Tap {
+        self.observe(Tap {
             at,
             dir,
             client,
@@ -436,8 +442,7 @@ impl Routing {
             self.learning = None;
         }
         let whole = project;
-        let tracks: Vec<TrackId> = project.tracks.iter().map(|t| t.id).collect();
-        let (project, tracks) = (&project.routes[..], tracks);
+        let project = &project.routes[..];
         let studio = shared.studio();
         let same_studio = self
             .studio
@@ -451,11 +456,16 @@ impl Routing {
             && same_studio
             && self.project == project
             && self.armed == view.session.perf.record
-            && self.tracks == tracks
+            && self
+                .tracks
+                .iter()
+                .map(|(id, name)| (*id, name))
+                .eq(whole.tracks.iter().map(|t| (t.id, &t.name)))
         {
             return;
         }
         self.armed = view.session.perf.record;
+        let tracks: Vec<_> = whole.tracks.iter().map(|t| t.id).collect();
         let next = Table::compile(&studio.routes, project, &self.ports, &tracks, self.armed);
         let mut ends = Vec::new();
         self.table
@@ -550,21 +560,28 @@ impl Routing {
         self.subscribe(client);
         self.studio = Some(studio);
         self.project = project.to_vec();
-        self.tracks = tracks;
-        shared.publish_routing(RouterStatus {
-            client: Some(client.client()),
-            learning: self.learning.clone(),
-            ports: self.ports.clone(),
-            virtual_ports: self
-                .virtuals
-                .iter()
-                .map(|(name, &port)| VirtualPort {
-                    name: name.clone(),
-                    port,
-                })
-                .collect(),
-            routes: self.table.routes.clone(),
-        });
+        self.tracks = whole
+            .tracks
+            .iter()
+            .map(|t| (t.id, t.name.clone()))
+            .collect();
+        self.names = shared.publish_routing_with_tracks(
+            RouterStatus {
+                client: Some(client.client()),
+                learning: self.learning.clone(),
+                ports: self.ports.clone(),
+                virtual_ports: self
+                    .virtuals
+                    .iter()
+                    .map(|(name, &port)| VirtualPort {
+                        name: name.clone(),
+                        port,
+                    })
+                    .collect(),
+                routes: self.table.routes.clone(),
+            },
+            &whole.tracks,
+        );
     }
 
     /// Take MIDI from the clock, route and binding sources, and while
@@ -626,7 +643,9 @@ impl Routing {
     fn resolve(&self, endpoint: &Endpoint, sending: bool) -> Option<End> {
         match endpoint {
             Endpoint::Virtual { name } => Some(End::Virtual(name.clone())),
-            Endpoint::Track { track } if !sending && self.tracks.contains(track) => {
+            Endpoint::Track { track }
+                if !sending && self.tracks.iter().any(|(id, _)| id == track) =>
+            {
                 Some(End::Track(*track))
             }
             Endpoint::Track { .. } => None,
@@ -701,7 +720,8 @@ impl Routing {
                     let shared = handle.shared();
                     let mut status = (*shared.routing()).clone();
                     status.learning.clone_from(&self.learning);
-                    shared.publish_routing(status);
+                    self.names =
+                        shared.publish_routing_with_tracks(status, &view.session.project.tracks);
                 }
             }
         }
@@ -726,7 +746,7 @@ impl Routing {
                     sysex_bytes: bytes.len(),
                 }
             };
-            let _ = self.taps.push(Tap {
+            self.observe(Tap {
                 at: Instant::now(),
                 dir: Dir::Out,
                 client: addr.client,

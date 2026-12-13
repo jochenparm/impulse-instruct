@@ -5,16 +5,17 @@ mod log;
 mod ports;
 mod rows;
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use egui::{RichText, ScrollArea, Ui};
 
 use crate::conductor::{Handle, View};
 use crate::midi::io::MidiRequest;
-use crate::midi::monitor::{Dir, Filter, Observed, PortStats, Record, TRACK_CLIENT};
-use crate::midi::router::RouterStatus;
-use crate::model::Project;
+use crate::midi::monitor::{
+    Dir, Entry, Observed, PortName, PortNames, PortStats, Record, TRACK_CLIENT,
+};
 use crate::model::routing::Msg;
 use crate::ui::{
     next::{kit, kit::icon::Icon, style, tokens},
@@ -22,21 +23,18 @@ use crate::ui::{
 };
 
 type Port = (i32, i32);
-type Ports = BTreeMap<Port, String>;
 
 const SHOWN: usize = 500;
 const STATS_EVERY: Duration = Duration::from_millis(500);
 
 #[derive(Default)]
 pub struct MonitorPanel {
-    // The same ALSA address can be reused while a row is still on screen.
-    // Keep each displayed name with its message, even after resuming.
-    shown: VecDeque<(Record, String)>,
-    names: Ports,
+    shown: VecDeque<Entry>,
+    names: PortNames,
     since: u64,
     paused: bool,
     filters: filters::Filters,
-    stats: Vec<PortStats>,
+    stats: Vec<(Arc<PortName>, PortStats)>,
     counted: Option<Instant>,
     error: Option<String>,
 }
@@ -93,23 +91,6 @@ pub(crate) fn describe(msg: &Msg) -> String {
         Msg::Stop => "stop".into(),
         Msg::SongPosition { sixteenths } => format!("position  {sixteenths}/16"),
     }
-}
-
-/// The port a record names, as the window shows it.
-fn port_name(status: &RouterStatus, project: &Project, client: i32, port: i32) -> String {
-    if client == TRACK_CLIENT {
-        let track = project.tracks.iter().find(|t| t.id.0 as i32 == port);
-        return track.map_or_else(|| format!("track {port}"), |t| t.name.clone());
-    }
-    if Some(client) == status.client {
-        let ours = status.virtual_ports.iter().find(|v| v.port == port);
-        return ours.map_or_else(|| format!("ours:{port}"), |v| v.name.clone());
-    }
-    let found = status
-        .ports
-        .iter()
-        .find(|p| p.client == client && p.port == port);
-    found.map_or_else(|| format!("{client}:{port}"), |p| p.name.clone())
 }
 
 fn event_row(r: &Record) -> (String, &'static str, String) {
@@ -193,30 +174,27 @@ impl MonitorPanel {
         }
     }
 
-    fn refresh(&mut self, handle: &Handle, project: &Project) {
+    fn refresh(&mut self, handle: &Handle) {
         if self.paused {
             return;
         }
         let monitor = &handle.shared().monitor;
-        let new = monitor.since(self.since, &Filter::default(), SHOWN);
+        let new = monitor.entries_since(self.since, SHOWN);
         if self.counted.is_none_or(|at| at.elapsed() >= STATS_EVERY) {
-            self.stats = monitor.stats();
+            self.stats = monitor.named_stats();
             self.counted = Some(Instant::now());
         }
-        self.names = self.port_names(&handle.shared().routing(), project, &new);
         if let Some(last) = new.last() {
-            self.since = last.seq;
-            self.shown.extend(new.into_iter().map(|record| {
-                let name = self.names[&(record.client, record.port)].clone();
-                (record, name)
-            }));
+            self.since = last.record.seq;
+            self.shown.extend(new);
             self.shown.drain(..self.shown.len().saturating_sub(SHOWN));
         }
+        self.names = self.port_names(&monitor.names());
     }
 
     /// Returns true when the user asks to learn a controller on Devices.
     pub(super) fn show(&mut self, ui: &mut Ui, view: &View, handle: &Handle) -> bool {
-        self.refresh(handle, &view.session.project);
+        self.refresh(handle);
         let width = ui.available_width();
         let wide = width >= tokens::MONITOR_LOG_MIN + tokens::MONITOR_SIDEBAR + tokens::SPACE_MD;
         let mut learn = false;
