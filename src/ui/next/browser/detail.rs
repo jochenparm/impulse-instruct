@@ -11,7 +11,7 @@ use crate::{
     api::engine::EngineApi,
     command::{At, Author, Command, Transaction},
     conductor::{Handle, View},
-    library::{self, Destination, Job},
+    library::{Destination, Job},
     llm::styles::StyleCatalog,
     model::{Project, StripRef, Track, TrackId},
     ui::{
@@ -50,7 +50,9 @@ impl Details<'_> {
             if !item.description.is_empty() {
                 probe::identify(&ui.weak(&item.description), "browser.inspector.description");
             }
-            if matches!(item.group, Group::Sounds | Group::Presets) {
+            if matches!(item.group, Group::Sounds | Group::Presets)
+                && browser.selected == browser.preview_key
+            {
                 self.waveform(ui, browser);
             }
             if !item.tags.is_empty() {
@@ -132,15 +134,7 @@ impl Details<'_> {
                         })
                         .inner;
                     if self.load_clicked(&load, track, item) {
-                        select_loaded_track(self.selection, track.id);
-                        browser.message = format!("Loading {}…", item.name);
-                        browser.loading = Some(Destination::new(track).load(
-                            self.handle,
-                            self.engine.supervisor.as_ref(),
-                            &self.engine.data_dir,
-                            self.view.epoch(),
-                            &item.key,
-                        ));
+                        self.load(browser, track, item);
                     }
                 }
                 Group::Instruments | Group::Effects => {
@@ -157,27 +151,7 @@ impl Details<'_> {
                         .add_enabled_ui(!busy, |ui| target_action(ui, "browser.load", &label))
                         .inner;
                     if self.load_clicked(&load, track, item) {
-                        select_loaded_track(self.selection, track.id);
-                        let command = if item.group == Group::Instruments {
-                            Command::SetInstrument {
-                                track: track.id,
-                                plugin: Some(item.key.clone()),
-                            }
-                        } else {
-                            crate::ui::next::devices::add_effect(
-                                StripRef::Track { track: track.id },
-                                &item.key,
-                                item.midi_effect,
-                                None,
-                            )
-                            .expect("a track accepts MIDI and audio effects")
-                        };
-                        self.command(
-                            browser,
-                            Some(track),
-                            format!("{} on {}", item.name, track.name),
-                            command,
-                        );
+                        self.load(browser, track, item);
                     }
                 }
                 Group::Styles => {
@@ -259,6 +233,49 @@ impl Details<'_> {
                 ui.ctx().request_repaint();
             }
         }
+    }
+
+    pub(super) fn load(&mut self, browser: &mut Browser, track: &Track, item: &Item) {
+        if browser.operation.is_some() || browser.loading.is_some() {
+            return;
+        }
+        match item.group {
+            Group::Sounds | Group::Presets if self.engine.supervisor.is_some() => {
+                browser.message = format!("Loading {}…", item.name);
+                browser.loading = Some(Destination::new(track).load(
+                    self.handle,
+                    self.engine.supervisor.as_ref(),
+                    &self.engine.data_dir,
+                    self.view.epoch(),
+                    &item.key,
+                ));
+            }
+            Group::Instruments | Group::Effects => {
+                let command = if item.group == Group::Instruments {
+                    Command::SetInstrument {
+                        track: track.id,
+                        plugin: Some(item.key.clone()),
+                    }
+                } else {
+                    crate::ui::next::devices::add_effect(
+                        StripRef::Track { track: track.id },
+                        &item.key,
+                        item.midi_effect,
+                        None,
+                    )
+                    .expect("a track accepts MIDI and audio effects")
+                };
+                self.command(
+                    browser,
+                    Some(track),
+                    format!("{} on {}", item.name, track.name),
+                    command,
+                );
+            }
+            _ => return,
+        }
+        select_loaded_track(self.selection, track.id);
+        browser.remember(item);
     }
 
     fn load_clicked(&self, response: &egui::Response, track: &Track, item: &Item) -> bool {
@@ -350,11 +367,16 @@ impl Details<'_> {
     }
 
     fn audition(&self, ui: &mut Ui, browser: &mut Browser, item: &Item) {
-        let preparing = matches!(browser.rendering, Render::Preparing(_));
+        let playing = browser.auditioning(item);
+        let preparing = playing && matches!(browser.rendering, Render::Preparing(_));
         let stopping = matches!(browser.rendering, Render::Discarding(_));
-        let playing = preparing || browser.preview_playing();
-        let rate = self.engine.audio.info().map(|info| info.sample_rate);
-        let enabled = !stopping && (playing || (rate.is_some() && self.engine.previews.is_some()));
+        let rate = self
+            .engine
+            .audio
+            .info()
+            .filter(|_| self.engine.previews.is_some())
+            .map(|info| info.sample_rate);
+        let enabled = playing || (matches!(browser.rendering, Render::Idle) && rate.is_some());
         let label = if playing { "Stop preview" } else { "Preview" };
         let icon = if playing { Icon::Stop } else { Icon::Play };
         let button = ui
@@ -362,21 +384,11 @@ impl Details<'_> {
                 super::preview_button(ui, label, icon, playing)
             })
             .inner;
-        if button.clicked() {
-            if playing {
-                browser.stop(self.engine);
-            } else if let Some(rate) = rate {
-                browser.message.clear();
-                browser.rendering.start(|| {
-                    library::preview(
-                        &self.engine.registry,
-                        &self.engine.helper,
-                        &self.engine.data_dir,
-                        &item.key,
-                        rate,
-                    )
-                });
-            }
+        if kit::clicked_on(
+            &button,
+            (self.view.epoch(), item.group, item.key.clone(), playing),
+        ) {
+            browser.audition(self.engine, item, None, rate);
         }
         if stopping {
             ui.weak("Waiting for previous preview…");
