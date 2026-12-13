@@ -3408,6 +3408,11 @@ impl Conductor {
                     ),
                 }
             }
+            for cmd in &tx.cmds {
+                if let Command::RecoverAudio { media } = cmd {
+                    self.history.recover_audio(media);
+                }
+            }
             let mut landed_entry = None;
             if applied.edited {
                 self.last_rev = session.project.rev;

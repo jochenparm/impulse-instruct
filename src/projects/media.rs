@@ -1,8 +1,10 @@
 //! Original audio is immutable and shared across every revision of a project.
 //! Portable files carry only the sources used by the exported revision.
 mod decode;
+mod import;
 pub(super) use decode::Pool;
 pub use decode::at_rate;
+pub use import::{Destination, Imported, Prepared};
 
 use crate::model::{Project, audio::MediaRef};
 use base64::{Engine as _, engine::general_purpose::STANDARD};

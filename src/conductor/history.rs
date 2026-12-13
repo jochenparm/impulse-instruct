@@ -287,6 +287,16 @@ impl ProjectHistory {
         self.refresh();
     }
 
+    pub(super) fn recover_audio(&mut self, source: &crate::model::audio::MediaRef) {
+        for snapshot in self
+            .tree
+            .snapshots_mut()
+            .chain(self.before_at_boundary.values_mut())
+        {
+            snapshot.project.recover_audio(source);
+        }
+    }
+
     pub fn hydrate(&mut self, id: u64, state: Snapshot) {
         self.tree.restore(id, state);
     }
