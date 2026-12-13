@@ -91,6 +91,12 @@ fn studio_reviews_bind_to_one_message_and_the_exact_file() {
     let bytes = json!({"device":device}).to_string();
     std::fs::write(&file, &bytes).unwrap();
     let mut current = load_profile(&dir, "synth").unwrap();
+    let another_window = std::fs::File::open(&file).unwrap();
+    another_window.try_lock().unwrap();
+    assert!(current.set_review(&dir, "synth", None, true).is_err());
+    assert!(!current.reviewed());
+    assert!(!dir.join("synth.review").exists());
+    drop(another_window);
     current.set_review(&dir, "synth", None, true).unwrap();
     assert!(current.reviewed());
     assert!(encode_param(&current, "shape", 2, 1).is_err());
