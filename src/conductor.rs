@@ -38,7 +38,7 @@ use crate::history::Step;
 use crate::history_tree::StepInfo;
 use crate::midi::io::MidiRequest;
 use crate::midi::monitor::{Monitor, PortNames, port_names};
-use crate::midi::record::Recording;
+use crate::midi::record::FinishedPass;
 use crate::midi::router::{LearnTarget, RouterStatus};
 use crate::midi::studio::Studio;
 use crate::model::mixer::InsertInstance;
@@ -129,7 +129,7 @@ const RECORDING_MOVE: &str =
     "only the user may move through history while recording is armed or a take is pending";
 
 pub(crate) fn recording_conflict(session: &Session, author: &Author) -> Option<&'static str> {
-    if session.perf.playing && session.perf.record.is_some() {
+    if session.perf.recording() {
         Some(RECORDING)
     } else {
         (author.automated() && session.perf.has_armed())
@@ -313,9 +313,8 @@ pub enum Request {
     TxExpecting(Transaction, Reply, Vec<Created>, u64, Arc<AtomicBool>),
     RecordTake {
         epoch: u64,
-        allocation: Arc<()>,
         number: u32,
-        recording: Recording,
+        pass: FinishedPass,
         reply: Reply,
     },
     /// An immediate edit of something observed in the window or controller.
@@ -1122,16 +1121,14 @@ impl Handle {
     pub(crate) fn record_take(
         &self,
         epoch: u64,
-        allocation: Arc<()>,
         number: u32,
-        recording: Recording,
+        pass: FinishedPass,
     ) -> Receiver<Result<Done, Refusal>> {
         let (reply, outcome) = bounded(1);
         let _ = self.requests.send(Request::RecordTake {
             epoch,
-            allocation,
             number,
-            recording,
+            pass,
             reply,
         });
         outcome
@@ -2008,6 +2005,7 @@ impl Conductor {
                 && self.song.is_some()
             {
                 self.session.perf.playing = false;
+                self.session.perf.scene_pass = None;
                 self.emit_journal(JournalEvent::Transport { playing: false });
                 self.publish();
             }
@@ -2114,25 +2112,18 @@ impl Conductor {
             }
             Request::RecordTake {
                 epoch,
-                allocation,
                 number,
-                recording,
+                pass,
                 reply,
             } => {
-                // Other edits can allocate IDs between the last key-up and this request.
-                let clip = crate::model::ClipId(self.session.project.next_id);
-                let track = recording.track;
-                let tx = recording.transaction(number, clip);
+                let (destination, tx) = pass.into_edit(number, self.session.project.next_id);
                 if self.still_open(Some(epoch), &tx, Some(&reply)) {
                     self.commit_checked(
                         tx,
                         Some(reply),
                         ParameterStart::Bank,
-                        "The recorded track changed",
-                        |p| {
-                            p.track(track)
-                                .is_some_and(|t| Arc::ptr_eq(&t.allocation, &allocation))
-                        },
+                        "The recording destination changed",
+                        |project| destination.matches(project),
                     );
                 }
             }
@@ -2440,9 +2431,13 @@ impl Conductor {
             .map_err(|_| crate::projects::journal::WRITER_STOPPED.to_owned())
     }
 
-    fn recording_blocks_move(&self, reply: Option<&CursorReply>) -> bool {
-        matches!(reply, Some(CursorReply::Watched(author, _)) if author.automated())
-            && (self.session.perf.has_armed() || self.shared.take_pending.load(Ordering::Acquire))
+    fn recording_move_refusal(&self, reply: Option<&CursorReply>) -> Option<&'static str> {
+        if self.session.perf.scene_pass.is_some() {
+            return Some("finish recording before moving through history");
+        }
+        (matches!(reply, Some(CursorReply::Watched(author, _)) if author.automated())
+            && (self.session.perf.has_armed() || self.shared.take_pending.load(Ordering::Acquire)))
+        .then_some(RECORDING_MOVE)
     }
 
     fn request_cursor(
@@ -2456,8 +2451,8 @@ impl Conductor {
             Err(CLOSING.to_owned())
         } else if epoch.is_some_and(|e| e != self.epoch()) {
             Err(REPLACED.to_owned())
-        } else if self.recording_blocks_move(reply.as_ref()) {
-            Err(RECORDING_MOVE.into())
+        } else if let Some(reason) = self.recording_move_refusal(reply.as_ref()) {
+            Err(reason.into())
         } else {
             self.finish_deferred_sounds();
             if revision.is_some_and(|r| r != self.session.project.rev) {
@@ -2523,8 +2518,8 @@ impl Conductor {
             Err(CLOSING.to_owned())
         } else if self.epoch() != load.epoch {
             Err(REPLACED.to_owned())
-        } else if self.recording_blocks_move(load.reply.as_ref()) {
-            Err(RECORDING_MOVE.into())
+        } else if let Some(reason) = self.recording_move_refusal(load.reply.as_ref()) {
+            Err(reason.into())
         } else if self.session.project.rev != load.revision {
             Err("Another edit landed while this history step was loading.".into())
         } else {
@@ -3280,7 +3275,11 @@ impl Conductor {
                 && tx.cmds.iter().any(|cmd| {
                     matches!(
                         cmd,
-                        Command::Play | Command::Stop | Command::PlaySong | Command::PlayTimeline
+                        Command::Play
+                            | Command::Stop
+                            | Command::PlaySong
+                            | Command::PlayTimeline
+                            | Command::RecordScene { scene: Some(_) }
                     )
                 })
             {
@@ -3415,10 +3414,12 @@ impl Conductor {
                 (_, true) if !before.perf.playing || from_tick.is_some() => {
                     self.last_tempo_landing = None;
                     let recording = !before.perf.playing
-                        && self.session.perf.record.is_some()
+                        && self.session.perf.recording()
                         && from_tick.is_none()
-                        && tx.author == Author::User
-                        && tx.cmds.iter().any(|c| matches!(c, Command::Play));
+                        && !tx.author.automated()
+                        && tx.cmds.iter().any(|c| {
+                            matches!(c, Command::Play | Command::RecordScene { scene: Some(_) })
+                        });
                     self.unsent.push_back(ClockMsg::Play {
                         from_tick: from_tick.unwrap_or(0) as f64,
                         count_in: self.shared.metronome.request(recording),

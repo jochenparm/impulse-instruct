@@ -9,6 +9,7 @@ pub mod digest;
 mod editing;
 mod midi_lane;
 mod mixer;
+mod recording;
 mod routing;
 mod timeline;
 
@@ -685,6 +686,14 @@ pub enum Command {
         track: TrackId,
         input: crate::model::RecordInput,
     },
+    /// Set input quantization and how to record over a playing clip.
+    SetRecordSettings {
+        settings: crate::model::RecordSettings,
+    },
+    /// Record armed tracks into this scene. Omit the scene to finish the pass.
+    RecordScene {
+        scene: Option<SceneId>,
+    },
 }
 
 impl Command {
@@ -712,6 +721,8 @@ impl Command {
                 | Command::Record { .. }
                 | Command::ArmTrack { .. }
                 | Command::SetRecordInput { .. }
+                | Command::SetRecordSettings { .. }
+                | Command::RecordScene { .. }
         )
     }
 }
@@ -973,25 +984,6 @@ pub(crate) fn writable_track<'p>(
     Ok(track)
 }
 
-fn recording_inputs<'a>(
-    project: &Project,
-    perf: &'a mut Performance,
-    author: &Author,
-    track: TrackId,
-) -> Result<&'a mut crate::model::Arming, Refusal> {
-    if author.automated() {
-        return invalid("only the user may change recording inputs");
-    }
-    writable_track(project, author, track)?;
-    if perf.playing && perf.record.is_some() {
-        return invalid("stop the current take before changing recording inputs");
-    }
-    if let Some(id) = perf.record.take() {
-        perf.arming.tracks.insert(id);
-    }
-    Ok(&mut perf.arming)
-}
-
 /// Replacing a plugin also replaces its parameter IDs.
 fn remove_param_locks(
     project: &mut Project,
@@ -1022,6 +1014,7 @@ pub fn apply(
         mut perf,
     } = session;
     let was_playing = perf.playing;
+    let pass = perf.scene_pass.clone();
     let mut created = None;
     match cmd {
         Command::AddTrack { name, role } | Command::InsertTrack { name, role, .. } => {
@@ -1713,35 +1706,12 @@ pub fn apply(
             perf.playing = true;
         }
         Command::Stop => perf.playing = false,
-        Command::Record { track } => {
-            if author.automated() {
-                return invalid("only the user may arm or disarm a track");
-            }
-            if let Some(track) = track {
-                writable_track(&project, author, *track)?;
-            }
-            perf.record = *track;
-            perf.arming.tracks.clear();
-        }
-        Command::ArmTrack { track, armed } => {
-            let arming = recording_inputs(&project, &mut perf, author, *track)?;
-            if *armed {
-                arming.tracks.insert(*track);
-            } else {
-                arming.tracks.remove(track);
-            }
-        }
-        Command::SetRecordInput { track, input } => {
-            use crate::model::{RecordInput, routing::MAX_NAME};
-            let arming = recording_inputs(&project, &mut perf, author, *track)?;
-            if let RecordInput::Port { name } = input
-                && (name.trim().is_empty() || name.len() > MAX_NAME)
-            {
-                return invalid(format!(
-                    "a MIDI input needs a name of 1 to {MAX_NAME} bytes"
-                ));
-            }
-            arming.inputs.insert(*track, input.clone());
+        Command::Record { .. }
+        | Command::ArmTrack { .. }
+        | Command::SetRecordInput { .. }
+        | Command::SetRecordSettings { .. }
+        | Command::RecordScene { .. } => {
+            recording::apply(&project, &mut perf, cmd, author, at_tick)?
         }
         Command::AddInsert { .. }
         | Command::AddMidiEffect { .. }
@@ -1776,6 +1746,31 @@ pub fn apply(
         | Command::FoldToScale { .. }
         | Command::StampChord { .. } => {
             (project, created) = editing::apply(project, cmd, author)?;
+        }
+    }
+    if let Some(pass) = pass {
+        if !pass.matches(&project) {
+            return invalid("finish recording before changing its destination");
+        }
+        let interrupted = !perf.playing
+            || matches!(
+                cmd,
+                Command::LaunchScene { .. } | Command::PlaySong | Command::PlayTimeline
+            )
+            || pass.slots.iter().any(|(id, slot)| {
+                let active = perf.active.get(id);
+                match &slot.playing {
+                    Some((clip, launch)) => {
+                        active.is_none_or(|a| a.clip != clip.id || a.launch != *launch)
+                    }
+                    None => active.is_some(),
+                }
+            });
+        if interrupted {
+            if author.automated() {
+                return invalid("only the user may stop recording");
+            }
+            perf.scene_pass = None;
         }
     }
     // Launching a scene or a song can start a take just as Play can.

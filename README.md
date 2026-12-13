@@ -208,6 +208,17 @@ On by default at `http://127.0.0.1:8765` (`--port`, `--no-api`). Requests from a
 
 Connect an MCP client using Streamable HTTP at `http://127.0.0.1:8765/mcp`. Editing tools take named arguments. Arming and recording are musician controls. Neither MCP clients nor band members can arm a track, start or stop a take, or switch projects while a track is armed. During this time, use the window for Undo, Redo and Go To. You can still arm a track through HTTP or OSC with `record`. `get_project` reads the arrangement and performance. `list_projects`, `open_project`, `new_project`, `checkpoint_project`, `duplicate_project` and `rename_project` work by name; a refusal comes back with its reason. `get_log` accepts a revision in `since`. Use `apply_transaction` with `label`, `cmds` and optional `at` to group changes in one undo step; give it the `epoch` from `get_project` to have it refused once another project is open. Its default is the next bar during playback. A refused operation returns the conductor's reason as a tool error.
 
+For a musician's MIDI controller, send these commands to `POST /api/cmd/<name>` or over OSC. Recording choices last for the current project session.
+
+| Command | Example arguments | Result |
+|---|---|---|
+| `arm_track` | `{"track":0,"armed":true}` | Monitor one track without disarming the others. Play alone does not capture these inputs. |
+| `set_record_input` | `{"track":0,"input":{"kind":"port","name":"Keys:Input"}}` | Use a named input. Choose `{"kind":"free"}` for unclaimed inputs or `{"kind":"routed"}` for the track's existing routes. |
+| `set_record_settings` | `{"settings":{"grid":240,"replace":false}}` | Snap new notes to sixteenths and overdub a playing clip. Use `null` for the original timing or `true` for replacement. |
+| `record_scene` | `{"scene":3}` | Start a pass in the armed cells of scene 3. Each must be empty or playing. Send `{"scene":null}` to finish without stopping playback. |
+
+Stop or launch another scene to finish a pass. One Undo removes the pass across all recorded tracks. Finish recording before moving through history. Studio’s single-track `record` control still records on Play.
+
 Use `get_history` to read the tree of edits. Use `undo`, `redo` or `goto_step` to move through it. Supply the project's `epoch` to guard against a project switch.
 
 If a plugin editor fails to restore after a history move, the successful reply includes a `warning` alongside the label. The project has already moved. Repeating Undo or Redo without a move ID would move another step.

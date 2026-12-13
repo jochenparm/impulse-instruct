@@ -1,10 +1,13 @@
-//! Notes and expression heard on the armed track form one clip, on one clock.
+//! One clock and one undoable edit for all tracks of a recording pass.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
-use crate::command::{At, Author, Command, MAX_CLIP_TICKS, NoteSpec, Transaction};
+use crate::command::{At, Author, Command, MAX_CLIP_TICKS, NoteSpec, Session, Transaction};
 use crate::model::routing::Msg;
-use crate::model::{ClipId, Meter, MidiLane, MidiPoint, MidiShape, TrackId, bar_ticks};
+use crate::model::{
+    ClipId, Meter, MidiLane, MidiPoint, MidiShape, Project, ScenePass, TrackId, bar_ticks,
+};
 
 /// Notes as they were played: start, end, key, velocity (ticks may be
 /// fractions; a count-in may make them negative).
@@ -27,31 +30,168 @@ pub struct Recording {
     pub lanes: BTreeMap<MidiLane, Vec<MidiPoint>>,
 }
 
-impl Recording {
-    pub(crate) fn transaction(self, number: u32, clip: ClipId) -> Transaction {
-        let mut cmds = vec![Command::AddClip {
-            track: self.track,
-            name: Some(format!("Take {number}")),
-            bars: Some(self.bars),
-            notes: Some(self.notes),
-            launch: None,
-        }];
-        cmds.extend(
-            self.lanes
-                .into_iter()
-                .map(|(lane, points)| Command::SetMidiLane {
-                    clip,
-                    lane,
-                    points,
-                    allow_tail: false,
-                }),
-        );
-        Transaction {
+#[derive(Clone, Debug)]
+pub(crate) enum Destination {
+    Studio(TrackId, Arc<()>),
+    Scene(Arc<ScenePass>),
+}
+
+impl Destination {
+    pub(crate) fn matches(&self, project: &Project) -> bool {
+        match self {
+            Self::Studio(track, owner) => project
+                .track(*track)
+                .is_some_and(|t| Arc::ptr_eq(&t.allocation, owner)),
+            Self::Scene(pass) => pass.matches(project),
+        }
+    }
+}
+
+/// Keep the captured tracks and their frozen destinations together until commit.
+#[derive(Clone, Debug)]
+pub struct FinishedPass {
+    destination: Destination,
+    recordings: Vec<Recording>,
+}
+
+impl FinishedPass {
+    /// Allocate fresh clip IDs only after preceding edits have reached the conductor.
+    pub(crate) fn into_edit(self, number: u32, mut next_id: u32) -> (Destination, Transaction) {
+        let mut cmds = Vec::new();
+        for recording in self.recordings {
+            let Recording {
+                track,
+                bars,
+                notes,
+                mut lanes,
+            } = recording;
+            let source = match &self.destination {
+                Destination::Studio(..) => None,
+                Destination::Scene(pass) => pass.slots[&track]
+                    .playing
+                    .as_ref()
+                    .map(|(clip, _)| (clip, pass.settings.replace)),
+            };
+            let clip = if let Some((source, replace)) = source {
+                let clip = source.id;
+                if replace {
+                    cmds.push(Command::WriteNotes { clip, notes });
+                    for old in source.midi.iter() {
+                        lanes.entry(old.lane).or_default();
+                    }
+                } else {
+                    if !notes.is_empty() {
+                        cmds.push(Command::AddNotes { clip, notes });
+                    }
+                    for (&lane, points) in &mut lanes {
+                        let mut combined: Vec<_> = source.midi_lane(lane).collect();
+                        combined.append(points);
+                        *points = combined;
+                    }
+                }
+                clip
+            } else {
+                let clip = ClipId(next_id);
+                next_id += 1;
+                cmds.push(Command::AddClip {
+                    track,
+                    name: Some(format!("Take {number}")),
+                    bars: Some(bars),
+                    notes: Some(notes),
+                    launch: None,
+                });
+                if let Destination::Scene(pass) = &self.destination {
+                    cmds.push(Command::SetSceneClip {
+                        scene: pass.scene,
+                        track,
+                        clip: Some(clip),
+                    });
+                }
+                clip
+            };
+            cmds.extend(
+                lanes
+                    .into_iter()
+                    .map(|(lane, points)| Command::SetMidiLane {
+                        clip,
+                        lane,
+                        points,
+                        allow_tail: source.is_some(),
+                    }),
+            );
+        }
+        let tx = Transaction {
             author: Author::User,
             label: "Record".into(),
             at: At::Now,
             cmds,
+        };
+        (self.destination, tx)
+    }
+}
+
+pub(crate) struct Pass {
+    destination: Destination,
+    takes: BTreeMap<TrackId, Take>,
+}
+
+impl Pass {
+    pub(crate) fn begin(session: &Session) -> Option<Self> {
+        let perf = &session.perf;
+        if !perf.playing {
+            return None;
         }
+        if let Some(pass) = &perf.scene_pass {
+            return Some(Self {
+                destination: Destination::Scene(pass.clone()),
+                takes: pass.slots.keys().map(|&id| (id, Take::new(id))).collect(),
+            });
+        }
+        let track = session.project.track(perf.record?)?;
+        Some(Self {
+            destination: Destination::Studio(track.id, track.allocation.clone()),
+            takes: BTreeMap::from([(track.id, Take::new(track.id))]),
+        })
+    }
+
+    pub(crate) fn active(&self, session: &Session) -> bool {
+        session.perf.playing
+            && match &self.destination {
+                Destination::Studio(id, _) => {
+                    session.perf.record == Some(*id) && self.destination.matches(&session.project)
+                }
+                Destination::Scene(pass) => session
+                    .perf
+                    .scene_pass
+                    .as_ref()
+                    .is_some_and(|p| Arc::ptr_eq(p, pass)),
+            }
+    }
+
+    pub(crate) fn record(&mut self, track: TrackId, tick: f64, msg: Msg) {
+        if let Destination::Scene(pass) = &self.destination
+            && tick < pass.start as f64
+        {
+            return;
+        }
+        if let Some(take) = self.takes.get_mut(&track) {
+            take.record(tick, msg);
+        }
+    }
+
+    pub(crate) fn finish(self, end: f64, bars: Meter<'_>) -> Option<FinishedPass> {
+        let clips: Vec<_> = self
+            .takes
+            .into_values()
+            .filter_map(|take| match &self.destination {
+                Destination::Studio(..) => take.finish(end, bars),
+                Destination::Scene(pass) => take.finish_at(end, bars, Some(pass)),
+            })
+            .collect();
+        (!clips.is_empty()).then_some(FinishedPass {
+            destination: self.destination,
+            recordings: clips,
+        })
     }
 }
 
@@ -100,7 +240,16 @@ impl Take {
 
     /// Start at the bar line of the first note or controller. Finish held keys
     /// at `end`, keep what fits, and leave an empty take out of the project.
-    pub fn finish(mut self, end: f64, bars: Meter<'_>) -> Option<Recording> {
+    pub fn finish(self, end: f64, bars: Meter<'_>) -> Option<Recording> {
+        self.finish_at(end, bars, None)
+    }
+
+    fn finish_at(
+        mut self,
+        end: f64,
+        bars: Meter<'_>,
+        pass: Option<&ScenePass>,
+    ) -> Option<Recording> {
         let held: Vec<(u8, (f64, u8))> = self.held.drain().collect();
         for (key, (start, velocity)) in held {
             self.notes.push((start, end.max(start), key, velocity));
@@ -117,18 +266,36 @@ impl Take {
             .into_iter()
             .chain(self.controls.iter().map(|p| p.0))
             .min_by(f64::total_cmp)?;
-        let origin = match first < 0.0 {
-            true => (first / f64::from(bar)).floor() * f64::from(bar),
-            false => bars.bar_start(first as u64) as f64,
+        let origin = match pass {
+            Some(pass) => pass.start as f64,
+            None if first < 0.0 => (first / f64::from(bar)).floor() * f64::from(bar),
+            None => bars.bar_start(first as u64) as f64,
         };
         let longest = MAX_CLIP_TICKS / bar * bar;
+        let playing = pass.and_then(|p| p.slots[&self.track].playing.as_ref());
+        let position = |tick: f64| match playing {
+            Some((clip, launch)) => {
+                ((tick - *launch as f64).round() as u64 % u64::from(clip.len)) as u32
+            }
+            None => (tick - origin).round() as u32,
+        };
+        let limit = playing.map_or(longest, |(clip, _)| clip.len);
         let notes: Vec<NoteSpec> = self
             .notes
             .iter()
             .filter_map(|&(start, end, key, velocity)| {
-                let at = (start - origin).round() as u32;
-                let len = ((end - origin).round() as u32).saturating_sub(at).max(1);
-                (at < longest).then_some(NoteSpec {
+                let mut at = position(start);
+                if at >= limit {
+                    return None;
+                }
+                if let Some(grid) = pass.and_then(|p| p.settings.grid) {
+                    let nearest = at.saturating_add(grid / 2) / grid;
+                    at = nearest.min((limit - 1) / grid) * grid;
+                }
+                let len = ((end - origin).round() as u32)
+                    .saturating_sub((start - origin).round() as u32)
+                    .max(1);
+                Some(NoteSpec {
                     start: at,
                     len,
                     pitch: key,
@@ -146,8 +313,8 @@ impl Take {
             .max()
             .unwrap_or(0);
         for (tick, lane, value) in self.controls {
-            let tick = (tick - origin).round() as u32;
-            if tick < longest {
+            let tick = position(tick);
+            if tick < limit {
                 last = last.max(tick + 1);
                 lanes
                     .entry(lane)
@@ -157,6 +324,9 @@ impl Take {
         }
         if last == 0 {
             return None;
+        }
+        if pass.is_some() && playing.is_none() {
+            last = last.max((end - origin).round() as u32);
         }
         let bars = last.div_ceil(bar).clamp(1, longest / bar);
         Some(Recording {
