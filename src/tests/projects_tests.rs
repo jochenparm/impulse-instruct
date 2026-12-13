@@ -1320,6 +1320,95 @@ fn an_unavailable_replacement_cannot_inherit_the_previous_instruments_sound() {
 }
 
 #[test]
+fn a_sound_loaded_across_a_tempo_edit_is_undoable_as_soon_as_it_is_acknowledged() {
+    use super::journal_tests::WRITER_WAIT;
+    use crate::engine::supervisor::SettledState;
+    use crate::projects::git::{git_supported, probe};
+    use crate::projects::journal::{JournalOpts, reopen_repo_with};
+
+    let root = test_dir("loaded-sound");
+    let mut modes = vec![("plain", root.join("missing-git"))];
+    let git = std::path::PathBuf::from("git");
+    if probe(&git, WRITER_WAIT, &|| false).is_ok_and(git_supported) {
+        modes.push(("tracked", git));
+    }
+    for (mode, git_bin) in modes {
+        let dir = root.join(mode);
+        let journal = Journal::start_with(
+            dir.clone(),
+            JournalOpts {
+                git_bin: git_bin.clone(),
+                ..Default::default()
+            },
+        );
+        let (h, _ports, _thread) = conductor::spawn(Session::default(), Box::new(|_| true));
+        h.open_folder(
+            0,
+            super::project_file_tests::full(),
+            patch(1),
+            Author::User,
+            "Pad",
+            journal.sender(),
+            None,
+        )
+        .recv_timeout(WAIT)
+        .unwrap()
+        .unwrap();
+        h.sound_engine(ENGINE);
+        let start = h.view();
+        let (slot, plugin, bytes) = patch(2).pop().unwrap();
+        let load = SettledState {
+            engine_instance: ENGINE,
+            sequence: 1,
+            epoch: start.epoch(),
+            revision: start.session.project.rev,
+            slot,
+            slot_instance: 17,
+            plugin,
+            previous: None,
+            bytes: Some(bytes),
+            deferred: None,
+        };
+        edit(&h, vec![Command::SetTempo { bpm: 131.0 }]);
+        let tempo = h.view().current_step;
+        h.loaded_sound(load.clone(), start.cursor_revision)
+            .recv_timeout(WAIT)
+            .unwrap()
+            .unwrap();
+        let loaded = h.view().current_step;
+        assert_ne!(loaded, tempo);
+        assert_eq!(h.view().history_sounds.seeds(), patch(2));
+        h.undo().recv_timeout(WAIT).unwrap().unwrap();
+        assert_eq!(h.view().current_step, tempo);
+        assert_eq!(h.view().session.project.tempo.bpm, 131.0);
+        assert_eq!(h.view().history_sounds.seeds(), patch(1));
+
+        // Even a new observation of this same helper cannot cross a cursor move.
+        let late = SettledState {
+            sequence: 2,
+            revision: h.view().session.project.rev,
+            ..load
+        };
+        h.loaded_sound(late, start.cursor_revision)
+            .recv_timeout(WAIT)
+            .unwrap()
+            .unwrap_err();
+        h.redo().recv_timeout(WAIT).unwrap().unwrap();
+        assert_eq!(h.view().current_step, loaded);
+        assert_eq!(h.view().history_sounds.seeds(), patch(2));
+        journal.flush(WRITER_WAIT).unwrap();
+        let head = journal.status().head_oid;
+        assert_eq!(head.is_some(), mode == "tracked", "{mode} writer");
+        journal.close(None, WRITER_WAIT);
+        let reopened = reopen_repo_with(&dir, &git_bin).unwrap().unwrap();
+        assert_eq!(reopened.head_oid, head);
+        assert_eq!(reopened.content.project.tempo.bpm, 131.0);
+        assert_eq!(reopened.content.states, patch(2));
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn a_delayed_settled_edit_survives_tempo_changes_and_retired_helpers_cannot_replace_it() {
     use crate::engine::supervisor::SettledState;
     let home = test_dir("folder-delayed-slot");

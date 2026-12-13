@@ -30,7 +30,9 @@ use crate::command::{
     Applied, At, Author, Command, Created, Refusal, Session, Transaction, apply_tx,
 };
 use crate::engine::params::Parameters;
-use crate::engine::supervisor::{Seed, SlotKey};
+use crate::engine::supervisor::{
+    SOUND_CURSOR_MOVED, SOUND_DESTINATION_CHANGED, Seed, SettledState, SlotKey,
+};
 use crate::history::Step;
 use crate::history_tree::StepInfo;
 use crate::midi::io::MidiRequest;
@@ -351,7 +353,12 @@ pub enum Request {
     },
     CursorWriter(Sender<crate::projects::sound::CursorCapture>),
     SoundEngine(u64),
-    SettledSound(crate::engine::supervisor::SettledState),
+    SettledSound(SettledState),
+    LoadedSound {
+        event: SettledState,
+        cursor: u64,
+        reply: Sender<Result<(), String>>,
+    },
     PersistJournal {
         rev: u64,
         stamp: Option<(u64, u64)>,
@@ -1359,8 +1366,24 @@ impl Handle {
         let _ = self.requests.send(Request::SoundEngine(engine));
     }
 
-    pub(crate) fn settled_sound(&self, event: crate::engine::supervisor::SettledState) {
+    pub(crate) fn settled_sound(&self, event: SettledState) {
         let _ = self.requests.send(Request::SettledSound(event));
+    }
+
+    /// An explicit load must reach the undo history before its caller can report success.
+    /// The receipt covers the in-memory change only. The journal writes in the background.
+    pub(crate) fn loaded_sound(
+        &self,
+        event: SettledState,
+        cursor: u64,
+    ) -> Receiver<Result<(), String>> {
+        let (reply, result) = bounded(1);
+        let _ = self.requests.send(Request::LoadedSound {
+            event,
+            cursor,
+            reply,
+        });
+        result
     }
 
     pub(crate) fn persist_sounds(
@@ -2072,18 +2095,25 @@ impl Conductor {
             Request::CursorWriter(writer) => self.cursor_writer = Some(writer),
             Request::SoundEngine(engine) => self.sounds.engine(engine),
             Request::SettledSound(event) => {
-                if self
-                    .sounds
-                    .settled(&event, self.epoch(), self.session.project.rev)
-                {
-                    if let Some(before) = self.history.learn_previous(&self.session.project, &event)
-                    {
-                        self.learn_history(before);
-                    }
-                    if self.history.settle(&event) {
-                        self.sound_step("Update plugin sounds".into());
-                    }
-                }
+                self.settle_sound(&event);
+            }
+            Request::LoadedSound {
+                event,
+                cursor,
+                reply,
+            } => {
+                let result = if self.closing {
+                    Err(CLOSING.into())
+                } else if event.epoch != self.epoch() {
+                    Err(REPLACED.into())
+                } else if cursor != self.cursor_revision {
+                    Err(SOUND_CURSOR_MOVED.into())
+                } else if !self.settle_sound(&event) {
+                    Err(SOUND_DESTINATION_CHANGED.into())
+                } else {
+                    Ok(())
+                };
+                let _ = reply.send(result);
             }
             Request::OnProjectOpened { seen_epoch, wake } => {
                 // An open may have been queued before this registration and
@@ -2371,6 +2401,25 @@ impl Conductor {
         } else {
             self.emit_journal(JournalEvent::Learned(id, Box::new(snapshot)));
         }
+    }
+
+    /// Ordinary edits such as tempo can advance the revision during a load.
+    /// SoundOrder follows the slot's allocation across those edits. An accepted
+    /// sound may be unchanged or deferred until the next boundary.
+    fn settle_sound(&mut self, event: &SettledState) -> bool {
+        if !self
+            .sounds
+            .settled(event, self.epoch(), self.session.project.rev)
+        {
+            return false;
+        }
+        if let Some(before) = self.history.learn_previous(&self.session.project, event) {
+            self.learn_history(before);
+        }
+        if self.history.settle(event) {
+            self.sound_step("Update plugin sounds".into());
+        }
+        true
     }
 
     fn finish_deferred_sounds(&mut self) {
