@@ -1897,6 +1897,8 @@ fn timeline_count_starts_at_the_cursor_and_punch_out_keeps_transport_running() {
         .recv_timeout(WAIT)
         .unwrap()
         .unwrap();
+    // Play is flushed at the end of the conductor pass, after the receipt.
+    handle.set_closing(false).recv_timeout(WAIT).unwrap();
     let mut counted = None;
     while let Ok(msg) = ports.from_conductor.pop() {
         if let ClockMsg::Play {
