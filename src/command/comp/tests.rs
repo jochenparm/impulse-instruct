@@ -675,3 +675,84 @@ fn take_edits_follow_clip_locks_and_ownership_and_the_player_can_see_the_pass_nu
     let text = summarize(&s.project, &s.perf, Some(TRACK));
     assert!(text.contains("takes 1, 3") && text.contains("take 1 at ticks 20..50"));
 }
+
+#[test]
+fn audio_takes_share_one_reversible_edit_and_use_half_open_source_ranges() {
+    use crate::model::{TakeId, audio::MediaRef};
+    let pass = |v: f32| MediaRef::recorded(48000, vec![[v, -v]; 10]).unwrap();
+    let command = |takes| Command::RecordAudioTakes {
+        track: TRACK,
+        name: "Lead".into(),
+        len: 4,
+        takes,
+    };
+    let newest = pass(0.75);
+    let first = pass(0.25);
+    let setup = Command::AddAudioTrack {
+        name: "Voice".into(),
+        role: None,
+    };
+    let recorded = apply_tx(
+        Session::default(),
+        &transaction(vec![
+            setup.clone(),
+            command(vec![first.clone(), newest.clone()]),
+        ]),
+        0,
+    )
+    .unwrap()
+    .session;
+    let clip = |session: &Session| session.project.clip(CLIP).unwrap().1.clone();
+    assert_eq!(clip(&recorded).audio.as_ref().unwrap().media, newest);
+    let select = Command::PickTake {
+        clip: CLIP,
+        take: TakeId(1),
+        from: 1,
+        to: 3,
+    };
+    let mixed = apply(recorded.clone(), &select, &Author::User, 0)
+        .unwrap()
+        .0;
+    let current = clip(&mixed);
+    let media = &current.audio.as_ref().unwrap().media;
+    let samples = &media.pcm().unwrap().samples;
+    assert_eq!(samples[0..3], [[0.75, -0.75]; 3]);
+    assert_eq!(samples[3..8], [[0.25, -0.25]; 5]);
+    assert_eq!(samples[8..], [[0.75, -0.75]; 2]);
+    assert_eq!(clip(&recorded).audio.as_ref().unwrap().media, newest);
+    let content = Content::of(&mixed.project, &mixed.perf, vec![]);
+    let restored = folder::read(&folder::files(&content).unwrap()).unwrap();
+    assert_eq!(restored, content);
+    let deleted = apply(
+        mixed.clone(),
+        &Command::DeleteTake {
+            clip: CLIP,
+            take: TakeId(2),
+        },
+        &Author::User,
+        0,
+    )
+    .unwrap()
+    .0;
+    assert_eq!(clip(&deleted).audio.as_ref().unwrap().media, first);
+    let flat = apply(
+        mixed,
+        &Command::FlattenComp { clip: CLIP },
+        &Author::User,
+        0,
+    )
+    .unwrap()
+    .0;
+    assert!(!clip(&flat).has_takes());
+    assert_eq!(clip(&flat).audio.as_ref().unwrap().media, *media);
+    let short = MediaRef::recorded(48000, vec![[0.; 2]; 9]).unwrap();
+    assert!(
+        apply_tx(
+            Session::default(),
+            &transaction(vec![setup, command(vec![first, short])]),
+            0
+        )
+        .is_err()
+    );
+    assert!(apply(track(), &command(vec![newest]), &Author::User, 0).is_err());
+}

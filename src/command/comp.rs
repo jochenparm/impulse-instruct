@@ -1,4 +1,4 @@
-//! Record immutable passes. Playback uses the clip's ordinary notes and MIDI.
+//! Record immutable passes. Playback uses the assembled clip.
 use std::{collections::BTreeMap, sync::Arc};
 
 use schemars::JsonSchema;
@@ -8,6 +8,8 @@ use super::{MAX_CLIP_TICKS, NoteSpec, Refusal, check, invalid, make_note, sort_n
 use crate::model::{
     Clip, ClipId, Comp, MidiEvent, MidiLane, MidiPoint, MidiShape, Note, Pick, Take, TakeId,
 };
+
+use crate::model::{AudioClip, audio::MediaRef};
 
 #[cfg(test)]
 mod tests;
@@ -59,6 +61,7 @@ pub(super) fn record(
         check_midi(&midi, len).map_err(Refusal::Invalid)?;
         takes.push(Take {
             id: TakeId(number),
+            audio: None,
             notes: Arc::new(notes),
             midi: Arc::new(midi),
         });
@@ -81,6 +84,39 @@ pub(super) fn record(
         })),
         automation: Vec::new(),
     })
+}
+
+pub(super) fn record_audio(
+    id: ClipId,
+    name: &str,
+    len: u32,
+    sources: &[MediaRef],
+) -> Result<Clip, Refusal> {
+    let Some(last) = sources.last() else {
+        return invalid("a recording needs at least one take");
+    };
+    if !(1..=MAX_CLIP_TICKS).contains(&len) || sources.iter().any(|s| s.pcm().is_none()) {
+        return invalid("audio takes need a valid length and prepared audio");
+    }
+    let mut clip = super::empty_clip(id, name.to_owned(), len);
+    clip.audio = Some(Arc::new(AudioClip::new(last.clone())));
+    let takes = sources
+        .iter()
+        .zip(1..)
+        .map(|(audio, id)| Take {
+            id: TakeId(id),
+            audio: Some(audio.clone()),
+            notes: Default::default(),
+            midi: Default::default(),
+        })
+        .collect();
+    let comp = Comp {
+        takes,
+        picks: Vec::new(),
+    };
+    check(&clip, &comp).map_err(Refusal::Invalid)?;
+    clip.comp = Some(Arc::new(comp));
+    Ok(clip)
 }
 
 fn source(clip: &Clip, take: TakeId) -> Result<&Comp, Refusal> {
@@ -117,7 +153,13 @@ pub(super) fn audition(
         );
     }
     let (track, c) = project.clip(clip).ok_or(Refusal::NoClip(clip))?;
-    source(c, take)?;
+    if source(c, take)?
+        .take(take)
+        .and_then(|t| t.audio.as_ref())
+        .is_some_and(|s| s.pcm().is_none())
+    {
+        return invalid("locate the missing recording before auditioning this take");
+    }
     if !project.track_tree()[&track.id].audible {
         return invalid("unmute the track or clear the other solos to audition it");
     }
@@ -189,6 +231,17 @@ pub(super) fn delete(clip: &Clip, take: TakeId) -> Result<Clip, Refusal> {
 }
 
 fn update(clip: &Clip, comp: Comp) -> Result<Clip, Refusal> {
+    if let Some(audio) = &clip.audio {
+        let media = assemble_audio(&comp, clip.len).map_err(Refusal::Invalid)?;
+        return Ok(Clip {
+            audio: Some(Arc::new(AudioClip {
+                media,
+                ..audio.as_ref().clone()
+            })),
+            comp: Some(Arc::new(comp)),
+            ..clip.clone()
+        });
+    }
     let (mut notes, midi) =
         assemble(&comp, clip.len, usize::MAX, usize::MAX).map_err(Refusal::Invalid)?;
     // A held edit must not address a different note after flattening.
@@ -295,6 +348,35 @@ fn release_cuts(comp: &Comp, len: u32, events: &mut Vec<MidiEvent>) {
     }
 }
 
+fn assemble_audio(comp: &Comp, len: u32) -> Result<MediaRef, String> {
+    let source = |id| {
+        comp.take(id)
+            .and_then(|t| t.audio.as_ref())
+            .ok_or("missing audio take")
+    };
+    let last = source(comp.takes.last().ok_or("empty comp")?.id)?;
+    if comp.picks.is_empty() {
+        return Ok(last.clone());
+    }
+    let mut frames = Vec::new();
+    let mut rate = None;
+    for pick in comp.ranges(len) {
+        let s = source(pick.take)?;
+        let pcm = s
+            .pcm()
+            .ok_or("locate the missing take before picking its audio")?;
+        rate = Some(pcm.sample_rate);
+        let native = pcm.original.as_ref().unwrap_or(pcm);
+        let edge = |tick| s.frames_at_tick(tick, len);
+        let part = native
+            .samples
+            .get(edge(pick.from)..edge(pick.to))
+            .ok_or("audio take range exceeds the recording")?;
+        frames.extend_from_slice(part);
+    }
+    MediaRef::recorded(last.sample_rate, frames)?.for_output(rate.ok_or("empty audio comp")?)
+}
+
 pub(super) fn check(clip: &Clip, comp: &Comp) -> Result<(), String> {
     let Some(last) = comp.takes.last() else {
         return Err("no takes in a comp".into());
@@ -303,6 +385,24 @@ pub(super) fn check(clip: &Clip, comp: &Comp) -> Result<(), String> {
         return Err("invalid length or take order".into());
     }
     for take in &comp.takes {
+        match (&clip.audio, &take.audio) {
+            (Some(audio), Some(media)) => {
+                media.check()?;
+                if !take.notes.is_empty()
+                    || !take.midi.is_empty()
+                    || media.frames != audio.media.frames
+                    || media.sample_rate != audio.media.sample_rate
+                    || media.channels != 2
+                {
+                    return Err(
+                        "audio takes need matching durations, stereo channels and sample rates"
+                            .into(),
+                    );
+                }
+            }
+            (None, None) => (),
+            _ => return Err("a comp cannot mix audio and MIDI takes".into()),
+        }
         if take.id.0 == 0 {
             return Err("take numbers start at one".into());
         }
@@ -328,6 +428,12 @@ pub(super) fn check(clip: &Clip, comp: &Comp) -> Result<(), String> {
             return Err("invalid or overlapping take ranges".into());
         }
         at = p.to;
+    }
+    if let Some(audio) = &clip.audio {
+        if comp.picks.is_empty() && last.audio.as_ref() != Some(&audio.media) {
+            return Err("the audio clip does not match the latest pass".into());
+        }
+        return Ok(());
     }
     let (mut notes, midi) = assemble(comp, clip.len, clip.notes.len(), clip.midi.len())?;
     let first = clip
