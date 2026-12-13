@@ -15,7 +15,7 @@ use serde_json::{Map, Value, json};
 
 use crate::command::{
     At, Author, Command,
-    catalog::{COMMAND_TOOLS, from_named},
+    catalog::{COMMAND_TOOLS, RECORDING_CONTROLS, from_named},
 };
 use crate::conductor::Handle;
 use crate::projects::{Handle as Projects, Named};
@@ -31,7 +31,9 @@ fn named(what: &str) -> Value {
 }
 
 static TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
-    let commands = COMMAND_TOOLS.iter().filter(|(name, _)| *name != "record");
+    let commands = COMMAND_TOOLS
+        .iter()
+        .filter(|(name, _)| !RECORDING_CONTROLS.contains(&name.as_str()));
     let mut tools: Vec<_> = commands
         .clone()
         .map(|(name, cmd)| {

@@ -244,6 +244,8 @@ fn command(rng: &mut Rng, project: &Project) -> Value {
                 json!({ "cmd": "play" }),
                 json!({ "cmd": "stop" }),
                 json!({ "cmd": "record", "track": armed }),
+                json!({ "cmd": "arm_track", "track": track, "armed": on }),
+                json!({ "cmd": "set_record_input", "track": track, "input": {"kind":"port","name":"Keys"} }),
             ])
             .clone()
         }

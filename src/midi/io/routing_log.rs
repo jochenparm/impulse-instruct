@@ -73,7 +73,9 @@ impl Routing {
                 continue;
             };
             let to = &decision.path.to;
-            self.record(to, m, when);
+            if self.table.records(&decision.path) {
+                self.record(to, m, when);
+            }
             if let Some(addr) = self.transmit(client, to, m) {
                 sent.push((Instant::now(), addr, m));
             } else {

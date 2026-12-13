@@ -675,6 +675,16 @@ pub enum Command {
     Record {
         track: Option<TrackId>,
     },
+    /// Monitor a track independently of the other armed tracks. Play alone does not record.
+    ArmTrack {
+        track: TrackId,
+        armed: bool,
+    },
+    /// Choose free MIDI inputs, one named port, or the track's existing routes.
+    SetRecordInput {
+        track: TrackId,
+        input: crate::model::RecordInput,
+    },
 }
 
 impl Command {
@@ -700,6 +710,8 @@ impl Command {
                 | Command::Play
                 | Command::Stop
                 | Command::Record { .. }
+                | Command::ArmTrack { .. }
+                | Command::SetRecordInput { .. }
         )
     }
 }
@@ -961,6 +973,25 @@ pub(crate) fn writable_track<'p>(
     Ok(track)
 }
 
+fn recording_inputs<'a>(
+    project: &Project,
+    perf: &'a mut Performance,
+    author: &Author,
+    track: TrackId,
+) -> Result<&'a mut crate::model::Arming, Refusal> {
+    if author.automated() {
+        return invalid("only the user may change recording inputs");
+    }
+    writable_track(project, author, track)?;
+    if perf.playing && perf.record.is_some() {
+        return invalid("stop the current take before changing recording inputs");
+    }
+    if let Some(id) = perf.record.take() {
+        perf.arming.tracks.insert(id);
+    }
+    Ok(&mut perf.arming)
+}
+
 /// Replacing a plugin also replaces its parameter IDs.
 fn remove_param_locks(
     project: &mut Project,
@@ -1014,12 +1045,10 @@ pub fn apply(
         }
         Command::RemoveTrack { track } => {
             let t = writable_track(&project, author, *track)?;
-            if perf.record == Some(*track) {
-                if author.automated() {
-                    return invalid("only the user may remove an armed track");
-                }
-                perf.record = None;
+            if author.automated() && perf.armed(*track) {
+                return invalid("only the user may remove an armed track");
             }
+            perf.retain_inputs(|id| id != *track);
             for clip in &t.clips {
                 writable(&project, author, t, Some(clip.id))?;
             }
@@ -1692,6 +1721,27 @@ pub fn apply(
                 writable_track(&project, author, *track)?;
             }
             perf.record = *track;
+            perf.arming.tracks.clear();
+        }
+        Command::ArmTrack { track, armed } => {
+            let arming = recording_inputs(&project, &mut perf, author, *track)?;
+            if *armed {
+                arming.tracks.insert(*track);
+            } else {
+                arming.tracks.remove(track);
+            }
+        }
+        Command::SetRecordInput { track, input } => {
+            use crate::model::{RecordInput, routing::MAX_NAME};
+            let arming = recording_inputs(&project, &mut perf, author, *track)?;
+            if let RecordInput::Port { name } = input
+                && (name.trim().is_empty() || name.len() > MAX_NAME)
+            {
+                return invalid(format!(
+                    "a MIDI input needs a name of 1 to {MAX_NAME} bytes"
+                ));
+            }
+            arming.inputs.insert(*track, input.clone());
         }
         Command::AddInsert { .. }
         | Command::AddMidiEffect { .. }

@@ -338,6 +338,7 @@ struct Routing {
     landing: Option<Receiver<Result<Done, Refusal>>>,
     table: Table,
     armed: Option<TrackId>,
+    arming: crate::model::Arming,
     held: BTreeMap<Key, Held>,
     /// Routes merge on a track. Remember only bends accepted by its live queue.
     bent: BTreeSet<TrackId>,
@@ -391,6 +392,7 @@ impl Routing {
             landing: None,
             table: Table::default(),
             armed: None,
+            arming: Default::default(),
             held: BTreeMap::new(),
             bent: BTreeSet::new(),
             subscribed: BTreeSet::new(),
@@ -429,7 +431,10 @@ impl Routing {
     /// Direct incoming notes to the current project and armed track.
     fn current_project(&mut self, output: &Output, handle: &Handle) -> Arc<View> {
         let view = handle.view();
-        if self.epoch != view.epoch() || self.armed != view.session.perf.record {
+        if self.epoch != view.epoch()
+            || self.armed != view.session.perf.record
+            || self.arming != view.session.perf.arming
+        {
             self.update(output, handle, &view, false);
         }
         // Transport and track allocation can change between inputs without
@@ -475,6 +480,7 @@ impl Routing {
             && same_studio
             && self.project == project
             && self.armed == view.session.perf.record
+            && self.arming == view.session.perf.arming
             && self
                 .tracks
                 .iter()
@@ -484,20 +490,17 @@ impl Routing {
             return;
         }
         self.armed = view.session.perf.record;
+        self.arming.clone_from(&view.session.perf.arming);
         let tracks: Vec<_> = whole.tracks.iter().map(|t| t.id).collect();
-        let next = Table::compile(&studio.routes, project, &self.ports, &tracks, self.armed);
-        let mut ends = Vec::new();
-        self.table
-            .retire(&next, project_changed, &mut self.held, &mut ends);
-        for (to, msg) in ends {
-            // A departed destination may already have a different owner.
-            if let End::Port(addr) = &to
-                && !self.ports.iter().any(|p| p.addr() == *addr)
-            {
-                continue;
-            }
-            self.deliver(client, &to, msg, Instant::now());
-        }
+        let next = Table::compile_inputs(
+            &studio.routes,
+            project,
+            &self.ports,
+            &tracks,
+            self.armed,
+            &self.arming,
+        );
+        self.release_inputs(client, &next, project_changed);
         // Cleanup above belongs to the project that received the presses.
         if project_changed {
             self.bent.clear();
@@ -803,12 +806,7 @@ impl Routing {
 
     fn panic(&mut self, client: &Client, sounding: &mut Sounding) {
         self.notes.clear();
-        let mut ends = Vec::new();
-        self.table
-            .retire(&Table::default(), false, &mut self.held, &mut ends);
-        for (to, msg) in ends {
-            self.deliver(client, &to, msg, Instant::now());
-        }
+        self.release_inputs(client, &Table::default(), false);
         let mut quiet: BTreeSet<End> = self.table.targets();
         quiet.extend(self.virtuals.keys().map(|name| End::Virtual(name.clone())));
         for ((_, pitch), (addr, channel)) in sounding.drain() {
@@ -885,10 +883,25 @@ impl Routing {
         }
     }
 
-    /// Live input and releases from retired routes both belong in the take.
-    fn deliver(&mut self, client: &Client, to: &End, msg: Msg, when: Instant) {
-        self.record(to, msg, when);
-        self.send(client, to, msg);
+    /// A release belongs to the input that played the note, even after a route change.
+    fn release_inputs(&mut self, client: &Client, next: &Table, project_changed: bool) {
+        let mut ends = Vec::new();
+        self.table
+            .retire_to(next, project_changed, &mut self.held, |path, msg| {
+                ends.push((path.to.clone(), msg, self.table.records(path)))
+            });
+        for (to, msg, record) in ends {
+            // A departed destination may already have a different owner.
+            if let End::Port(addr) = &to
+                && !self.ports.iter().any(|p| p.addr() == *addr)
+            {
+                continue;
+            }
+            if record {
+                self.record(&to, msg, Instant::now());
+            }
+            self.send(client, &to, msg);
+        }
     }
 
     fn record(&mut self, to: &End, msg: Msg, when: Instant) {

@@ -7,6 +7,8 @@ use serde_json::{Map, Value};
 
 use super::Command;
 
+pub(crate) const RECORDING_CONTROLS: &[&str] = &["record", "arm_track", "set_record_input"];
+
 pub struct CommandTool {
     pub description: String,
     pub parameters: Map<String, Value>,
