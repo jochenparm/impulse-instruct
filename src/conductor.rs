@@ -411,6 +411,7 @@ pub enum ClockMsg {
     },
     Play {
         from_tick: f64,
+        count_in: Option<crate::engine::metronome::CountIn>,
     },
     Stop,
 }
@@ -794,6 +795,7 @@ impl ClockStatus {
 pub struct Shared {
     view: RwLock<Arc<View>>,
     pub clock: ClockStatus,
+    pub metronome: crate::engine::metronome::Metronome,
     controls: RwLock<BTreeMap<TrackId, Arc<Parameters>>>,
     insert_controls: RwLock<BTreeMap<InsertId, (InsertInstance, Arc<Parameters>)>>,
     studio: RwLock<Arc<Studio>>,
@@ -1741,6 +1743,7 @@ fn spawn_checked(session: Session, known: PluginCheck) -> (Handle, ClockPorts, J
     let shared = Arc::new(Shared {
         view: RwLock::new(Arc::new(View::default())),
         clock: ClockStatus::default(),
+        metronome: Default::default(),
         controls: RwLock::default(),
         insert_controls: RwLock::default(),
         studio: RwLock::default(),
@@ -2793,6 +2796,7 @@ impl Conductor {
             .publish_insert_controls(&self.session.project, std::iter::empty());
         self.send_snapshot(None);
         // Routed live notes can be driving envelopes even with the transport stopped.
+        self.shared.metronome.cancel();
         self.unsent.push_back(ClockMsg::Stop);
         self.publish();
         if let Some(wake) = &self.project_wakeup {
@@ -3413,12 +3417,19 @@ impl Conductor {
             match (before.perf.playing, self.session.perf.playing) {
                 (_, true) if !before.perf.playing || from_tick.is_some() => {
                     self.last_tempo_landing = None;
+                    let recording = !before.perf.playing
+                        && self.session.perf.record.is_some()
+                        && from_tick.is_none()
+                        && tx.author == Author::User
+                        && tx.cmds.iter().any(|c| matches!(c, Command::Play));
                     self.unsent.push_back(ClockMsg::Play {
                         from_tick: from_tick.unwrap_or(0) as f64,
+                        count_in: self.shared.metronome.request(recording),
                     });
                 }
                 (true, false) => {
                     self.last_tempo_landing = None;
+                    self.shared.metronome.cancel();
                     self.unsent.push_back(ClockMsg::Stop);
                 }
                 _ => {}
@@ -3555,6 +3566,7 @@ impl Conductor {
             if !song.timeline && project.song.slots.is_empty() {
                 perf.song = None;
                 perf.playing = false;
+                self.shared.metronome.cancel();
                 self.unsent.push_back(ClockMsg::Stop);
             }
         }

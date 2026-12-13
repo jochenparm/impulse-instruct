@@ -16,6 +16,7 @@ pub mod bounce;
 pub mod device;
 pub mod listen;
 pub mod meter;
+pub mod metronome;
 pub mod mix;
 pub mod params;
 pub mod pcm;
@@ -128,6 +129,7 @@ pub struct Engine {
     midi: Producer<Timed>,
     /// What the browser plays, after the master and before the limiter.
     preview: Option<preview::Player>,
+    click: Option<metronome::Player>,
 }
 
 impl Engine {
@@ -164,6 +166,7 @@ impl Engine {
             cycle: 0,
             midi,
             preview: None,
+            click: None,
         }
     }
 
@@ -197,6 +200,12 @@ impl Engine {
     /// never a bounce's.
     pub fn with_previews(mut self, player: preview::Player) -> Engine {
         self.preview = Some(player);
+        self
+    }
+
+    /// Only the live output has a monitoring click.
+    pub fn with_metronome(mut self) -> Self {
+        self.click = Some(metronome::Player::new(self.sample_rate));
         self
     }
 
@@ -236,8 +245,32 @@ impl Engine {
                         let _ = self.clock.retire.push(old);
                     }
                 }
-                ClockMsg::Play { from_tick } => self.state.play_from(from_tick),
-                ClockMsg::Stop => self.state.stop(),
+                ClockMsg::Play {
+                    from_tick,
+                    count_in,
+                } => {
+                    self.state.play_from(from_tick);
+                    if let Some(click) = &mut self.click {
+                        click.stop();
+                    }
+                    if let Some(count) = count_in {
+                        if let (Some(click), Some(snap)) = (
+                            &mut self.click,
+                            self.next.as_deref().or(self.cur.as_deref()),
+                        ) {
+                            click.count(count, from_tick, snap);
+                            self.state.stop();
+                        } else {
+                            self.shared.metronome.skip(count);
+                        }
+                    }
+                }
+                ClockMsg::Stop => {
+                    self.state.stop();
+                    if let Some(click) = &mut self.click {
+                        click.stop();
+                    }
+                }
             }
         }
         while self.plans.retire.slots() > 0 {
@@ -261,14 +294,22 @@ impl Engine {
         }
         let channels = channels.max(1);
         let total = out.len() / channels;
-        // Note events sound when their frame leaves the limiter.
-        let delay = Duration::from_secs_f64(self.limiter.delay() as f64 / self.sample_rate);
-        let heard = started + latency + delay;
+        // Notes, MIDI and the monitoring click coincide after plugins and the limiter.
+        let output_delay = self.delays().0;
+        let heard =
+            started + latency + Duration::from_secs_f64(output_delay as f64 / self.sample_rate);
         let mut limited = 1.0f32;
         let mut done = 0;
         while done < total {
             let frames = (total - done).min(MAX_FRAMES);
             let at = heard + Duration::from_secs_f64(done as f64 / self.sample_rate);
+            let (frames, start) = match &mut self.click {
+                Some(click) => click.before_block(&self.shared.metronome, frames, output_delay, at),
+                None => (frames, None),
+            };
+            if let Some(tick) = start {
+                self.state.play_from(tick);
+            }
             self.run_block(frames, at);
             if let Some(preview) = &mut self.preview {
                 let [left, right] = &mut self.master;
@@ -295,6 +336,13 @@ impl Engine {
             if let Some(meter) = &self.plan.master.meter {
                 let fall = meter::fall(frames as f64 / self.sample_rate);
                 meter.write(&heard_l[..frames], &heard_r[..frames], fall);
+            }
+            if let Some(click) = &mut self.click {
+                click.mix(
+                    &self.shared.metronome,
+                    &mut out[done * channels..(done + frames) * channels],
+                    channels,
+                );
             }
             done += frames;
         }
@@ -356,13 +404,30 @@ impl Engine {
                 .song_finished
                 .store(true, Ordering::Release);
         }
-        // MIDI leaves as late as the plugins' sound does.
-        let heard = heard + Duration::from_secs_f64(self.plan.latency as f64 / sr);
         let rate = match was_playing {
             true => bpm * f64::from(PPQ) / 60.0,
             false => 0.0,
         };
         let playing_now = switched.and(next).unwrap_or(cur);
+        if was_playing
+            && self.shared.metronome.enabled.load(Ordering::Relaxed)
+            && let Some(click) = &mut self.click
+        {
+            let mut from = start_tick;
+            if switched.is_some() {
+                let at = playing_now
+                    .switch_at
+                    .map_or(from, |tick| from.max(tick as f64));
+                click.beats(cur, from, at, 0);
+                from = at;
+            }
+            click.beats(
+                playing_now,
+                from,
+                self.state.tick(),
+                switched.unwrap_or(0) as usize,
+            );
+        }
         let end = crate::clock::block_end(playing_now, &self.state, frames as u32, sr);
         self.shared.clock.set_anchor(Anchor {
             at: heard,
@@ -370,6 +435,10 @@ impl Engine {
             rate,
             end: end.filter(|_| was_playing),
         });
+        if was_playing && start_sample == 0 && self.click.is_some() {
+            // Publish the first playing anchor before opening the recording gate.
+            self.shared.metronome.take_started(heard);
+        }
         let change = switched.zip(next.map(|n| n.epoch));
         crate::clock::send_midi(&mut self.midi, &self.events, heard, sr, cur.epoch, change);
 

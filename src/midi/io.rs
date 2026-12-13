@@ -894,6 +894,7 @@ impl Routing {
     fn record(&mut self, to: &End, msg: Msg, when: Instant) {
         if let (End::Track(track), Some((_, take))) = (to, self.take.as_mut())
             && take.track == *track
+            && self.shared.metronome.accepts(when)
             && let Some(anchor) = self.shared.clock.anchor()
         {
             take.record(anchor.tick_at(when), msg);

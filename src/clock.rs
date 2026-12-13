@@ -154,7 +154,13 @@ fn run(mut ports: ClockPorts, shared: &Shared, mut events: Producer<Timed>) {
                         parked.push(old);
                     }
                 }
-                ClockMsg::Play { from_tick } => {
+                ClockMsg::Play {
+                    from_tick,
+                    count_in,
+                } => {
+                    if let Some(count) = count_in {
+                        shared.metronome.skip(count);
+                    }
                     state.play_from(from_tick);
                     origin = Instant::now() + LOOKAHEAD;
                 }

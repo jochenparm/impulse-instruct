@@ -53,7 +53,7 @@ fn link_observations_drive_the_conductor_without_changing_the_project_or_undo() 
     assert_eq!(handle.view().session.project.rev, rev);
     assert_eq!(handle.view().session.project.tempo.bpm, stored);
     assert!(std::iter::from_fn(|| ports.from_conductor.pop().ok()).any(
-        |msg| matches!(msg, ClockMsg::Play {from_tick} if from_tick == 64.0 + f64::from(PPQ))
+        |msg| matches!(msg, ClockMsg::Play {from_tick, count_in: None} if from_tick == 64.0 + f64::from(PPQ))
     ));
     let later = now + Duration::from_secs(1);
     let beat = follower.update(&handle, &handle.view(), later, None, 1.0);

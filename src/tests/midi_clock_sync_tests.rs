@@ -167,7 +167,10 @@ fn transport_prepared_before_open_cannot_start_stop_or_locate_the_new_project() 
     barrier();
     let starts: Vec<_> = std::iter::from_fn(|| ports.from_conductor.pop().ok())
         .filter_map(|msg| match msg {
-            ClockMsg::Play { from_tick } => Some(from_tick),
+            ClockMsg::Play {
+                from_tick,
+                count_in: None,
+            } => Some(from_tick),
             _ => None,
         })
         .collect();
@@ -240,7 +243,10 @@ fn external_transport_and_tempo_reach_renderer_without_editing_project() {
     while let Ok(msg) = ports.from_conductor.pop() {
         match msg {
             ClockMsg::Snapshot(s) => tempos.push(s.tempo.bpm),
-            ClockMsg::Play { from_tick } => starts.push(from_tick),
+            ClockMsg::Play {
+                from_tick,
+                count_in: None,
+            } => starts.push(from_tick),
             _ => {}
         }
     }
@@ -293,7 +299,11 @@ fn midi_clock_alsa_loop_carries_spp_continue_pulses_and_stop() {
         peer.send_now(peer.addr().port, None, msg).unwrap();
     }
     let mut next_play = || loop {
-        if let Ok(ClockMsg::Play { from_tick }) = ports.from_conductor.pop() {
+        if let Ok(ClockMsg::Play {
+            from_tick,
+            count_in: None,
+        }) = ports.from_conductor.pop()
+        {
             break from_tick;
         }
         assert!(Instant::now() < deadline, "external clock did not start");
