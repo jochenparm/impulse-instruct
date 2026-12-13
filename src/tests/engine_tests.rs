@@ -533,6 +533,7 @@ fn running(strip: StripRef, stages: &[(Option<InsertId>, u32)]) -> Running {
                 insert,
                 slot,
                 latency,
+                key_channels: 0,
                 parameters: Default::default(),
             })
             .collect(),

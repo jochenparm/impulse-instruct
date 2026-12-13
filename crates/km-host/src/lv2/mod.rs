@@ -838,6 +838,7 @@ impl Backend for Lv2Backend {
         self.pump();
         let live = self.live.as_ref().expect("instantiated above");
         let activated = Activated {
+            key_channels: 0,
             latency: live.latency.unwrap_or(0),
             tail: 0,
         };

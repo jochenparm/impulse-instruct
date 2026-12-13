@@ -301,6 +301,7 @@ fn run(
         transport: &transport,
         events,
         input: [&in_left, &in_right],
+        key: [&in_left, &in_right],
         output: [&mut left, &mut right],
     };
     processor.process(&mut block, &mut crate::midi_output::MidiOutput::new());

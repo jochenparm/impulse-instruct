@@ -19,7 +19,7 @@ use rustix::mm::{MapFlags, ProtFlags, mmap, munmap};
 /// "KMC1".
 pub const MAGIC: u32 = 0x4B4D_4331;
 /// Bumped on any change to the structs below; both sides must agree.
-pub const LAYOUT: u32 = 3;
+pub const LAYOUT: u32 = 4;
 
 /// Largest block a chain can carry; larger device callbacks are split.
 pub const MAX_FRAMES: usize = 2048;
@@ -138,9 +138,16 @@ pub struct Stage {
     /// Begin a new MIDI path, releasing any channels used by the old one.
     pub reset_notes: AtomicU32,
     ev_in: UnsafeCell<[Event; MAX_STAGE_EVENTS]>,
+    key: UnsafeCell<[[f32; MAX_FRAMES]; 2]>,
 }
 
 impl Stage {
+    /// Stereo sidechain. The app supplies audio or silence before dispatch.
+    /// Each insert needs its own buffer, independent of the main ping-pong pair.
+    pub fn key_ptr(&self) -> *mut [[f32; MAX_FRAMES]; 2] {
+        self.key.get()
+    }
+
     /// The app writes while idle. A preceding MIDI effect can merge its
     /// output before waking this stage. Only then does the stage read it.
     pub fn events_ptr(&self) -> *mut [Event; MAX_STAGE_EVENTS] {

@@ -749,6 +749,7 @@ impl Backend for ClapBackend {
             params: self.params,
         };
         let activated = Activated {
+            key_channels: 0,
             latency: self.reported_latency,
             tail,
         };

@@ -750,6 +750,7 @@ mod tests {
                 helper_instance: u64::from(helper.pid()),
                 insert: None,
                 slot: 0,
+                key_channels: 0,
                 latency: 0,
                 parameters: Arc::new(Parameters::new(String::new(), vec![])),
             }],

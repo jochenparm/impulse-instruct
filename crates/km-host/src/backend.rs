@@ -12,6 +12,7 @@ use km_ipc::wire::{Format, Notice, ParamInfo, PluginDesc, Preset};
 
 /// What a plugin reports when it is activated.
 pub struct Activated {
+    pub key_channels: u8,
     pub latency: u32,
     pub tail: u32,
 }
