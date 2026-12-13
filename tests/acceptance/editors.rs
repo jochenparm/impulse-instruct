@@ -40,7 +40,14 @@ fn open_clip(app: &App, track: u64, name: &str, scene_name: &str) -> u64 {
         app,
         json!({"cmd":"set_scene_clip","track":track,"clip":id,"scene":scene}),
     );
-    app.click(&app.by_id(&format!("scenes.cell.{scene}.{track}.select")));
+    let slot = format!("scenes.cell.{scene}.{track}.select");
+    let suffix = format!(" · {name}");
+    let cell = app.until("the assigned clip is visible in the scene", 5.0, |a| {
+        let tree = a.tree();
+        let node = tree.by_id(&slot)?;
+        (node.bounds.is_some() && node.name()?.ends_with(&suffix)).then(|| node.clone())
+    });
+    app.click(&cell);
     id
 }
 
@@ -670,4 +677,195 @@ fn ci_next_roll_ghost_notes() {
             && (1..=3).all(|n| tree.by_id(&note(n, "preview")).is_none()))
         .then_some(())
     });
+}
+
+/// The note messages for `key` that reached the track's instrument, as the MIDI
+/// monitor lists them.
+fn track_notes(app: &App, track: u64, key: u64) -> Vec<String> {
+    let (_, log) = app.get("/api/midi/monitor?since=0");
+    log.as_array()
+        .into_iter()
+        .flatten()
+        .filter(|e| {
+            e["client"] == kapellmeister::midi::monitor::TRACK_CLIENT
+                && e["port"] == track
+                && e["dir"] == "out"
+                && e["msg"]["key"] == key
+        })
+        .filter_map(|e| Some(e["msg"]["type"].as_str()?.to_owned()))
+        .collect()
+}
+
+/// The lowest and highest pitch rows the roll's keyboard shows.
+fn pitch_rows(tree: &crate::tree::Tree, clip: u64) -> Option<(u64, u64)> {
+    let prefix = format!("clip.{clip}.roll.pitch.");
+    let pitches: Vec<u64> = tree
+        .nodes
+        .iter()
+        .filter_map(|n| n.id.as_deref()?.strip_prefix(&prefix)?.parse().ok())
+        .collect();
+    Some((*pitches.iter().min()?, *pitches.iter().max()?))
+}
+
+#[test]
+#[ignore = "drives the piano-roll keyboard on a virtual display with the ALSA sequencer"]
+fn ci_piano_roll_keyboard() {
+    let app = App::start(Opts::default());
+    let (_, screen_height) = app.fullscreen();
+    let track = keys_track(&app);
+    let clip = open_clip(&app, track, "Phrase", "Verse");
+    let id = |suffix: &str| format!("clip.{clip}.{suffix}");
+    let row = |pitch: u64| id(&format!("roll.pitch.{pitch}"));
+    let (low, high) = app.until("the roll opens three rows below its first note", 5.0, |a| {
+        let tree = a.tree();
+        let value = tree.by_id(&id("roll.keyboard"))?.value.clone()?;
+        pitch_rows(&tree, clip).filter(|rows| rows.0 == 57 && value.starts_with("A3 to "))
+    });
+
+    // Pull the keys down by six and a half rows: six higher rows come into view.
+    let [_, top, _, bottom] = app.by_id(&row(low)).bounds.unwrap();
+    // The drag auditions its starting key. Keep it separate from the click and hold below.
+    let drag_key = app.by_id(&row(low + 9));
+    app.drag(&drag_key, 0.0, (bottom - top) * 6.5);
+    let raised = app.until("dragging the keyboard shows higher pitches", 5.0, |a| {
+        pitch_rows(&a.tree(), clip).filter(|rows| rows.0 != low)
+    });
+    assert_eq!(raised, (low + 6, high + 6));
+
+    // A key plays through the track's instrument and draws nothing.
+    let pitch = raised.0 + 2;
+    let before = by_id(&clips_on(&app, track), clip).clone();
+    app.click(&app.by_id(&row(pitch)));
+    let played =
+        |key| move |a: &App| (track_notes(a, track, key) == ["note_on", "note_off"]).then_some(());
+    app.until(
+        "the pressed key's note starts and ends on the track",
+        5.0,
+        played(pitch),
+    );
+    assert_eq!(by_id(&clips_on(&app, track), clip), &before);
+
+    // Right of a black key, above its middle, the white key above it shows and plays.
+    let black = (raised.0..raised.1)
+        .find(|p| [1, 3, 6, 8, 10].contains(&(p % 12)))
+        .unwrap();
+    let mut shoulder = app.by_id(&row(black));
+    let [_, top, right, bottom] = shoulder.bounds.unwrap();
+    let (x, y) = (right - 2.0, top + (bottom - top) / 4.0);
+    shoulder.bounds = Some([x, y, x, y]);
+    app.click(&shoulder);
+    app.until(
+        "the white key's shoulder plays the white key",
+        5.0,
+        played(black + 1),
+    );
+    assert!(
+        track_notes(&app, track, black).is_empty(),
+        "the black key sounded"
+    );
+
+    // A held key ends when Detail hides, not when it shows again.
+    let held = raised.0 + 4;
+    app.drag_then(&app.by_id(&row(held)), 0.0, 0.0, || {
+        app.until("the held key sounds", 5.0, |a| {
+            (track_notes(a, track, held) == ["note_on"]).then_some(())
+        });
+        app.key("ctrl+alt+l");
+        app.until("hiding Detail ends the held key", 5.0, played(held));
+    });
+    app.key("ctrl+alt+l");
+
+    for _ in 0..3 {
+        app.scroll_down(&app.by_id(&id("roll.keyboard")));
+    }
+    let lowered = app.until(
+        "the wheel over the keyboard shows lower pitches",
+        5.0,
+        |a| pitch_rows(&a.tree(), clip).filter(|rows| rows.0 < raised.0),
+    );
+    assert_eq!(
+        lowered.1 - lowered.0,
+        high - low,
+        "the keyboard keeps its rows"
+    );
+
+    // For the look: D Dorian in an expanded Detail, then a small window.
+    command(
+        &app,
+        json!({"cmd":"set_key","key":{"root":2,"scale":"dorian"}}),
+    );
+    let splitter = app.by_id("panel.detail.resize");
+    let height = f64::from(screen_height) / app.tree().pixels_per_point;
+    let (_, top) = splitter.center().unwrap();
+    if top > height * 0.55 {
+        app.drag(&splitter, 0.0, height * 0.55 - top);
+    }
+    let rooted = |a: &App| {
+        let tree = a.tree();
+        let (low, high) = pitch_rows(&tree, clip)?;
+        let names = (low..=high).filter_map(|p| tree.by_id(&row(p))?.name().map(str::to_owned));
+        (high - low >= 12 && names.filter(|n| n.ends_with(" · root")).count() >= 1).then_some(())
+    };
+    app.until("an octave of D Dorian on the keyboard", 5.0, rooted);
+    app.shot("roll-keyboard-1920");
+    app.resize(800, 500);
+    app.until("the keyboard in the small window", 5.0, |a| {
+        a.tree().by_id(&id("roll.keyboard")).map(|_| ())
+    });
+    app.shot("roll-keyboard-800");
+}
+
+#[test]
+#[ignore = "drives the piano-roll keyboard on a virtual display with the ALSA sequencer"]
+fn ci_piano_roll_audition_stays_with_its_project() {
+    let app = App::start(Opts::default());
+    app.fullscreen();
+    // A saved project whose track and clip share the numbers of the one played next.
+    let track = keys_track(&app);
+    let clip = open_clip(&app, track, "Phrase", "Verse");
+    let (status, reply) = app.post("/api/projects/rename", json!({"name": "Other"}));
+    assert_eq!(status, 200, "{reply}");
+    let (status, reply) = app.post("/api/projects/new", json!({}));
+    assert_eq!(status, 200, "{reply}");
+    let old_track = format!("track.{track}.select");
+    app.until("the new project has no tracks", 5.0, |a| {
+        a.tree().by_id(&old_track).is_none().then_some(())
+    });
+    assert_eq!(keys_track(&app), track);
+    assert_eq!(open_clip(&app, track, "Phrase", "Verse"), clip);
+
+    let row = |pitch: u64| format!("clip.{clip}.roll.pitch.{pitch}");
+    let held = 60;
+    app.drag_then(&app.by_id(&row(held)), 0.0, 0.0, || {
+        app.until("the held key sounds", 5.0, |a| {
+            (track_notes(a, track, held) == ["note_on"]).then_some(())
+        });
+        let (status, reply) = app.post("/api/projects/open", json!({"name": "Other"}));
+        assert_eq!(status, 200, "{reply}");
+        app.until("the held key's clip is gone", 5.0, |a| {
+            a.tree().by_id(&row(held)).is_none().then_some(())
+        });
+    });
+    let cell = app.until("the other project's clip", 5.0, |a| {
+        let tree = a.tree();
+        let suffix = format!(".{track}.select");
+        tree.all(|n| {
+            n.id.as_deref()
+                .is_some_and(|id| id.starts_with("scenes.cell.") && id.ends_with(&suffix))
+        })
+        .first()
+        .map(|n| (*n).clone())
+    });
+    app.click(&cell);
+    // Requests reach the MIDI thread in order: a later key marks the end.
+    let marker = 62;
+    app.click(&app.by_id(&row(marker)));
+    app.until("the marker key starts and ends", 5.0, |a| {
+        (track_notes(a, track, marker) == ["note_on", "note_off"]).then_some(())
+    });
+    assert_eq!(
+        track_notes(&app, track, held),
+        ["note_on"],
+        "the held key's release reached the track of the project opened after it"
+    );
 }

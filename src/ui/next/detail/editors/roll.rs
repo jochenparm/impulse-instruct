@@ -1,7 +1,7 @@
 use super::{
     Axis, ClipView, Viewport, control,
     ghosts::Change,
-    kit, scale,
+    keyboard, kit, scale,
     time::{Rows, described, marked, primary_press},
     tokens,
 };
@@ -40,6 +40,7 @@ pub(super) struct Roll {
     edits: Vec<PitchEdit>,
     drawn_note: Option<(u64, u32)>,
     draw_error: Option<String>,
+    keyboard: keyboard::Keyboard,
 }
 
 fn note_rect(rows: &Rows, axis: Axis, note: &Note) -> Option<Rect> {
@@ -56,46 +57,6 @@ pub(super) fn black(pitch: u8) -> bool {
 /// Louder notes are brighter: velocity 1 is a third of the way from the ground.
 pub(super) fn shade(color: egui::Color32, vel: u8) -> egui::Color32 {
     tokens::GROUND.lerp_to_gamma(color, 0.35 + 0.65 * f32::from(vel) / 127.0)
-}
-
-/// Piano keys beside the rows, with the Cs and Fs named.
-fn keyboard(ui: &Ui, ctx: &ClipView<'_>, rows: &Rows, x: std::ops::RangeInclusive<f32>) {
-    let painter = ui.painter();
-    let right = *x.end() - tokens::SPACE_XS;
-    for (pitch, row) in rows.iter() {
-        let key = Rect::from_x_y_ranges(*x.start()..=right, row.y_range());
-        described(
-            ui,
-            ("pitch", pitch),
-            format_args!("clip.{}.roll.pitch.{pitch}", ctx.clip.id.0),
-            || scale::row_name(ctx.key, pitch),
-            key,
-            |node| node.set_role(egui::accesskit::Role::Label),
-        );
-        let fill = scale::row_color(ctx, pitch, true);
-        painter.rect_filled(key, egui::CornerRadius::ZERO, fill);
-        painter.hline(
-            key.x_range(),
-            key.bottom(),
-            Stroke::new(tokens::HAIRLINE, tokens::PANEL),
-        );
-        let ink = if ctx.key.is_some_and(|k| pitch % 12 == k.root) {
-            tokens::GROUND
-        } else {
-            match pitch % 12 {
-                0 => tokens::TEXT,
-                5 => tokens::TEXT_MUTED,
-                _ => continue,
-            }
-        };
-        painter.text(
-            pos2(right - tokens::SPACE_XS, key.center().y),
-            Align2::RIGHT_CENTER,
-            note_name(pitch),
-            FontId::monospace(tokens::CAPTION),
-            ink,
-        );
-    }
 }
 
 fn resize_handle(axis: Axis, note: &Note, visible: Rect) -> Option<Rect> {
@@ -161,6 +122,10 @@ fn movement(
 impl Roll {
     pub fn cancel_gesture(&mut self) {
         self.motion = None;
+        self.keyboard.release();
+    }
+    pub fn finish(&mut self) {
+        self.keyboard.finish();
     }
     pub fn show(
         &mut self,
@@ -220,7 +185,7 @@ impl Roll {
         let mut selected_ids = original.clone();
         let mut cursor = None;
         // The inspector's card sits below; the canvas takes every other point.
-        let keys = tokens::SPACE_XXXL.min(ui.available_width() / 4.0);
+        let keys = tokens::KEYBOARD_WIDTH.min(ui.available_width() / 4.0);
         view.ruler(ui, ctx, zoom, keys, 0.0);
         let inspector = tokens::ROW_HEIGHT
             + (tokens::SPACE_SM + tokens::HAIRLINE) * 2.0
@@ -250,11 +215,27 @@ impl Roll {
         if !rect.is_positive() {
             return;
         }
+        let piano_rect = Rect::from_x_y_ranges(
+            outer.left()..=rect.left() - tokens::SPACE_XS,
+            rect.y_range(),
+        );
+        let piano = ui.interact(
+            piano_rect,
+            ui.make_persistent_id("roll.keyboard"),
+            Sense::click_and_drag(),
+        );
         let folded = ctx
             .key
             .filter(|_| self.tools.folded)
             .map(|key| music::scale_notes(key.root, key.scale));
-        let axis = view.navigate(&response, rect, ctx, zoom, true, folded.as_deref());
+        let axis = view.navigate(
+            &response.union(piano.clone()),
+            rect,
+            ctx,
+            zoom,
+            true,
+            folded.as_deref(),
+        );
         let mut rows = Rows::for_pitches(rect, view.low, tokens::SPACE_MD, folded.as_deref());
         // A shorter grid keeps the highest formerly visible selected pitch in view.
         // Old and new bounds are MIDI pitches, even when the display skips scale degrees.
@@ -285,14 +266,17 @@ impl Roll {
             );
             rows = Rows::for_pitches(rect, low, tokens::SPACE_MD, folded.as_deref());
         }
-        self.previous_pitch_rows = Some((rows.low, rows.pitch(rect.left_top())));
         view.low = rows.low;
+        let rows = self
+            .keyboard
+            .rows(ui, ctx, &piano, view, rect, folded.as_deref());
+        self.previous_pitch_rows = Some((rows.low, rows.pitch(rect.left_top())));
         control(response.clone(), &ctx.id("note.add"), "Piano roll").on_hover_text(
             "Drag to draw. Drag an edge to resize. Shift+drag to select notes. Ctrl+click toggles a note. Right-click for note actions."
         );
         let painter = ui.painter_at(outer);
         ctx.grid_lines(ui, rect, axis, snap, Some(&rows));
-        keyboard(ui, ctx, &rows, outer.left()..=rect.left());
+        keyboard::paint(ui, ctx, &rows, piano_rect);
         let velocity = Rect::from_min_max(pos2(rect.left(), rect.bottom()), outer.max);
         painter.rect_filled(velocity, tokens::RADIUS_MARKER, tokens::PANEL);
         painter.hline(

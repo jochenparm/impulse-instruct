@@ -53,6 +53,8 @@ pub struct WindowState {
     pub band_width: f32,
     pub timeline_zoom: f32,
     pub roll_zoom: f32,
+    /// The lowest pitch row the clip editors show.
+    pub roll_low: u8,
 }
 
 impl Default for WindowState {
@@ -69,6 +71,7 @@ impl Default for WindowState {
             band_width: tokens::BAND_WIDTH,
             timeline_zoom: 1.0,
             roll_zoom: 1.0,
+            roll_low: 48,
         }
     }
 }
@@ -115,6 +118,7 @@ impl WindowState {
         self.band_width = bound(self.band_width, BAND_WIDTH, defaults.band_width);
         self.timeline_zoom = bound(self.timeline_zoom, ZOOM, defaults.timeline_zoom);
         self.roll_zoom = bound(self.roll_zoom, ZOOM, defaults.roll_zoom);
+        self.roll_low = self.roll_low.min(127);
         self
     }
 }
@@ -146,9 +150,11 @@ mod tests {
             band_width: -1.0,
             timeline_zoom: -10.0,
             roll_zoom: f32::INFINITY,
+            roll_low: 200,
             ..defaults
         }
         .bounded();
+        assert_eq!(state.roll_low, 127);
         assert_eq!(state.browser_width, defaults.browser_width);
         assert_eq!(state.detail_height, Some(*DETAIL_HEIGHT.end()));
         assert_eq!(state.band_width, *BAND_WIDTH.start());
@@ -170,6 +176,7 @@ mod tests {
             band_width: 279.0,
             timeline_zoom: 2.0,
             roll_zoom: 1.5,
+            roll_low: 67,
         };
         let directory = std::env::temp_dir().join(format!(
             "km-window-{}-{}",
