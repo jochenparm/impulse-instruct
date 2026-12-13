@@ -20,6 +20,8 @@ In the **Project** menu, **New** (Ctrl+N) starts a project and **Open** (Ctrl+O)
 
 If the last project is missing or unreadable, Kapellmeister opens an empty project and shows the reason in the Project menu. If the folder changes outside Kapellmeister while you are editing, further edits stay in memory. Choose **Duplicate as** to keep those edits in a new folder with the project's history, or reopen the original to load its contents. If a plugin cannot supply its current sound during a checkpoint or project change, Kapellmeister keeps its last known sound where available. The Project menu names the affected track instrument or insert.
 
+The history strip groups consecutive edits of the same kind by the same author. Click a group to return to its last step. The **History** button lists individual edits, including initial API setup steps. Undo and Redo move one step at a time.
+
 The history needs git 2.36 or newer on the system. Without it every change is still written, but the project keeps no history and a checkpoint is refused with that reason. Interrupted (Ctrl+C) or asked to end (SIGTERM), the app finishes writing the project for at most three seconds, then ends. Projects that earlier versions saved as single `.kmproj` files are listed by name and become folders when first opened; the file stays as it was. The old autosave opens once as "Recovered" while there is no project folder yet. Which clips are launched is kept with the project.
 
 The Producer can list projects and set a checkpoint, open, start or duplicate one by name too, once its turn is over. Agents, the HTTP API and MCP name projects; only the window takes a path.

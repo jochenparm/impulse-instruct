@@ -222,35 +222,64 @@ fn ci_next_history_steps() {
         ] })),
         ..Opts::default()
     });
-    for bpm in [90, 100, 110] {
+    command(&app, json!({"cmd": "set_tempo", "bpm": 90}));
+    let first = app.until("the first tempo edit", 5.0, |app| {
+        let first = chips(app).into_iter().next()?;
+        (first.value.as_deref() == Some("outside step, current")).then_some(first)
+    });
+    for bpm in [100, 110] {
         command(&app, json!({"cmd": "set_tempo", "bpm": bpm}));
     }
-    let three = app.until("three steps in the strip", 5.0, |app| {
+    let group = app.until("three tempo changes in a single chip", 5.0, |app| {
         let chips = chips(app);
-        (chips.len() == 3).then_some(chips)
+        (chips.len() == 1 && chips[0].name() == Some("API: 3 tempo changes"))
+            .then(|| chips[0].clone())
     });
-    assert!(three[2].value.as_deref().unwrap().ends_with("current"));
+    assert_eq!(group.value.as_deref(), Some("outside step, current"));
+    assert_ne!(first.id, group.id);
 
     focus_line(&app);
     app.type_text("bring in some drums\n");
     let agent = app.until("the Producer's step in the strip", 10.0, |app| {
-        chips(app).into_iter().nth(3)
+        let chips = chips(app);
+        (chips.len() == 2 && chips[1].value.as_deref() == Some("agent step, current"))
+            .then(|| chips[1].clone())
     });
     assert_eq!(agent.value.as_deref(), Some("agent step, current"));
     assert!(agent.name().unwrap().starts_with("Producer: "), "{agent:?}");
     assert!(track_named(&app, "Drums"));
     app.shot("history");
 
-    app.click(&chips(&app)[0]);
+    app.click(&app.by_id(group.id.as_deref().unwrap()));
+    app.until("the last step in the group", 5.0, |app| {
+        (tempo(app) == Some(110.0) && !track_named(app, "Drums")).then_some(())
+    });
+    app.click(&app.by_id("history.older"));
+    let first_row = first
+        .id
+        .as_deref()
+        .unwrap()
+        .replace("history.step.", "history.older.");
+    app.click(&app.by_id(&first_row));
     app.until("the first step's state", 5.0, |app| {
         (tempo(app) == Some(90.0) && !track_named(app, "Drums")).then_some(())
     });
     app.until("the first chip marked current", 5.0, |app| {
-        (chips(app)[0].value.as_deref() == Some("outside step, current")).then_some(())
+        let chips = chips(app);
+        (chips.first()?.id == first.id
+            && chips[0].value.as_deref() == Some("outside step, current")
+            && chips.get(1)?.name() == Some("API: 2 tempo changes")
+            && chips[1].value.as_deref() == Some("outside step, undone"))
+        .then_some(())
     });
     app.click(&app.by_id("history.redo"));
     app.until("redo returns the second step", 5.0, |app| {
-        (tempo(app) == Some(100.0)).then_some(())
+        let chips = chips(app);
+        (tempo(app) == Some(100.0)
+            && chips.first()?.name() == Some("API: 2 tempo changes")
+            && chips[0].value.as_deref() == Some("outside step, current")
+            && chips.get(1)?.value.as_deref() == Some("outside step, undone"))
+        .then_some(())
     });
     assert!(!track_named(&app, "Drums"));
 }
