@@ -1497,6 +1497,8 @@ fn ci_timeline_write() {
     let project = || app.get("/api/project").1;
     let track = || project()["project"]["tracks"][0].clone();
     let before = track();
+    // The brace is painted only after both lanes have replaced the initial track.
+    app.by_id("timeline.loop.region");
     app.click(&app.by_id("timeline.track.0.automation"));
     app.by_id("timeline.track.0.lane.pan.graph");
     app.mixer();
