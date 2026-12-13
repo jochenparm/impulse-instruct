@@ -9,6 +9,66 @@ const DELAY: &str = "clap:kapellmeister.test.delay";
 const PLAIN: &str = "clap:kapellmeister.test.plain";
 
 #[test]
+#[ignore = "the device preset menu on a virtual display"]
+fn ci_next_device_presets() {
+    let app = App::start(Opts {
+        private_midi: true,
+        ..Opts::default()
+    });
+    submit(
+        &app,
+        json!([
+            {"cmd":"add_track","name":"Lead"},
+            {"cmd":"set_instrument","track":0,"plugin":SINE}
+        ]),
+    );
+    app.click(&app.by_id("track.0.select"));
+    let gain = |app: &App| app.get("/api/engine/params?track=0").1[0]["value"].as_f64();
+    let pid = || {
+        app.get("/api/engine").1["strips"][0]["pid"]
+            .as_u64()
+            .unwrap()
+    };
+    app.until("the original sound", 5., |app| {
+        (gain(app) == Some(0.5)).then_some(())
+    });
+    let helper = pid();
+    app.click(&app.by_id("device.0.presets"));
+    let quiet = app.by_id("device.0.preset.0");
+    assert_eq!(quiet.name(), Some("Quiet · lead"));
+    app.shot("device-presets");
+    app.click(&quiet);
+    app.until("the selected preset", 5., |app| {
+        (gain(app) == Some(0.25)).then_some(())
+    });
+    assert_eq!(pid(), helper);
+    app.key("ctrl+z");
+    app.until("Undo restores the original sound", 5., |app| {
+        (gain(app) == Some(0.5)).then_some(())
+    });
+    assert_eq!(pid(), helper);
+    submit(
+        &app,
+        json!([{"cmd":"add_insert","strip":{"kind":"track","track":0},"plugin":DELAY}]),
+    );
+    let insert = &project(&app)["tracks"][0]["inserts"][0]["id"];
+    app.click(&app.by_id(&format!("insert.{insert}.presets")));
+    // The effect shares the bundle, but Quiet belongs only to the instrument.
+    let effect = app.by_id(&format!("insert.{insert}.preset.0"));
+    assert_eq!(effect.name(), Some("Untagged"));
+    assert!(
+        app.tree()
+            .by_id(&format!("insert.{insert}.preset.1"))
+            .is_none()
+    );
+    app.key("Escape");
+    app.resize(800, 500);
+    app.click(&app.by_id("device.0.presets"));
+    app.by_id("device.0.preset.0");
+    app.shot("device-presets-minimum");
+}
+
+#[test]
 #[ignore = "drives the window on a virtual display: scripts/acceptance.sh"]
 fn ci_next_parameter_player() {
     let app = App::start(Opts {

@@ -121,6 +121,7 @@ pub(super) fn header(
     name: &str,
     (index, len): (usize, usize),
     params: &mut parameters::Panel,
+    presets: &mut super::presets::Presets,
 ) {
     let status = status_of(chain, d);
     let Some(target) = Target::on(chain.track, d.place) else {
@@ -160,23 +161,26 @@ pub(super) fn header(
                 } else {
                     tokens::TEXT
                 };
-                let title = ui
-                    .scope(|ui| {
-                        // Leave the format badge its room when a long name is cut short.
-                        ui.set_max_width(
-                            ui.available_width() - tokens::SPACE_XXXL - tokens::SPACE_SM,
-                        );
-                        ui.add(
-                            egui::Label::new(RichText::new(&d.name).strong().color(ink))
-                                .truncate()
-                                .sense(Sense::click_and_drag()),
-                        )
-                    })
-                    .inner;
-                identify(&title, &format!("{name}.title"), &d.name);
-                if let Place::Insert(insert) = d.place {
-                    title.dnd_set_drag_payload(insert);
-                }
+                ui.vertical(|ui| {
+                    // Leave the format badge its room when a long name is cut short.
+                    ui.set_max_width(ui.available_width() - tokens::SPACE_XXXL - tokens::SPACE_SM);
+                    ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
+                    ui.spacing_mut().interact_size.y = tokens::CAPTION;
+                    let title = ui.add(
+                        egui::Label::new(RichText::new(&d.name).strong().color(ink))
+                            .truncate()
+                            .sense(Sense::click_and_drag()),
+                    );
+                    identify(&title, &format!("{name}.title"), &d.name);
+                    if let Place::Insert(insert) = d.place {
+                        title.dnd_set_drag_payload(insert);
+                    }
+                    if let (Some(sup), Some(info)) = (&chain.engine.supervisor, status)
+                        && info.state == SlotState::Running
+                    {
+                        presets.show(ui, name, sup, info, chain.view.epoch(), &target.instance);
+                    }
+                });
                 let format = d.plugin.split(':').next().unwrap_or_default();
                 kit::format_badge(ui, &format!("{name}.format"), &format.to_uppercase());
             });

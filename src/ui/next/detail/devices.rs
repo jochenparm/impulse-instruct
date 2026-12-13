@@ -5,6 +5,7 @@ mod links;
 mod modulation;
 mod parameters;
 mod players;
+mod presets;
 mod track;
 
 use std::collections::BTreeMap;
@@ -61,6 +62,7 @@ impl ProfileCache {
 #[derive(Default)]
 struct Actions {
     modulation: Option<modulation::Edit>,
+    presets: presets::Presets,
     message: Option<String>,
 }
 
@@ -210,6 +212,9 @@ impl Devices {
             color: tokens::TRACKS[usize::from(track.color) % tokens::TRACKS.len()].1,
         };
         let can_drop = self.drop_target.accepts(ui, &chain);
+        if let Some(result) = self.actions.presets.finished() {
+            self.actions.message = result.err();
+        }
         let devices = devices::chain(project, strip, &engine.registry);
         ui.horizontal_wrapped(|ui| {
             let first_row = ui.cursor().top();
@@ -325,7 +330,15 @@ impl Devices {
                     .show(ui, |ui| {
                         ui.set_width(tokens::DEVICE_CARD_WIDTH);
                         ui.set_height(height - margin);
-                        card::header(ui, chain, d, &name, place, &mut self.params);
+                        card::header(
+                            ui,
+                            chain,
+                            d,
+                            &name,
+                            place,
+                            &mut self.params,
+                            &mut self.actions.presets,
+                        );
                         ui.with_layout(Layout::bottom_up(Align::Max), |ui| {
                             let status = card::status(ui, chain, d, &name);
                             if let Some(bank) = &bank {

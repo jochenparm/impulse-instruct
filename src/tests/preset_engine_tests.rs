@@ -2,7 +2,42 @@
 // plugin's CLAP face, which ships one: Quiet, at gain 0.25.
 
 use super::*;
-use crate::engine::supervisor::SlotKey;
+use crate::engine::supervisor::{PluginTarget, SlotKey};
+
+#[test]
+fn a_device_preset_stays_with_its_project_installation_and_helper() {
+    let Some(rig) = Rig::start(128, 50.0, a4_all_bar()) else {
+        return;
+    };
+    let view = rig.handle.view();
+    let owner = view.session.project.instrument(TRACK).unwrap().instance();
+    let shown = rig.strip();
+    let target = PluginTarget::displayed(&shown, view.epoch(), owner.clone()).unwrap();
+    let presets = rig.supervisor.presets_at(target.clone()).unwrap();
+    let quiet = presets.iter().find(|p| p.name == "Quiet").unwrap();
+    let mut restarted = shown.clone();
+    restarted.pid = Some(shown.pid.unwrap() + 1);
+    let another = crate::model::Instrument::new(SINE.into()).instance();
+    for stale in [
+        PluginTarget::displayed(&shown, view.epoch() + 1, owner.clone()),
+        PluginTarget::displayed(&restarted, view.epoch(), owner),
+        PluginTarget::displayed(&shown, view.epoch(), another),
+    ] {
+        let target = stale.unwrap();
+        assert!(rig.supervisor.presets_at(target.clone()).is_err());
+        assert!(
+            rig.supervisor
+                .load_preset_at(target, quiet.id.clone())
+                .is_err()
+        );
+    }
+    assert_eq!(rig.supervisor.state(TRACK).unwrap(), sine_state(0.5, 0.0));
+    rig.supervisor
+        .load_preset_at(target, quiet.id.clone())
+        .unwrap();
+    assert_eq!(rig.supervisor.state(TRACK).unwrap(), sine_state(0.25, 0.0));
+    assert_eq!(rig.strip().pid, shown.pid);
+}
 
 #[test]
 fn a_preset_loads_by_its_id_and_its_sound_becomes_the_state() {
