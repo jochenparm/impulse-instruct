@@ -364,7 +364,7 @@ struct Routing {
 impl Drop for Routing {
     /// A take this thread will never finish must not hold off an open.
     fn drop(&mut self) {
-        self.shared.recording.show(None);
+        self.shared.recording.show(None, 0);
         self.shared.take_pending.store(false, Ordering::Release);
     }
 }
@@ -457,7 +457,7 @@ impl Routing {
         if project_changed {
             self.follower.project_opened();
             self.take = None;
-            self.shared.recording.show(None);
+            self.shared.recording.show(None, 0);
             self.takes = 0;
             self.take_end = 0.0;
         }
@@ -914,8 +914,10 @@ impl Routing {
             && self.shared.metronome.accepts(when)
             && let Some(anchor) = self.shared.clock.anchor()
         {
-            take.record(*track, anchor.tick_at(when), msg);
-            self.preview_dirty |= matches!(msg, Msg::NoteOn { .. } | Msg::NoteOff { .. });
+            let tick = anchor.tick_at(when);
+            self.take_end = self.take_end.max(tick);
+            take.record(*track, tick, msg);
+            self.preview_dirty = true;
         }
     }
 
@@ -924,7 +926,9 @@ impl Routing {
     fn follow_recording(&mut self, view: &View) {
         self.follow_take(view);
         if self.preview_dirty && Instant::now() >= self.next_preview {
-            self.shared.recording.show(self.take.as_ref());
+            self.shared
+                .recording
+                .show(self.take.as_ref(), self.take_end as u64);
             self.preview_dirty = false;
             self.next_preview = Instant::now() + Duration::from_millis(33);
         }
@@ -946,23 +950,27 @@ impl Routing {
     /// Start a take when the song plays with a track armed, and turn it
     /// into a clip when the song stops or the arming changes.
     fn follow_take(&mut self, view: &View) {
-        if let Some(anchor) = self
-            .shared
-            .clock
-            .anchor()
-            .filter(|_| view.session.perf.playing)
-        {
-            self.take_end = anchor.tick_at(Instant::now());
-        }
         if self
             .take
             .as_ref()
             .is_some_and(|take| take.active(&view.session))
         {
+            let now = Instant::now();
+            if self.shared.metronome.accepts(now)
+                && let Some(anchor) = self.shared.clock.anchor()
+            {
+                let tick = anchor.tick_at(now);
+                if let Some(pass) = &view.session.perf.timeline_pass
+                    && pass.cycle(tick as u64) != pass.cycle(self.take_end as u64)
+                {
+                    self.preview_dirty = true;
+                }
+                self.take_end = tick;
+            }
             return;
         }
         if self.take.is_some() {
-            self.shared.recording.show(None);
+            self.shared.recording.show(None, 0);
         }
         if let Some(take) = self.take.take()
             && let Some(pass) = take.finish(self.take_end, view.bars(self.take_end))
@@ -971,6 +979,7 @@ impl Routing {
             self.landing
                 .push(self.handle.record_take(self.epoch, self.takes, pass));
         }
+        self.take_end = 0.0;
         self.take = Pass::begin(&view.session);
     }
 

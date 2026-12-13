@@ -245,6 +245,8 @@ fn command(rng: &mut Rng, project: &Project) -> Value {
                 json!({ "cmd": "stop" }),
                 json!({ "cmd": "record", "track": armed }),
                 json!({ "cmd": "record_scene", "scene": scene }),
+                json!({ "cmd": "record_timeline", "start": {"punch_in": on} }),
+                json!({ "cmd": "set_loop_enabled", "enabled": on }),
                 json!({ "cmd": "set_record_settings", "settings": {"grid":240, "replace":on} }),
                 json!({ "cmd": "arm_track", "track": track, "armed": on }),
                 json!({ "cmd": "set_record_input", "track": track, "input": {"kind":"port","name":"Keys"} }),

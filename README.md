@@ -231,8 +231,12 @@ For a musician's MIDI controller, send these commands to `POST /api/cmd/<name>` 
 | `set_record_input` | `{"track":0,"input":{"kind":"port","name":"Keys:Input"}}` | Use a named input. Choose `{"kind":"free"}` for unclaimed inputs or `{"kind":"routed"}` for the track's existing routes. |
 | `set_record_settings` | `{"settings":{"grid":240,"replace":false}}` | Snap new notes to sixteenths and overdub a playing clip. Use `null` for the original timing or `true` for replacement. |
 | `record_scene` | `{"scene":3}` | Start a pass in the armed cells of scene 3. Each must be empty or playing. Send `{"scene":null}` to finish without stopping playback. |
+| `record_timeline` | `{"start":{"cursor":960,"punch_in":true,"punch_out":true}}` | Record from tick 960 when stopped or from the moving playhead. Both punch switches use the loop range. Send `{"start":null}` to finish and keep playing. |
+| `set_loop_enabled` | `{"enabled":false}` | Keep the project’s loop range for a single punch without repeating. Set `enabled` to `true` to loop again. |
 | `record_takes` | `{"track":0,"name":"Voice","len":3840,"takes":[{"notes":[{"start":0,"len":480,"pitch":60}],"midi":[]}]}` | Make one clip from passes in recording order. Notes and MIDI ticks are relative to the start of the clip. |
 | `audition_take` | `{"clip":1,"take":2}` | Hear just that pass on the live transport. Omit `take` to return to the mix or to stop if playback was stopped. |
+
+On the Timeline, each completed loop becomes a take. Recording before the loop with punch-in off keeps the pickup in a separate clip. Recording splits overlapping placements at the punch edges and leaves their source clips intact. A track with no input keeps its placements.
 
 Stop or launch another scene to finish a pass. One Undo removes the pass across all recorded tracks. Finish recording before moving through history. Studio’s single-track `record` control still records on Play.
 

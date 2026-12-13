@@ -52,7 +52,7 @@ impl Pedal {
         let playing = snap
             .song
             .as_ref()
-            .and_then(|song| song.active(song.lanes.get(&self.track)?, tick))
+            .and_then(|song| song.playing(self.track, tick))
             .or_else(|| {
                 let t = snap.tracks.iter().find(|t| t.track == self.track)?;
                 Some((t, t.launch))

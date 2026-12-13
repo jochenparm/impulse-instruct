@@ -7,7 +7,7 @@ use std::{
     sync::Arc,
 };
 
-use super::{Clip, Project, SceneId, TrackId};
+use super::{Clip, LoopRegion, Project, SceneId, Track, TrackId};
 
 /// The sources heard when a musician arms a track.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -89,5 +89,71 @@ impl ScenePass {
                         _ => false,
                     }
             })
+    }
+}
+
+/// Use the edit cursor only for a stopped start. While playing, follow the playhead.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct TimelineRecord {
+    pub cursor: u32,
+    pub punch_in: bool,
+    pub punch_out: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct TimelinePass {
+    /// Absolute clock tick and its position in the arrangement, respectively.
+    pub start: u64,
+    pub from: u32,
+    pub region: Option<LoopRegion>,
+    pub looped: bool,
+    pub punch_in: bool,
+    pub punch_out: bool,
+    pub grid: Option<u32>,
+    #[serde(skip)]
+    pub(crate) tracks: BTreeMap<TrackId, Arc<Track>>,
+}
+
+impl TimelinePass {
+    pub(crate) fn matches(&self, project: &Project) -> bool {
+        self.region == project.loop_region
+            && self.looped == (project.loop_region.is_some() && !project.loop_disabled)
+            && self.tracks.iter().all(|(id, saved)| {
+                project.track(*id).is_some_and(|track| {
+                    Arc::ptr_eq(&track.allocation, &saved.allocation)
+                        && track.timeline == saved.timeline
+                })
+            })
+    }
+
+    pub fn first(&self) -> u32 {
+        self.region
+            .filter(|_| self.punch_in)
+            .map_or(self.from, |r| r.start.max(self.from))
+    }
+
+    /// Convert a first-pass arrangement position into an absolute clock tick.
+    pub fn tick(&self, position: u32) -> u64 {
+        self.start
+            .saturating_add(u64::from(position))
+            .saturating_sub(u64::from(self.from))
+    }
+
+    pub fn cycle(&self, tick: u64) -> Option<u64> {
+        let r = self.region.filter(|_| self.looped)?;
+        Some(tick.checked_sub(self.tick(r.start))? / u64::from(r.end - r.start))
+    }
+
+    pub(crate) fn until(&self) -> Option<u64> {
+        if self.looped {
+            return None;
+        }
+        let limit = self.first().saturating_add(crate::command::MAX_CLIP_TICKS);
+        let end = self
+            .region
+            .filter(|_| self.punch_out)
+            .map_or(limit, |r| r.end.min(limit));
+        Some(self.tick(end))
     }
 }

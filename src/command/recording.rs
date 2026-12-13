@@ -2,7 +2,7 @@
 use super::{
     Author, Command, Performance, Project, Refusal, TrackId, invalid, writable, writable_track,
 };
-use crate::model::{Active, PPQ, ScenePass, Slot};
+use crate::model::{Active, PPQ, ScenePass, Slot, SongTransport, TimelinePass, TimelineRecord};
 use crate::sequencer::song::{SongPlay, active_with_offset};
 use std::sync::Arc;
 
@@ -36,7 +36,14 @@ pub(super) fn apply(
         perf.scene_pass = None;
         return Ok(());
     }
-    if perf.scene_pass.is_some() || (perf.recording() && !matches!(cmd, Command::Record { .. })) {
+    if matches!(cmd, Command::RecordTimeline { start: None }) {
+        perf.timeline_pass = None;
+        return Ok(());
+    }
+    if perf.timeline_pass.is_some()
+        || perf.scene_pass.is_some()
+        || (perf.recording() && !matches!(cmd, Command::Record { .. }))
+    {
         return invalid("stop the current take before changing recording inputs");
     }
     match cmd {
@@ -76,6 +83,11 @@ pub(super) fn apply(
                 return invalid("choose an input grid from one tick to a whole note");
             }
             perf.arming.settings = *settings;
+        }
+        Command::RecordTimeline {
+            start: Some(options),
+        } => {
+            timeline(project, perf, author, at_tick, *options)?;
         }
         Command::RecordScene { scene: Some(scene) } => {
             let row = project.scene(*scene).ok_or(Refusal::NoScene(*scene))?;
@@ -160,5 +172,83 @@ pub(super) fn apply(
         }
         _ => unreachable!(),
     }
+    Ok(())
+}
+
+fn timeline(
+    project: &Project,
+    perf: &mut Performance,
+    author: &Author,
+    at_tick: u64,
+    options: TimelineRecord,
+) -> Result<(), Refusal> {
+    if !perf.has_armed() {
+        return invalid("arm at least one track before recording");
+    }
+    if let Some(id) = perf.record.take() {
+        perf.arming.tracks.insert(id);
+    }
+    let TimelineRecord {
+        cursor,
+        punch_in,
+        punch_out,
+    } = options;
+    let region = project.loop_region;
+    let looped = region.is_some() && !project.loop_disabled;
+    if (punch_in || punch_out) && region.is_none() {
+        return invalid("draw a loop range to punch in or out");
+    }
+    let mut transport = if perf.playing {
+        if perf.song.as_ref().is_some_and(|s| !s.timeline) {
+            return invalid("switch to Timeline playback before recording");
+        }
+        perf.song.clone().unwrap_or_default()
+    } else {
+        perf.active.clear();
+        SongTransport::default()
+    };
+    transport.timeline = true;
+    let start = if perf.playing {
+        at_tick
+    } else {
+        u64::from(cursor)
+    };
+    let from = if perf.playing {
+        SongPlay::compile(project, &transport, false)
+            .and_then(|song| song.position(start))
+            .and_then(|tick| u32::try_from(tick).ok())
+            .ok_or_else(|| Refusal::Invalid("playhead outside the Timeline".into()))?
+    } else {
+        cursor
+    };
+    if from == u32::MAX || region.is_some_and(|r| (looped || punch_out) && from >= r.end) {
+        return invalid("start recording before the end of the range");
+    }
+    let mut tracks = std::collections::BTreeMap::new();
+    for &id in &perf.arming.tracks {
+        tracks.insert(id, writable_track(project, author, id)?.clone());
+        transport.overrides.remove(&id);
+        perf.active.remove(&id);
+    }
+    let pass = TimelinePass {
+        start,
+        from,
+        region,
+        looped,
+        punch_in,
+        punch_out,
+        grid: perf.arming.settings.grid,
+        tracks,
+    };
+    if let Some(r) = region
+        && looped
+        && (r.end - r.start > super::MAX_CLIP_TICKS
+            || r.start.saturating_sub(pass.first()) > super::MAX_CLIP_TICKS)
+    {
+        return invalid("shorten the loop or the lead-in to fit a clip");
+    }
+    perf.timeline_pass = Some(Arc::new(pass));
+    perf.song = Some(transport);
+    perf.playing = true;
     Ok(())
 }

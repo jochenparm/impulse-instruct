@@ -535,6 +535,9 @@ pub struct Project {
     pub song: Arc<Song>,
     #[serde(default)]
     pub loop_region: Option<LoopRegion>,
+    /// Keep the brace for punch recording even when playback runs past it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub loop_disabled: bool,
     /// Named points of the timeline, in order of their ticks.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub markers: Vec<Marker>,
@@ -697,7 +700,7 @@ pub struct Active {
 
 mod recording;
 pub(crate) use recording::Slot;
-pub use recording::{Arming, RecordInput, RecordSettings, ScenePass};
+pub use recording::{Arming, RecordInput, RecordSettings, ScenePass, TimelinePass, TimelineRecord};
 
 /// What is playing: not part of the project, not saved, not undone.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -716,6 +719,8 @@ pub struct Performance {
     pub scene_pass: Option<Arc<ScenePass>>,
     #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
     pub audition: Option<Audition>,
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub timeline_pass: Option<Arc<TimelinePass>>,
 }
 
 impl Performance {
@@ -730,7 +735,8 @@ impl Performance {
     }
 
     pub fn recording(&self) -> bool {
-        self.playing && (self.record.is_some() || self.scene_pass.is_some())
+        self.playing
+            && (self.record.is_some() || self.scene_pass.is_some() || self.timeline_pass.is_some())
     }
 
     pub fn has_armed(&self) -> bool {
@@ -738,6 +744,8 @@ impl Performance {
     }
 
     pub(crate) fn retain_inputs(&mut self, keep: impl Fn(TrackId) -> bool) {
+        self.timeline_pass
+            .take_if(|pass| pass.tracks.keys().any(|id| !keep(*id)));
         self.scene_pass
             .take_if(|pass| pass.slots.keys().any(|id| !keep(*id)));
         self.record = self.record.filter(|id| keep(*id));

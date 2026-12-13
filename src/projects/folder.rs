@@ -53,6 +53,8 @@ struct ProjectDoc {
     song: Song,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     loop_region: Option<LoopRegion>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    loop_disabled: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     markers: Vec<Marker>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -211,6 +213,9 @@ fn format_project(project: &Project) -> Result<Vec<u8>, String> {
     out.push_str(",\n  \"song\": {\n    \"slots\": ");
     push_array(&mut out, &project.song.slots, 6)?;
     let _ = write!(out, ",\n    \"looped\": {}\n  }}", project.song.looped);
+    if project.loop_disabled {
+        push_field(&mut out, &mut first, "loop_disabled", &true)?;
+    }
     if let Some(region) = &project.loop_region {
         push_field(&mut out, &mut first, "loop_region", region)?;
     }
@@ -606,6 +611,7 @@ pub(super) fn read_project(files: &Files) -> Result<Project, String> {
         scenes,
         song: Arc::new(project_doc.song),
         loop_region: project_doc.loop_region,
+        loop_disabled: project_doc.loop_disabled,
         markers: project_doc.markers,
         midi_files: project_doc.midi_files,
         buses: project_doc.buses,

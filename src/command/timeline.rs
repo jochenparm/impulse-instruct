@@ -538,6 +538,9 @@ pub(super) fn delete_time(
             end: pull(r.end),
         })
         .filter(|r| r.start < r.end);
+    if project.loop_region.is_none() {
+        project.loop_disabled = false;
+    }
     project.markers.retain(|m| m.tick < from || m.tick >= end);
     for marker in &mut project.markers {
         marker.tick = pull(marker.tick);

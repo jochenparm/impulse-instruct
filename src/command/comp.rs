@@ -18,6 +18,22 @@ pub struct TakeSpec {
     pub midi: Vec<MidiEvent>,
 }
 
+impl TakeSpec {
+    pub(crate) fn materialize_notes(&self, len: u32) -> Result<Vec<Note>, Refusal> {
+        let mut notes = Vec::with_capacity(self.notes.len());
+        for (note, id) in self.notes.iter().zip(1..) {
+            let mut note = make_note(note, id, len)?;
+            note.len = note.len.min(len - note.start);
+            notes.push(note);
+        }
+        sort_notes(&mut notes);
+        for (note, id) in notes.iter_mut().zip(1..) {
+            note.id = id;
+        }
+        Ok(notes)
+    }
+}
+
 fn check_midi(events: &[MidiEvent], len: u32) -> Result<(), String> {
     check::midi(events)?;
     if events.last().is_some_and(|e| e.point.tick >= len) {
@@ -37,16 +53,7 @@ pub(super) fn record(
     }
     let mut takes = Vec::with_capacity(passes.len());
     for (spec, number) in passes.iter().zip(1..) {
-        let mut notes = Vec::with_capacity(spec.notes.len());
-        for (note, id) in spec.notes.iter().zip(1..) {
-            let mut note = make_note(note, id, len)?;
-            note.len = note.len.min(len - note.start);
-            notes.push(note);
-        }
-        sort_notes(&mut notes);
-        for (note, id) in notes.iter_mut().zip(1..) {
-            note.id = id;
-        }
+        let notes = spec.materialize_notes(len)?;
         let mut midi = spec.midi.clone();
         midi.sort_unstable_by_key(MidiEvent::order);
         check_midi(&midi, len).map_err(Refusal::Invalid)?;

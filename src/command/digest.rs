@@ -539,6 +539,12 @@ pub fn describe(cmd: &Command, project: &Project) -> String {
             format!("renamed {} to \"{name}\"", marker_name(*marker))
         }
         Command::RemoveMarker { marker } => format!("removed {}", marker_name(*marker)),
+        Command::SetLoopEnabled { enabled } => if *enabled {
+            "enabled the timeline loop"
+        } else {
+            "disabled the timeline loop"
+        }
+        .into(),
         Command::SetLoopRegion { region } => match region {
             Some(r) => format!("looped timeline ticks {} to {}", r.start, r.end),
             None => "turned off the timeline loop".into(),
@@ -558,6 +564,12 @@ pub fn describe(cmd: &Command, project: &Project) -> String {
             None => "stopped recording".into(),
         },
         Command::SetRecordSettings { .. } => "set recording options".into(),
+        Command::RecordTimeline { start } => if start.is_some() {
+            "started recording the timeline"
+        } else {
+            "finished recording"
+        }
+        .into(),
         Command::RecordScene { scene } => match scene {
             Some(id) => format!("started recording scene {}", id.0),
             None => "finished recording".into(),
