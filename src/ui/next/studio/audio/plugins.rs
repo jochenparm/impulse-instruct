@@ -160,13 +160,15 @@ impl Plugins {
                                     .filter(|e| e.path.parent() == Some(path))
                                     .count();
                                 if folders.extra.contains(path)
-                                    && kit::icon_action(
-                                        ui,
-                                        &format!("studio.audio.forget.{}", path.display()),
-                                        "Remove extra folder",
-                                        Icon::Close,
+                                    && kit::clicked_on(
+                                        &kit::icon_action(
+                                            ui,
+                                            &format!("studio.audio.forget.{}", path.display()),
+                                            "Remove extra folder",
+                                            Icon::Close,
+                                        ),
+                                        path.clone(),
                                     )
-                                    .clicked()
                                 {
                                     edit = Some((path.clone(), false));
                                 }

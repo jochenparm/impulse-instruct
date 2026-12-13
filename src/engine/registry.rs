@@ -383,22 +383,25 @@ pub(crate) fn extra_folders(data_dir: &Path) -> Result<Vec<PathBuf>, String> {
 
 /// Studio's extra folders can contain any of the three formats.
 pub(crate) fn edit_folder(data_dir: &Path, path: &Path, add: bool) -> Result<(), String> {
-    let mut extra = extra_folders(data_dir)?;
-    if add {
+    let path = if add {
         if !path.is_absolute() || !path.is_dir() {
             return Err("Enter the full path of a plugin folder".into());
         }
-        let folder = path.canonicalize().map_err(|e| e.to_string())?;
-        if !extra.contains(&folder) {
-            extra.push(folder);
+        path.canonicalize().map_err(|e| e.to_string())?
+    } else {
+        path.to_owned()
+    };
+    let _lock = crate::paths::lock_settings(data_dir)?;
+    let mut extra = extra_folders(data_dir)?;
+    if add {
+        if !extra.contains(&path) {
+            extra.push(path);
         }
     } else {
-        extra.retain(|d| d != path);
+        extra.retain(|d| d != &path);
     }
     let bytes = serde_json::to_vec_pretty(&extra).map_err(|e| e.to_string())?;
-    std::fs::create_dir_all(data_dir)
-        .and_then(|()| crate::paths::write_file(&data_dir.join(FOLDERS_FILE), &bytes, true))
-        .map_err(|e| e.to_string())
+    crate::paths::write_file(&data_dir.join(FOLDERS_FILE), &bytes, true).map_err(|e| e.to_string())
 }
 
 pub(crate) fn folders(extra: &[PathBuf]) -> Vec<(Format, PathBuf)> {
@@ -520,6 +523,11 @@ fn studio_folders_scan_each_plugin_once_and_preserve_unreadable_preferences() {
     dirs.retain(|(_, folder)| folder == &plugin_dir);
     dirs.push((Format::Clap, plugin_dir.clone()));
     assert_eq!(find(&dirs).len(), 3);
+    let held = std::fs::File::open(&dir).unwrap();
+    held.try_lock().unwrap();
+    assert!(edit_folder(&dir, &plugin_dir, false).is_err());
+    assert_eq!(extra_folders(&dir).unwrap(), extra);
+    drop(held);
     edit_folder(&dir, &plugin_dir, false).unwrap();
     assert!(extra_folders(&dir).unwrap().is_empty());
     let file = dir.join(FOLDERS_FILE);
