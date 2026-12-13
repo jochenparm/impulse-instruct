@@ -79,10 +79,36 @@ impl Tree {
     /// The nearest node to the right of the node named `anchor` on its row
     /// (a value beside its label); the smaller one when two start together.
     pub fn right_of(&self, anchor: &str) -> Option<&Node> {
-        let [_, top, right, bottom] = self.find(anchor)?.bounds?;
+        self.nearest_right(self.find(anchor)?, |_| true)
+    }
+
+    /// Find a control on the same row, ignoring labels and layout containers.
+    pub fn control_right_of(&self, id: &str) -> Option<&Node> {
+        self.nearest_right(self.by_id(id)?, |node| {
+            !node.disabled
+                && matches!(
+                    node.role.as_str(),
+                    "Button"
+                        | "CheckBox"
+                        | "ComboBox"
+                        | "RadioButton"
+                        | "Slider"
+                        | "SpinButton"
+                        | "Switch"
+                        | "TextInput"
+                        | "Link"
+                        | "MenuItem"
+                        | "Tab"
+                )
+        })
+    }
+
+    fn nearest_right(&self, anchor: &Node, keep: impl Fn(&Node) -> bool) -> Option<&Node> {
+        let [_, top, right, bottom] = anchor.bounds?;
         let row = (top + bottom) / 2.0;
         self.nodes
             .iter()
+            .filter(|node| keep(node))
             .filter_map(|n| {
                 let [l, t, r, b] = n.bounds?;
                 (l >= right - 0.5 && t <= row && row <= b).then_some((
@@ -168,6 +194,27 @@ mod tests {
         let tree = tree();
         let mute = tree.near("Mute", "Bass").unwrap();
         assert_eq!(mute.bounds.unwrap()[1], 100.0);
+    }
+
+    #[test]
+    fn a_tempo_control_between_play_and_stop_is_the_nearest_action() {
+        let mut t = tree();
+        let mut play = node("Button", Some("Play"), None, [0.0, 0.0, 34.0, 34.0]);
+        play.id = Some("transport.play".into());
+        let mut stop = node("Button", Some("Stop"), None, [84.0, 0.0, 118.0, 34.0]);
+        stop.id = Some("transport.stop".into());
+        t.nodes = vec![
+            play,
+            stop,
+            node("Label", Some("Tempo"), None, [38.0, 0.0, 79.0, 18.0]),
+            node("Button", Some("Below"), None, [38.0, 42.0, 72.0, 76.0]),
+        ];
+        let next = |tree: &Tree| tree.control_right_of("transport.play").unwrap().id.clone();
+        assert_eq!(next(&t).as_deref(), Some("transport.stop"));
+        let mut tempo = node("SpinButton", Some("BPM"), None, [38.0, 16.0, 79.0, 36.0]);
+        tempo.id = Some("transport.tempo".into());
+        t.nodes.push(tempo);
+        assert_eq!(next(&t).as_deref(), Some("transport.tempo"));
     }
 
     #[test]
