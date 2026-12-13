@@ -2931,6 +2931,38 @@ fn a_cold_redo_restores_its_chosen_edit_when_a_capture_adds_a_sibling() {
 const VOICE_WAVE: &[u8] = b"RIFF\x28\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x80\xbb\0\0\0\x77\x01\0\x02\0\x10\0data\x04\0\0\0\0\x40\0\xc0";
 
 #[test]
+fn timeline_import_keeps_the_final_sample_without_looping_rounding_slack() {
+    use crate::projects::media::{Destination, Prepared};
+    let home = test_dir("audio-end");
+    let (h, projects) = start(&home);
+    edit(&h, vec![Command::SetTempo { bpm: 120.0 }]);
+    for (frames, expected) in [(26_u32, 2), (25, 1), (1, 1), (100, 4)] {
+        let mut bytes = VOICE_WAVE.to_vec();
+        bytes.resize(44 + 2 * frames as usize, 0);
+        bytes[4..8].copy_from_slice(&(36 + 2 * frames).to_le_bytes());
+        bytes[40..44].copy_from_slice(&(2 * frames).to_le_bytes());
+        let prepared = Prepared::from_bytes(bytes, projects.sample_rate()).unwrap();
+        let added = projects
+            .import_audio(
+                h.view().epoch(),
+                Destination::Timeline {
+                    track: None,
+                    start: 960,
+                },
+                "Hit".into(),
+                prepared,
+                false,
+            )
+            .unwrap();
+        let view = h.view();
+        let (track, clip) = view.session.project.clip(added.clip).unwrap();
+        assert_eq!((clip.len, track.timeline[0].len), (expected, expected));
+        assert!(!clip.audio.as_ref().unwrap().looped);
+    }
+    projects.close(WAIT).unwrap();
+}
+
+#[test]
 fn an_audio_drop_is_one_edit_bound_to_the_project_and_destination() {
     use crate::projects::media::{Destination, Prepared};
     let home = test_dir("audio-drop");
@@ -2981,6 +3013,18 @@ fn an_audio_drop_is_one_edit_bound_to_the_project_and_destination() {
     };
     let added = import(cell.clone()).unwrap();
     assert!(import(cell).is_err());
+    assert!(
+        h.view()
+            .session
+            .project
+            .clip(added.clip)
+            .unwrap()
+            .1
+            .audio
+            .as_ref()
+            .unwrap()
+            .looped
+    );
     assert_eq!(h.view().session.project.scenes[0].clips[&t.id], added.clip);
     projects.new_project(Author::User).unwrap();
     assert!(import(new()).is_err());

@@ -154,12 +154,18 @@ impl Handle {
                 if end.ceil() > f64::from(u32::MAX) {
                     return Err("This recording is too long to fit here.".into());
                 }
-                let len = ((end - from).round() as u32).max(1);
+                // A Timeline drop plays once. Reserve the partial final tick too,
+                // discounting floating point error at an exact tick boundary.
+                let ticks = end - from;
+                let tolerance = 8.0 * f64::EPSILON * end;
+                let len = ((ticks - tolerance).ceil() as u32).max(1);
+                let mut audio = AudioClip::new(source.clone());
+                audio.looped = matches!(target, Destination::Cell { .. });
                 cmds.push(Command::AddAudioClip {
                     track,
                     name: name.clone(),
                     len,
-                    audio: Arc::new(AudioClip::new(source.clone())),
+                    audio: Arc::new(audio),
                 });
                 cmds.push(match &target {
                     Destination::Timeline { .. } => Command::PlaceClip {
