@@ -428,8 +428,58 @@ fn ci_next_device_chain() {
         (p["modulators"][0]["track"] == 0 && p["modulators"][0]["target"]["id"] == 1).then_some(())
     });
     app.drag(&app.by_id("panel.detail.resize"), 0.0, -100.0);
-    app.by_id("device.0.mod.1");
+    let beneath = |device: &str, control: &str| {
+        let (parent, child, scale) = app.until("device and modulation in one frame", 5.0, |a| {
+            let t = a.tree();
+            Some((
+                t.by_id(&format!("{device}.card"))?.bounds?,
+                t.by_id(&format!("{device}.{control}"))?.bounds?,
+                t.pixels_per_point,
+            ))
+        });
+        assert!(
+            parent[0] <= child[0] && child[2] <= parent[2] && parent[3] < child[1],
+            "{device}.{control} must sit below its device: {parent:?} {child:?}"
+        );
+        assert!(app.client_contains(child, scale));
+    };
+    beneath("device.0", "mod.1");
+    let effect = format!("insert.{plain}");
+    beneath(&effect, "mod.add");
+    click(&format!("{effect}.mod.add"));
+    click(&format!("{effect}.mod.add.1"));
+    let before = rev(&app);
+    click("modulator.apply");
+    app.until("the second gain gets its own modulator", 5.0, |a| {
+        let p = project(a);
+        let lanes = p["modulators"].as_array()?;
+        (lanes.len() == 2
+            && lanes.iter().any(|m| {
+                m["track"] == 0 && m["target"]["insert"] == plain && m["target"]["id"] == 1
+            }))
+        .then_some(())
+    });
+    assert_eq!(log_since(&app, before).len(), 1);
+    beneath("device.0", "mod.1");
+    beneath(&effect, "mod.1");
     app.shot("device-chain");
+    app.key("ctrl+z");
+    app.until(
+        "one Undo takes only the insert's modulator away",
+        5.0,
+        |a| {
+            let t = a.tree();
+            t.by_id("device.0.mod.1")?;
+            t.by_id(&format!("{effect}.mod.add"))?;
+            let p = project(a);
+            let lanes = p["modulators"].as_array()?;
+            (lanes.len() == 1
+                && lanes[0]["target"]["insert"].is_null()
+                && lanes[0]["target"]["id"] == 1
+                && t.by_id(&format!("{effect}.mod.1")).is_none())
+            .then_some(())
+        },
+    );
     // A clean draft follows an outside edit. A press on Remove still belongs
     // to the old settings, even if the new ones are visible by release.
     click("device.0.mod.1");

@@ -13,7 +13,7 @@ use egui::{
 };
 
 // Keep both ends of a full MIDI CC range clear of the row label.
-pub(super) const MODULATOR_WIDTH: f32 = tokens::DEVICE_CARD_WIDTH * 2.0 / 3.0;
+const MODULATOR_WIDTH: f32 = tokens::DEVICE_CARD_WIDTH - 2.0 * tokens::SPACE_XXL;
 
 fn mono(text: impl Into<String>) -> RichText {
     RichText::new(text).font(FontId::new(tokens::CAPTION, kit::font::numeric_medium()))
@@ -203,16 +203,17 @@ fn editor(ui: &mut Ui, chain: &Chain<'_>, d: &Device, name: &str, status: Option
 }
 
 /// The plugin's state at the foot of its card.
-pub(super) fn status(ui: &mut Ui, chain: &Chain<'_>, d: &Device, name: &str) {
+pub(super) fn status(ui: &mut Ui, chain: &Chain<'_>, d: &Device, name: &str) -> Response {
     let status = status_of(chain, d);
     let mut text = match status {
+        Some(info) if d.bypass && info.state == SlotState::Running => "Bypassed".into(),
         Some(info) => format!("{:?} · {} frames", info.state, info.latency),
         None if !d.installed => "Plugin not installed".into(),
         None if chain.engine.supervisor.is_none() => "Audio offline".into(),
         None => "Waiting for plugin".into(),
     };
     let mut color = match status.map(|s| s.state) {
-        Some(SlotState::Running) => tokens::METER_SAFE,
+        Some(SlotState::Running) if !d.bypass => tokens::METER_SAFE,
         Some(SlotState::Failed | SlotState::Crashed) => tokens::METER_CLIP,
         None if !d.installed => tokens::METER_CLIP,
         _ => tokens::TEXT_MUTED,
@@ -227,7 +228,7 @@ pub(super) fn status(ui: &mut Ui, chain: &Chain<'_>, d: &Device, name: &str) {
             text.push_str(why);
         }
     }
-    kit::status_pill(ui, &format!("{name}.status"), &text, color);
+    kit::status_pill(ui, &format!("{name}.status"), &text, color)
 }
 
 /// The recessed end of the chain: drop a plugin here, or pick one.
@@ -324,7 +325,7 @@ fn curve(m: &Modulator, points: usize) -> Vec<f64> {
         .collect()
 }
 
-fn waveform(m: &Modulator, rect: egui::Rect, pixels_per_point: f32) -> Vec<egui::Pos2> {
+pub(super) fn waveform(m: &Modulator, rect: egui::Rect, pixels_per_point: f32) -> Vec<egui::Pos2> {
     let point = |x: f32, value: f64| pos2(x, rect.bottom() - rect.height() * value as f32);
     if m.shape != Shape::Step || m.steps.is_empty() {
         let levels = curve(m, 48);
@@ -412,12 +413,14 @@ pub(super) fn modulator(
     color: egui::Color32,
 ) -> Response {
     let frame = Frame::new()
-        .fill(tokens::PANEL)
+        .fill(tokens::RAISED)
+        .shadow(tokens::CONTROL_SHADOW)
         .corner_radius(tokens::RADIUS_INNER)
         .inner_margin(tokens::SPACE_SM as i8)
         .show(ui, |ui| {
             ui.set_width(MODULATOR_WIDTH - tokens::SPACE_SM * 2.0);
             ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                ui.spacing_mut().interact_size.y = tokens::CAPTION + tokens::SPACE_XS;
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(format!("{:?}", m.shape)).strong());
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -438,19 +441,29 @@ pub(super) fn modulator(
                             });
                     });
                 });
-                let (rect, _) = ui.allocate_exact_size(
-                    vec2(ui.available_width(), tokens::SPACE_XXL),
-                    Sense::hover(),
-                );
-                let points = waveform(m, rect, ui.ctx().pixels_per_point());
-                ui.painter().add(Paint::line(
-                    points,
-                    Stroke::new(tokens::STROKE_WIDTH, color),
-                ));
-                if m.shape != Shape::Envelope {
-                    row(ui, "Rate", &period_text(m.period_ticks));
-                }
-                row(ui, "Range", &format!("{:.2} to {:.2}", m.min, m.max));
+                ui.horizontal(|ui| {
+                    let (rect, _) = ui.allocate_exact_size(
+                        vec2(2.0 * tokens::SPACE_XXL, tokens::SPACE_XXXL),
+                        Sense::hover(),
+                    );
+                    ui.painter()
+                        .rect_filled(rect, tokens::RADIUS_INNER, tokens::GROUND);
+                    let points = waveform(
+                        m,
+                        rect.shrink(tokens::SPACE_XS),
+                        ui.ctx().pixels_per_point(),
+                    );
+                    ui.painter().add(Paint::line(
+                        points,
+                        Stroke::new(tokens::STROKE_WIDTH, color),
+                    ));
+                    ui.vertical(|ui| {
+                        if m.shape != Shape::Envelope {
+                            row(ui, "Rate", &period_text(m.period_ticks));
+                        }
+                        row(ui, "Range", &format!("{:.2} to {:.2}", m.min, m.max));
+                    });
+                });
             });
         });
     let name = format!("{:?} · {target}", m.shape);
