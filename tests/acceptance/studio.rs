@@ -52,6 +52,10 @@ fn local_next_studio_monitor_sweep() {
         (t.by_id(&row)?.name()?.contains("13 to 96 in 4 steps") && t.by_id(&first).is_none())
             .then_some(())
     });
+    assert_eq!(
+        app.by_id(&format!("{row}.route")).name(),
+        Some("to Studio keys")
+    );
     click("monitor.pause");
     app.until("pause consumed", 5., |app| {
         (app.tree().by_id("monitor.pause")?.name()? == "Resume").then_some(())
@@ -116,8 +120,169 @@ fn local_next_studio_monitor_sweep() {
     app.until("monitor cleared", 5., |app| {
         app.tree().by_id(&latest).is_none().then_some(())
     });
+    monitor_rules(&app, &keyboard, dest, track);
     click("monitor.learn");
     app.by_id("studio.learn.parameter");
+}
+
+fn monitor_rules(app: &App, keyboard: &Keyboard, dest: alsa::seq::Addr, track: u64) {
+    let from = format!("{}:{}", keyboard.addr.client, keyboard.addr.port);
+    let (status, reply) = app.post(
+        "/api/cmd",
+        json!({
+            "cmd":"add_route", "from":{"kind":"port","name":from},
+            "to":{"kind":"track","track":track},
+            "rules":[
+                {"when":{"kinds":["note"]},"then":[{"action":"transpose","semitones":12}]},
+                {"when":{"controllers":{"lo":74,"hi":74}},"then":[{"action":"drop"}]}
+            ]
+        }),
+    );
+    assert_eq!(status, 200, "{reply}");
+    let route = app.until("the route with rules is live", 5., |app| {
+        app.get("/api/midi/routes").1["routes"]
+            .as_array()?
+            .iter()
+            .find(|r| r["from"]["name"] == from && r["live"] == true)
+            .and_then(|r| r["id"].as_u64())
+    });
+    keyboard.control_to(dest, 1, 74, 45);
+    keyboard.note_to(dest.client, 60, 101, 80);
+    // Locate the actual input, transformed output and release in the raw log.
+    // Only the displayed rows have routing descriptions.
+    let data = app.until("the transposed release reached the track", 5., |app| {
+        let data = app.get("/api/midi/monitor?since=0").1;
+        data.as_array()?
+            .iter()
+            .any(|r| {
+                r["dir"] == "out"
+                    && r["port"] == track
+                    && r["msg"]["type"] == "note_off"
+                    && r["msg"]["key"] == 72
+            })
+            .then_some(data)
+    });
+    let events = data.as_array().unwrap();
+    assert!(
+        !events
+            .iter()
+            .any(|r| r["dir"] == "out" && r["msg"]["controller"] == 74)
+    );
+    let mut matched = 0;
+    for r in events {
+        let expected = match (r["dir"].as_str(), r["msg"]["type"].as_str()) {
+            (Some("in"), Some("control")) if r["msg"]["controller"] == 74 => {
+                "dropped by rule 2 to Studio keys"
+            }
+            (Some("in"), Some("note_on" | "note_off")) if r["msg"]["key"] == 60 => {
+                "to Studio keys as C5"
+            }
+            (Some("out"), Some("note_on" | "note_off")) if r["msg"]["key"] == 72 => {
+                "from KM acceptance keyboard"
+            }
+            _ => continue,
+        };
+        let route = app.by_id(&format!("monitor.event.{}.route", r["seq"]));
+        assert!(
+            route.name().is_some_and(|s| s.starts_with(expected)),
+            "{r}: {:?}, expected {expected}",
+            route.name()
+        );
+        matched += 1;
+    }
+    assert_eq!(matched, 5);
+    app.shot("studio-monitor-rules");
+    app.click(&app.by_id("studio.routing"));
+    app.click(&app.by_id(&format!("route.{route}.rules")));
+    for (label, count) in [
+        ("Notes passed", 1),
+        ("Controllers passed", 0),
+        ("Dropped by rule 2", 1),
+    ] {
+        let row = app.by_id(&format!("route.{route}.stats.{label}"));
+        assert_eq!(row.name().unwrap(), format!("{label} · {count}"));
+    }
+    app.shot("studio-routing-traffic");
+    app.click(&app.by_id("studio.monitor"));
+
+    for key in [61, 62] {
+        keyboard.key_to(dest, key, true);
+    }
+    let release = |key| {
+        format!(
+            "monitor.release.in.{}.{}.0.{key}",
+            keyboard.addr.client, keyboard.addr.port
+        )
+    };
+    let held = app.by_id(&release(61));
+    app.by_id(&release(62));
+    app.shot("studio-held-notes");
+    app.click(&held);
+    app.until(
+        "release one transposed key while its neighbour keeps playing",
+        5.,
+        |app| {
+            let tree = app.tree();
+            let data = app.get("/api/midi/monitor?since=0").1;
+            let released = |key: u8| {
+                data.as_array().unwrap().iter().any(|r| {
+                    r["dir"] == "out"
+                        && r["port"] == track
+                        && r["msg"]["type"] == "note_off"
+                        && r["msg"]["key"] == key
+                })
+            };
+            assert!(!released(74));
+            (released(73)
+                && tree.by_id(&release(61)).is_none()
+                && tree.by_id(&release(62)).is_some())
+            .then_some(())
+        },
+    );
+    let second = app.by_id(&release(62));
+    app.drag_then(&second, 0., 0., || {
+        keyboard.key_to(dest, 62, false);
+        keyboard.key_to(dest, 62, true);
+        app.until("the second key was played again", 5., |app| {
+            let data = app.get("/api/midi/monitor?since=0").1;
+            (data
+                .as_array()?
+                .iter()
+                .filter(|r| {
+                    r["dir"] == "out" && r["msg"]["type"] == "note_on" && r["msg"]["key"] == 74
+                })
+                .count()
+                == 2)
+                .then_some(())
+        });
+    });
+    app.by_id(&release(62));
+    keyboard.key_to(dest, 62, false);
+    app.until("the physical release retired the new press", 5., |a| {
+        a.tree().by_id(&release(62)).is_none().then_some(())
+    });
+
+    keyboard.key_to(dest, 63, true);
+    app.by_id(&release(63));
+    let (status, reply) = app.post(
+        "/api/cmd",
+        json!({
+            "cmd":"set_route", "route":route, "enabled":false
+        }),
+    );
+    assert_eq!(status, 200, "{reply}");
+    app.until(
+        "turning off a route releases the press it owned",
+        5.,
+        |app| {
+            let events = app.get("/api/midi/monitor?since=0").1;
+            (app.tree().by_id(&release(63)).is_none()
+                && events.as_array()?.iter().any(|r| {
+                    r["dir"] == "out" && r["msg"]["type"] == "note_off" && r["msg"]["key"] == 75
+                }))
+            .then_some(())
+        },
+    );
 }
 
 #[test]

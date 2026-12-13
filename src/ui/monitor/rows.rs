@@ -3,13 +3,14 @@
 
 use std::collections::BTreeMap;
 
-use crate::midi::monitor::{Observed, Record};
+use crate::midi::monitor::{Flow, Observed, Record};
 use crate::model::routing::Msg;
 
 pub(super) struct Row<'a> {
     pub first: &'a Record,
     pub last: &'a Record,
     pub port_name: &'a str,
+    pub flow: &'a Flow,
     pub count: usize,
 }
 
@@ -46,15 +47,21 @@ fn continues(a: &Record, b: &Record) -> bool {
     }
 }
 
-pub(super) fn group<'a>(records: impl IntoIterator<Item = (&'a Record, &'a str)>) -> Vec<Row<'a>> {
+pub(super) fn group<'a>(
+    records: impl IntoIterator<Item = (&'a Record, &'a str, &'a Flow)>,
+) -> Vec<Row<'a>> {
     let mut latest = BTreeMap::new();
     let mut rows = Vec::new();
-    for (r, port_name) in records {
+    for (r, port_name, flow) in records {
         let stream = (r.dir, r.client, r.port);
         if let Some(&index) = latest.get(&stream) {
             let row: &mut Row<'_> = &mut rows[index];
-            if row.port_name == port_name && continues(row.last, r) {
+            if row.port_name == port_name
+                && continues(row.last, r)
+                && super::outcome::same(row.flow, flow)
+            {
                 row.last = r;
+                row.flow = flow;
                 row.count += 1;
                 continue;
             }
@@ -64,6 +71,7 @@ pub(super) fn group<'a>(records: impl IntoIterator<Item = (&'a Record, &'a str)>
             first: r,
             last: r,
             port_name,
+            flow,
             count: 1,
         });
     }
@@ -164,7 +172,7 @@ mod tests {
         });
         events.push(sweep(28, 4, 1, 72));
         events.push(sweep(29, 4, 1, 102));
-        let rows = group(events.iter().map(|r| (r, "Keys")));
+        let rows = group(events.iter().map(|r| (r, "Keys", &Flow::Direct)));
         assert_eq!(
             rows.iter().map(|r| r.last.seq).collect::<Vec<_>>(),
             [24, 25, 27, 29]
@@ -193,7 +201,7 @@ mod tests {
             sweep(56, 2, 64, 127),
             sweep(57, 2, 64, 0),
         ];
-        let rows = group(events.iter().map(|r| (r, "Keys")));
+        let rows = group(events.iter().map(|r| (r, "Keys", &Flow::Direct)));
         assert_eq!(rows.len(), events.len());
         assert_eq!(rows[2].message(), "Note on C4, velocity 113");
     }

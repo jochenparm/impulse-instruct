@@ -4,6 +4,7 @@
 //! thread feeds it what arrives and sends what it returns.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use serde::Serialize;
 
@@ -105,9 +106,51 @@ impl End {
 
 #[derive(Clone, Debug, PartialEq)]
 struct Live {
-    from: End,
-    to: End,
+    path: Arc<Path>,
     rules: Vec<Rule>,
+}
+
+/// Keep the resolved ends of a route with its messages. Updating the table
+/// should not change the path reported for an earlier message.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Path {
+    pub route: Option<(bool, RouteId)>,
+    pub from: End,
+    pub to: End,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Outcome {
+    Passed(Msg),
+    DroppedBy(usize),
+    Suppressed,
+    NotSent,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Delivery {
+    pub epoch: u64,
+    pub revision: Revision,
+    pub path: Arc<Path>,
+    pub destination: Arc<str>,
+    pub outcome: Outcome,
+}
+
+/// Project IDs can be reused after undo. Studio IDs are positions in a list.
+#[derive(Clone, Debug)]
+pub(crate) enum Revision {
+    Project(u64),
+    Studio(std::sync::Weak<super::studio::Studio>),
+}
+
+impl PartialEq for Revision {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Project(a), Self::Project(b)) => a == b,
+            (Self::Studio(a), Self::Studio(b)) => a.ptr_eq(b),
+            _ => false,
+        }
+    }
 }
 
 /// What the API and the window show of a route.
@@ -242,7 +285,17 @@ impl Table {
             let live = route.enabled && missing.is_empty();
             if let (true, Some(from), Some(to)) = (live, from, to) {
                 let rules = route.rules.clone();
-                table.live.insert(key, Live { from, to, rules });
+                table.live.insert(
+                    key,
+                    Live {
+                        path: Arc::new(Path {
+                            route: Some((in_studio, route.id)),
+                            from,
+                            to,
+                        }),
+                        rules,
+                    },
+                );
             }
             table.routes.push(RouteState {
                 studio: in_studio,
@@ -264,8 +317,11 @@ impl Table {
                 table.live.insert(
                     Key::Armed(from.clone()),
                     Live {
-                        from,
-                        to: End::Track(track),
+                        path: Arc::new(Path {
+                            route: None,
+                            from,
+                            to: End::Track(track),
+                        }),
                         rules: Vec::new(),
                     },
                 );
@@ -276,12 +332,12 @@ impl Table {
 
     /// Where the running routes send.
     pub fn targets(&self) -> BTreeSet<End> {
-        self.live.values().map(|l| l.to.clone()).collect()
+        self.live.values().map(|l| l.path.to.clone()).collect()
     }
 
     /// The ports whose MIDI the running routes take.
     pub fn sources(&self) -> BTreeSet<Addr> {
-        let ports = self.live.values().filter_map(|l| match l.from {
+        let ports = self.live.values().filter_map(|l| match l.path.from {
             End::Port(addr) => Some(addr),
             End::Virtual(_) | End::Track(_) => None,
         });
@@ -297,19 +353,44 @@ impl Table {
         msg: Msg,
         out: &mut Vec<(End, Msg)>,
     ) {
+        self.visit(held, from, msg, |path, outcome| {
+            if let Outcome::Passed(m) = outcome {
+                out.push((path.to.clone(), m));
+            }
+        });
+    }
+
+    /// Observe the same decisions that feed the output queues. In
+    /// particular, releases follow the saved note even after a rule edit.
+    pub(crate) fn visit(
+        &self,
+        held: &mut BTreeMap<Key, Held>,
+        from: &End,
+        msg: Msg,
+        mut report: impl FnMut(&Arc<Path>, Outcome),
+    ) {
         let mut produced = Vec::new();
-        for (key, live) in self.live.iter().filter(|(_, l)| l.from == *from) {
+        for (key, live) in self.live.iter().filter(|(_, l)| l.path.from == *from) {
+            let path = &live.path;
             let notes = held.entry(key.clone()).or_default();
             // Rearming already released the old track. Its key-up must not silence the new one.
             if matches!(key, Key::Armed(_))
                 && let Msg::NoteOff { channel, key, .. } = msg
                 && !notes.holds(channel, key)
             {
+                report(path, Outcome::Suppressed);
                 continue;
             }
             produced.clear();
-            rules::process(&live.rules, notes, msg, &mut produced);
-            if notes.orphan_release(msg, &produced) {
+            let mut dropped = false;
+            rules::process_observed(&live.rules, notes, msg, &mut produced, |rule| {
+                report(path, Outcome::DroppedBy(rule));
+                dropped = true;
+            });
+            if notes.orphan_release(msg, &produced) || produced.is_empty() {
+                if !dropped {
+                    report(path, Outcome::Suppressed);
+                }
                 continue;
             }
             for m in produced.drain(..) {
@@ -320,9 +401,9 @@ impl Table {
                 } = m
                 {
                     // Reset All Controllers reaches every player on this destination channel.
-                    for (key, _) in self.live.iter().filter(|(_, l)| l.to == live.to) {
+                    for (key, _) in self.live.iter().filter(|(_, l)| l.path.to == path.to) {
                         if let Some(state) = held.get_mut(key) {
-                            state.reset_controls(live.to.control_channel(channel));
+                            state.reset_controls(path.to.control_channel(channel));
                         }
                     }
                 }
@@ -330,13 +411,63 @@ impl Table {
                     held.get_mut(key)
                         .unwrap()
                         .observe_control(channel, controller, down);
-                    if !down && self.control_held(held, &live.to, channel, controller) {
+                    if !down && self.control_held(held, &path.to, channel, controller) {
+                        report(path, Outcome::Suppressed);
                         continue;
                     }
                 }
-                out.push((live.to.clone(), m));
+                report(path, Outcome::Passed(m));
             }
         }
+    }
+
+    pub(crate) fn sounding(
+        &self,
+        held: &BTreeMap<Key, Held>,
+        from: &End,
+        channel: u8,
+        pitch: u8,
+    ) -> bool {
+        self.live.iter().any(|(key, route)| {
+            route.path.from == *from
+                && held
+                    .get(key)
+                    .is_some_and(|state| state.sounding(channel, pitch))
+        })
+    }
+
+    /// Before a manual release, skip routes added since the press.
+    /// Afterwards swallow the corresponding physical key-up.
+    pub(crate) fn reserve_release(
+        &self,
+        held: &mut BTreeMap<Key, Held>,
+        from: &End,
+        channel: u8,
+        pitch: u8,
+    ) {
+        for (key, route) in &self.live {
+            if route.path.from == *from {
+                held.entry(key.clone())
+                    .or_default()
+                    .reserve_release(channel, pitch);
+            }
+        }
+    }
+
+    pub(crate) fn released_output(
+        &self,
+        held: &mut BTreeMap<Key, Held>,
+        to: &End,
+        channel: u8,
+        pitch: u8,
+    ) -> bool {
+        let mut removed = false;
+        for (key, state) in held {
+            if self.live.get(key).is_some_and(|route| route.path.to == *to) {
+                removed |= state.released_output(channel, pitch);
+            }
+        }
+        removed
     }
 
     fn control_held(
@@ -348,7 +479,7 @@ impl Table {
     ) -> bool {
         let channel = to.control_channel(channel);
         self.live.iter().any(|(key, route)| {
-            route.to == *to
+            route.path.to == *to
                 && held
                     .get(key)
                     .is_some_and(|h| h.holds_control(channel, controller))
@@ -366,10 +497,10 @@ impl Table {
     ) {
         let mut retired = Vec::new();
         for (key, live) in &self.live {
-            let project_note = matches!(key, Key::Project(_)) || matches!(live.to, End::Track(_));
+            let project_note =
+                matches!(key, Key::Project(_)) || matches!(live.path.to, End::Track(_));
             if let Some(new) = next.live.get(key)
-                && live.from == new.from
-                && live.to == new.to
+                && live.path == new.path
                 && !(project_changed && project_note)
             {
                 if live.rules != new.rules
@@ -387,7 +518,11 @@ impl Table {
         let mut released_controls = BTreeSet::new();
         let surviving: BTreeSet<_> = held.keys().cloned().collect();
         for (old, mut notes) in retired {
-            for (key, _) in next.live.iter().filter(|(_, l)| l.from == old.from) {
+            for (key, _) in next
+                .live
+                .iter()
+                .filter(|(_, l)| l.path.from == old.path.from)
+            {
                 notes.suppress_releases_in(
                     held.entry(key.clone()).or_default(),
                     !surviving.contains(key),
@@ -397,14 +532,18 @@ impl Table {
             notes.release_all(&mut ends);
             for msg in ends {
                 if let Some((channel, controller, _)) = HeldControl::of(msg) {
-                    let output_channel = old.to.control_channel(channel);
-                    if next.control_held(held, &old.to, channel, controller)
-                        || !released_controls.insert((old.to.clone(), output_channel, controller))
+                    let output_channel = old.path.to.control_channel(channel);
+                    if next.control_held(held, &old.path.to, channel, controller)
+                        || !released_controls.insert((
+                            old.path.to.clone(),
+                            output_channel,
+                            controller,
+                        ))
                     {
                         continue;
                     }
                 }
-                out.push((old.to.clone(), msg));
+                out.push((old.path.to.clone(), msg));
             }
         }
     }

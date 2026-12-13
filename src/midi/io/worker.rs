@@ -15,7 +15,7 @@ use crate::clock::Timed;
 use crate::midi::{
     clock_sync::Motion,
     modulation,
-    monitor::{NamedTap, Observed},
+    monitor::{Flow, NamedTap, Observed},
     seq::Input,
 };
 
@@ -235,16 +235,19 @@ fn start(
                             time,
                         } => {
                             let at = time.map_or_else(Instant::now, |t| arrival(output.origin, t));
-                            routing.observe(Tap {
-                                at,
-                                dir: Dir::In,
-                                client: from.client,
-                                port: from.port,
-                                msg: Observed::SysEx { sysex_bytes: len },
-                                parameter: None,
-                                profile: routing.profiles.get(&from).cloned(),
-                                sysex: bytes,
-                            });
+                            routing.observe(
+                                Tap {
+                                    at,
+                                    dir: Dir::In,
+                                    client: from.client,
+                                    port: from.port,
+                                    msg: Observed::SysEx { sysex_bytes: len },
+                                    parameter: None,
+                                    profile: routing.profiles.get(&from).cloned(),
+                                    sysex: bytes,
+                                },
+                                Flow::Unrouted,
+                            );
                         }
                         Input::Midi {
                             at,

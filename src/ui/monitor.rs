@@ -2,6 +2,7 @@
 //! and folding runs change only the window's view of them.
 mod filters;
 mod log;
+mod outcome;
 mod ports;
 mod rows;
 

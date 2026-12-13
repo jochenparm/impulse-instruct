@@ -4,6 +4,8 @@
 //! at once, whether or not the song plays.  Ports that come and go are
 //! followed by name.
 
+mod routing_log;
+pub use routing_log::HeldNote;
 mod track_controls;
 mod worker;
 
@@ -21,7 +23,7 @@ use rtrb::Producer;
 
 use super::clock_sync::{Follower, Sender as ClockSender};
 use super::device_monitor::PortProfile;
-use super::monitor::{Dir, NamedTap, PortNames, TRACK_CLIENT, Tap};
+use super::monitor::{Dir, Flow, NamedTap, PortNames, TRACK_CLIENT, Tap};
 use super::record::Take;
 use super::router::{End, Key, LearnTarget, PortInfo, RouterStatus, Table, VirtualPort};
 use super::rules::Held;
@@ -265,6 +267,8 @@ impl Output {
 /// What others ask of the MIDI thread.
 #[derive(Clone, Debug, PartialEq)]
 pub enum MidiRequest {
+    /// End one press still owned by the MIDI thread.
+    Release(Arc<HeldNote>),
     Device {
         port: String,
         param: super::device::ParameterSend,
@@ -315,6 +319,7 @@ struct Routing {
     clock_sender: ClockSender,
     /// Everything that comes in or goes out, for the monitor.
     taps: Producer<NamedTap>,
+    notes: BTreeMap<(Dir, Addr, u8, u8), Arc<HeldNote>>,
     names: Arc<PortNames>,
     /// Live track events, to the renderer.
     live: Option<Producer<(u64, OutEvent)>>,
@@ -349,6 +354,7 @@ struct Routing {
     project: Vec<Route>,
     /// The project's tracks, which routes can end at.
     tracks: Vec<(TrackId, String)>,
+    cursor: u64,
     /// Ports came or went since the last scan.
     rescan: bool,
 }
@@ -363,13 +369,15 @@ impl Drop for Routing {
 impl Routing {
     fn new(taps: Producer<NamedTap>, handle: Handle) -> Routing {
         let shared = handle.shared().clone();
+        let view = handle.view();
         Routing {
-            epoch: handle.view().epoch(),
+            epoch: view.epoch(),
             clock_in: None,
             clock_out: None,
             follower: Follower::default(),
             clock_sender: ClockSender::default(),
             taps,
+            notes: BTreeMap::new(),
             names: Arc::default(),
             live: shared.take_live_in(),
             shared,
@@ -392,27 +400,22 @@ impl Routing {
             studio: None,
             project: Vec::new(),
             tracks: Vec::new(),
+            cursor: view.cursor_revision,
             rescan: true,
         }
     }
 
     /// Identify the endpoint on the MIDI thread, before the next scan.
-    fn observe(&mut self, tap: Tap) {
-        let _ = self.taps.push(tap.named(&self.names));
+    fn observe(&mut self, tap: Tap, flow: Flow) {
+        let press = self.observe_note(&tap, &flow);
+        let mut named = tap.named(&self.names);
+        named.press = press;
+        named.flow = flow;
+        let _ = self.taps.push(named);
     }
 
     fn tap(&mut self, at: Instant, dir: Dir, addr: Addr, msg: Msg) {
-        let (client, port) = (addr.client, addr.port);
-        self.observe(Tap {
-            at,
-            dir,
-            client,
-            port,
-            msg: super::monitor::Observed::Midi(msg),
-            parameter: None,
-            profile: self.profiles.get(&addr).cloned(),
-            sysex: Vec::new(),
-        });
+        self.tap_with_flow(at, dir, addr, msg, Flow::Direct);
     }
 
     /// Direct incoming notes to the current project and armed track.
@@ -456,6 +459,7 @@ impl Routing {
             .as_ref()
             .is_some_and(|s| Arc::ptr_eq(s, &studio));
         let rebind = self.bindings != whole.bindings;
+        self.cursor = view.cursor_revision;
         if !ports_changed
             && !project_changed
             && !expired
@@ -489,6 +493,7 @@ impl Routing {
         // Cleanup above belongs to the project that received the presses.
         if project_changed {
             self.bent.clear();
+            self.notes.clear();
         }
         self.epoch = view.epoch();
         for name in &next.virtuals {
@@ -589,6 +594,7 @@ impl Routing {
             },
             &whole.tracks,
         );
+        self.retire_notes();
     }
 
     /// Take MIDI from the clock, route and binding sources, and while
@@ -633,17 +639,15 @@ impl Routing {
 
     /// Send what arrived at our port `at` from `from` through the routes.
     fn arrived(&mut self, client: &Client, at: i32, from: Addr, msg: Msg, when: Instant) {
-        self.tap(when, Dir::In, from, msg);
         let origin = if at == client.input_port() {
             End::Port(from)
         } else {
             match self.virtuals.iter().find(|(_, port)| **port == at) {
                 Some((name, _)) => End::Virtual(name.clone()),
-                None => return,
+                None => return self.tap(when, Dir::In, from, msg),
             }
         };
-        self.ride(&origin, msg);
-        self.route(client, &origin, msg, when);
+        self.route(client, &origin, from, msg, when);
     }
 
     /// Where `endpoint` is now, as a source or a destination.
@@ -713,9 +717,7 @@ impl Routing {
                         if let End::Port(addr) = origin {
                             self.receive_clock(handle, addr, when, msg);
                         }
-                        self.tap(when, Dir::In, shown, msg);
-                        self.ride(&origin, msg);
-                        self.route(client, &origin, msg, when);
+                        self.route(client, &origin, shown, msg, when);
                     }
                 }
                 None => log::warn!("MIDI: nothing arrives from: no {from}"),
@@ -725,6 +727,10 @@ impl Routing {
                     log::warn!("MIDI device parameter: {why}");
                 }
             }
+            MidiRequest::Release(note) if handle.view().epoch() == self.epoch => {
+                self.release_note(client, sounding, &note);
+            }
+            MidiRequest::Release(_) => (),
             MidiRequest::Panic => self.panic(client, sounding),
             MidiRequest::Learn { epoch, target } => {
                 let view = handle.view();
@@ -764,25 +770,29 @@ impl Routing {
                     sysex_bytes: bytes.len(),
                 }
             };
-            self.observe(Tap {
-                at: Instant::now(),
-                dir: Dir::Out,
-                client: addr.client,
-                port: addr.port,
-                msg,
-                parameter: Some(param.label.clone()),
-                profile: self.profiles.get(&addr).cloned(),
-                sysex: if matches!(msg, Observed::SysEx { .. }) {
-                    bytes
-                } else {
-                    Vec::new()
+            self.observe(
+                Tap {
+                    at: Instant::now(),
+                    dir: Dir::Out,
+                    client: addr.client,
+                    port: addr.port,
+                    msg,
+                    parameter: Some(param.label.clone()),
+                    profile: self.profiles.get(&addr).cloned(),
+                    sysex: if matches!(msg, Observed::SysEx { .. }) {
+                        bytes
+                    } else {
+                        Vec::new()
+                    },
                 },
-            });
+                Flow::Profile,
+            );
         }
         Ok(())
     }
 
     fn panic(&mut self, client: &Client, sounding: &mut Sounding) {
+        self.notes.clear();
         let mut ends = Vec::new();
         self.table
             .retire(&Table::default(), false, &mut self.held, &mut ends);
@@ -865,25 +875,19 @@ impl Routing {
         }
     }
 
-    /// Send `msg`, arrived from `origin` at `when`, through its routes;
-    /// what they play on the track being recorded goes into the take.
-    fn route(&mut self, client: &Client, origin: &End, msg: Msg, when: Instant) {
-        let mut out = Vec::new();
-        self.table.deliver(&mut self.held, origin, msg, &mut out);
-        for (to, msg) in out {
-            self.deliver(client, &to, msg, when);
-        }
-    }
-
     /// Live input and releases from retired routes both belong in the take.
     fn deliver(&mut self, client: &Client, to: &End, msg: Msg, when: Instant) {
+        self.record(to, msg, when);
+        self.send(client, to, msg);
+    }
+
+    fn record(&mut self, to: &End, msg: Msg, when: Instant) {
         if let (End::Track(track), Some((_, take))) = (to, self.take.as_mut())
             && take.track == *track
             && let Some(anchor) = self.shared.clock.anchor()
         {
             take.record(anchor.tick_at(when), msg);
         }
-        self.send(client, to, msg);
     }
 
     /// Follow the take, and say whether one is still on its way into the
@@ -927,6 +931,12 @@ impl Routing {
     }
 
     fn send(&mut self, client: &Client, to: &End, msg: Msg) {
+        if let Some(shown) = self.transmit(client, to, msg) {
+            self.tap(Instant::now(), Dir::Out, shown, msg);
+        }
+    }
+
+    fn transmit(&mut self, client: &Client, to: &End, msg: Msg) -> Option<Addr> {
         let (sent, shown) = match to {
             End::Port(addr) => {
                 let sent = client.send_now(client.addr().port, Some(*addr), msg);
@@ -940,12 +950,10 @@ impl Routing {
                     };
                     (client.send_now(port, None, msg), ours)
                 }
-                None => return,
+                None => return None,
             },
             End::Track(track) => {
-                let Some(kind) = EventKind::from_live_midi(msg, self.bent.contains(track)) else {
-                    return;
-                };
+                let kind = EventKind::from_live_midi(msg, self.bent.contains(track))?;
                 let queued = self
                     .live
                     .as_mut()
@@ -974,11 +982,12 @@ impl Routing {
                 (sent, at)
             }
         };
-        self.tap(Instant::now(), Dir::Out, shown, msg);
         if let Err(e) = sent {
             // A port that just went: the next scan takes its routes down.
             log::debug!("MIDI route: {e}");
+            return None;
         }
+        Some(shown)
     }
 }
 

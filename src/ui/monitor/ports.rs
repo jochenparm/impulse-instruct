@@ -29,7 +29,7 @@ impl MonitorPanel {
         names
     }
 
-    pub(super) fn sidebar(&self, ui: &mut Ui, view: &View, handle: &Handle) -> bool {
+    pub(super) fn sidebar(&mut self, ui: &mut Ui, view: &View, handle: &Handle) -> bool {
         let names = &self.names;
         let now = handle.shared().monitor.now();
         style::inner_card().show(ui, |ui| {
@@ -111,22 +111,40 @@ impl MonitorPanel {
             ui.set_min_width(ui.available_width());
             ui.strong("Held notes");
             let mut any = false;
-            for (port, s) in &self.stats {
-                let name = &port.label;
-                for note in &s.hanging {
-                    any = true;
-                    let seconds = now.saturating_sub(note.since) / 1_000_000_000;
-                    let way = if s.dir == Dir::In { "in" } else { "out" };
-                    ui.label(
-                        RichText::new(format!(
-                            "{} on {name}, Ch {} {way}",
-                            key_name(note.key),
-                            note.channel + 1
-                        ))
-                        .color(tokens::METER_HOT),
-                    );
-                    ui.small(format!("Held for {seconds} s, no note off yet"));
+            for note in handle.shared().monitor.held() {
+                if note.epoch != view.epoch() {
+                    continue;
                 }
+                any = true;
+                let seconds = note.at.elapsed().as_secs();
+                let way = if note.dir == Dir::In { "in" } else { "out" };
+                let label = format!(
+                    "{} on {}, Ch {} {way}",
+                    key_name(note.key),
+                    note.name,
+                    note.channel + 1
+                );
+                let id = format!(
+                    "monitor.release.{way}.{}.{}.{}.{}",
+                    note.addr.client, note.addr.port, note.channel, note.key
+                );
+                ui.horizontal(|ui| {
+                    let release =
+                        kit::icon_button(ui, &id, &format!("Release {label}"), Icon::Close, false);
+                    if kit::clicked_on(
+                        &release,
+                        (view.epoch(), note.at, note.addr, note.channel, note.key),
+                    ) {
+                        self.error = handle.shared().midi(MidiRequest::Release(note)).err();
+                    }
+                    ui.vertical(|ui| {
+                        ui.add(
+                            Label::new(RichText::new(&label).color(tokens::METER_HOT)).truncate(),
+                        )
+                        .on_hover_text(label);
+                        ui.small(format!("Held for {seconds} s"));
+                    });
+                });
             }
             if !any {
                 ui.weak("No held notes");
