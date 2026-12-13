@@ -276,6 +276,130 @@ fn a_pre_send_follows_inserts_and_mute_when_the_fader_is_down() {
 }
 
 #[test]
+fn a_return_keys_two_inserts_after_the_synth_and_clears_on_disconnect() {
+    use crate::model::{SendTap, Sidechain};
+    for parallel in [false, true] {
+        let Some(mut rig) = Rig::start(64, 100., a4_on_the_second_sixteenth()) else {
+            return;
+        };
+        rig.engine = rig.engine.with_parallel_chains(parallel);
+        let done = rig.submit(vec![
+            Command::AddTrack {
+                name: "Trigger".into(),
+                role: None,
+            },
+            Command::AddBus {
+                name: "Duck".into(),
+            },
+        ]);
+        let [Created::Track(source), Created::Bus(bus)] = done.created[..] else {
+            panic!()
+        };
+        rig.submit(vec![
+            Command::SetInstrument {
+                track: source,
+                plugin: Some(SINE.into()),
+            },
+            Command::AddClip {
+                track: source,
+                name: None,
+                bars: Some(1),
+                notes: Some(a4_on_the_second_sixteenth()),
+                launch: Some(true),
+            },
+            Command::SetMix {
+                track: source,
+                gain: Some(0.),
+                pan: None,
+                mute: None,
+                solo: None,
+            },
+            Command::SetSend {
+                track: source,
+                bus,
+                level: Some(1.),
+            },
+            Command::SetSendTap {
+                track: source,
+                bus,
+                tap: SendTap::Pre,
+            },
+            Command::SetBusMix {
+                bus,
+                gain: Some(0.5),
+                pan: None,
+                mute: None,
+            },
+        ]);
+        rig.wait_for("both instruments", |s| {
+            s.iter().filter(|i| i.state == SlotState::Running).count() == 2
+        });
+        let from = StripRef::Bus { bus };
+        rig.add_delay(from);
+        let a = rig.add_delay(StripRef::Track { track: TRACK });
+        let b = rig.add_delay(StripRef::Track { track: TRACK });
+        let info = |rig: &Rig, id| {
+            rig.supervisor
+                .keys()
+                .into_iter()
+                .find(|k| k.insert == id)
+                .unwrap()
+        };
+        assert_eq!(info(&rig, a).channels, 2);
+        assert_eq!(info(&rig, b).level, [0.; 2]);
+        let key = |insert, enabled| Command::SetSidechain {
+            insert,
+            sidechain: Some(Sidechain {
+                source: from,
+                enabled,
+            }),
+        };
+        rig.submit(vec![key(a, true), key(b, true)]);
+        rig.sync();
+        assert_eq!((info(&rig, a).delay, info(&rig, b).delay), (0, LATENCY));
+        // The bus runs first. The synth waits one delay, and the second
+        // insert's sidechain waits for the first insert's processing.
+        let at = NOTE + 3 * LATENCY;
+        let left = rig.play((at + 500).div_ceil(rig.frames));
+        assert_eq!(first_sound(&left), Some(at));
+        for (i, &sample) in left[at..at + 400].iter().enumerate() {
+            let x = (std::f64::consts::TAU * 440. * i as f64 / f64::from(RATE)).cos();
+            let want = 0.25 * x + 0.5 * x * (1. - 0.25 * x.abs()).powi(2);
+            assert!(
+                (sample as f64 - want).abs() < 1e-4,
+                "{parallel} sample {i}: {sample} vs {want}"
+            );
+        }
+        assert!(info(&rig, b).level.iter().all(|v| *v > 0.2));
+        // Switch both keys off during the held note, while their last
+        // block was nonzero. No helper may reuse that block.
+        rig.submit(vec![
+            key(a, false),
+            Command::SetSidechain {
+                insert: b,
+                sidechain: None,
+            },
+        ]);
+        rig.sync();
+        assert_eq!(info(&rig, a).level, [0.; 2]);
+        assert_eq!(info(&rig, b).level, [0.; 2]);
+        let start = rig.song;
+        let left = rig.run(16);
+        // The return now follows both inserts as an ordinary bus.
+        // The three delays still determine the same output position.
+        assert_eq!(rig.engine.delays().1, 3 * LATENCY);
+        for (i, &sample) in left.iter().enumerate().skip(4 * LATENCY) {
+            let want = 0.75
+                * (std::f64::consts::TAU * 440. * (start + i - at) as f64 / f64::from(RATE)).cos();
+            assert!(
+                (sample as f64 - want).abs() < 1e-4,
+                "disconnected sample {i}: {sample} vs {want}"
+            );
+        }
+    }
+}
+
+#[test]
 fn nested_group_faders_and_sends_reach_the_mix_once_in_either_engine_mode() {
     use crate::model::SendTap;
     for parallel in [false, true] {

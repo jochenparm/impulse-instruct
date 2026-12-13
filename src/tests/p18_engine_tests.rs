@@ -448,6 +448,84 @@ fn surge_xt_bounces_through_fresh_helpers() {
 }
 
 #[test]
+fn post_fader_group_and_track_keys_reach_the_same_frames_in_the_mix_and_stems() {
+    use crate::model::Sidechain;
+    let s = song(2, a4_on_the_second_sixteenth(), None);
+    let source = TrackId(1);
+    let group = TrackId(s.project.next_id);
+    let a = InsertId(group.0 + 2);
+    let b = InsertId(group.0 + 3);
+    let effect = |track| Command::AddInsert {
+        strip: StripRef::Track { track },
+        plugin: DELAY.into(),
+        at: None,
+    };
+    let bind = |insert, track| Command::SetSidechain {
+        insert,
+        sidechain: Some(Sidechain {
+            source: StripRef::Track { track },
+            enabled: true,
+        }),
+    };
+    let tx = Transaction {
+        author: Author::User,
+        label: "Duck".into(),
+        at: At::Now,
+        cmds: vec![
+            Command::GroupTracks {
+                tracks: vec![source],
+                name: "Rhythm".into(),
+            },
+            Command::SetMix {
+                track: group,
+                gain: Some(0.5),
+                pan: Some(-1.),
+                mute: None,
+                solo: None,
+            },
+            effect(group),
+            effect(TRACK),
+            effect(TRACK),
+            bind(a, group),
+            bind(b, source),
+        ],
+    };
+    let mut job = job(apply_tx(s, &tx, 0).unwrap().session, 0, 960, 0.);
+    let lead = ListenPoint::Track(TRACK);
+    let rhythm = ListenPoint::Track(group);
+    job.stems = vec![lead, rhythm];
+    let Some(rendered) = bounce(&job) else { return };
+    assert_eq!(rendered.stems.len(), 2);
+    let at = 240 * SAMPLES_PER_TICK;
+    assert_eq!(first_sound(&left(&rendered.master)), Some(at));
+    // The first key has group pan and gain, the second is the member
+    // itself. Both must match the note phase despite both insert delays.
+    for i in 0..400 {
+        let x = 0.5 * (std::f64::consts::TAU * 440. * i as f64 / f64::from(RATE)).cos();
+        let k = [0.5 * x, 0.];
+        for (c, &side) in k.iter().enumerate() {
+            let ducked = x * (1. - side.abs()) * (1. - x.abs());
+            for (point, stem) in &rendered.stems {
+                let want = if *point == lead {
+                    ducked
+                } else {
+                    assert_eq!(*point, rhythm);
+                    side
+                };
+                assert!(
+                    (f64::from(stem[at + i][c]) - want).abs() < 1e-4,
+                    "{point:?} frame {i} channel {c}"
+                );
+            }
+            assert!(
+                (f64::from(rendered.master[at + i][c]) - ducked - side).abs() < 1e-4,
+                "mix frame {i} channel {c}"
+            );
+        }
+    }
+}
+
+#[test]
 fn group_stems_align_siblings_before_their_shared_inserts_and_returns() {
     use crate::model::{BusId, LanePoint, LaneTarget};
     let session = song(2, a4_all_bar(), Some(1));
