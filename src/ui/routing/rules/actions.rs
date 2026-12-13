@@ -155,15 +155,15 @@ fn velocity(ui: &mut Ui, id: &str, min: &mut u8, max: &mut u8, gamma: &mut f32) 
     );
     let plot = rect.shrink(tokens::SPACE_SM);
     if let Some(p) = r.interact_pointer_pos() {
-        let y = ((plot.bottom() - p.y) / plot.height()).clamp(0.001, 0.99);
-        *gamma = y.log(0.5).clamp(0.05, 8.0);
+        let y = ((plot.bottom() - p.y) / plot.height()).clamp(f32::MIN_POSITIVE, 1.);
+        *gamma = y.log(0.5).max(0.01);
     }
     ui.painter()
         .rect_filled(rect, tokens::RADIUS_INNER, tokens::GROUND);
     let point = |input: f32| {
         pos2(
             plot.left() + plot.width() * input,
-            plot.bottom() - plot.height() * input.powf(*gamma),
+            plot.bottom() - plot.height() * input.powf(gamma.max(0.01)),
         )
     };
     let points = (0..=64).map(|i| point(i as f32 / 64.)).collect();
@@ -180,7 +180,8 @@ fn velocity(ui: &mut Ui, id: &str, min: &mut u8, max: &mut u8, gamma: &mut f32) 
     probe::identify(
         &ui.add(
             DragValue::new(gamma)
-                .range(0.01..=100.)
+                .range(0.01..=f32::MAX)
+                .clamp_existing_to_range(false)
                 .speed(0.01)
                 .prefix("Curve "),
         ),
@@ -199,11 +200,7 @@ pub(super) fn show(ui: &mut Ui, id: &str, actions: &mut Vec<Action>) {
                 Action::Drop | Action::ToPitchBend | Action::ToProgram => (),
                 Action::Transpose { semitones } => {
                     probe::identify(
-                        &ui.add(
-                            DragValue::new(semitones)
-                                .range(-127..=127)
-                                .suffix(" semitones"),
-                        ),
+                        &ui.add(DragValue::new(semitones).suffix(" semitones")),
                         &format!("{key}.transpose"),
                     );
                 }
