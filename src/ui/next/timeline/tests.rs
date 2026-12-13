@@ -510,7 +510,7 @@ fn ruler_click_in_the_second_half_of_a_bar_stays_in_that_bar() {
     let project = Project::default();
     let r = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 34.0));
     let bar = project.tempo.bar_ticks();
-    let axis = Scale::timeline(bar).axis(0.0, 1.0, r);
+    let axis = Scale::Timeline(project.meter()).axis(0.0, 1.0, r);
     let at = pos2(axis.x(0.75 * f64::from(bar)), r.center().y);
     let mut selection = EditSelection::default();
     let mut timeline = Timeline {
@@ -697,9 +697,10 @@ fn beat_snap_lands_only_on_beats_the_ruler_draws() {
         cycle: None,
     };
     let r = Rect::from_min_size(pos2(0.0, 0.0), vec2(3200.0, 34.0));
-    let axis = Scale::timeline(3840).axis(0.0, 1.0, r);
-    let drawn: Vec<f32> = (time_axis::beat_lines(axis, meter))
-        .chain(time_axis::bar_lines(axis, meter).map(|(_, x)| x))
+    let axis = Scale::Timeline(meter).axis(0.0, 1.0, r);
+    let grid = super::super::clip_meter::ClipMeter::new(meter, 0);
+    let drawn: Vec<f32> = (time_axis::beat_lines(axis, grid))
+        .chain(time_axis::bar_lines(axis, grid).map(|(_, x)| x))
         .collect();
     for tick in (0..14_000).step_by(37) {
         let snapped = geometry::snap(f64::from(tick), Snap::Beats(meter));
@@ -710,6 +711,16 @@ fn beat_snap_lands_only_on_beats_the_ruler_draws() {
         );
     }
     assert_eq!(geometry::snap(8200.0, Snap::Beats(meter)), 8160);
+
+    // At the far end of the song, beat spacing is still measured in the visible pane.
+    let far = Scale::Timeline(meter).axis(
+        f64::from(u32::MAX - 30_735),
+        1.0,
+        Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 34.0)),
+    );
+    let bar = meter.bar_of(far.first as u64) + 1;
+    let beat = meter.tick_of_bar(bar) + 480;
+    assert!(time_axis::beat_lines(far, grid).any(|x| x == far.x(beat as f64)));
 }
 
 #[test]

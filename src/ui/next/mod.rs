@@ -2,6 +2,7 @@
 mod ask;
 mod band;
 mod browser;
+mod clip_meter;
 mod clipboard;
 mod context;
 mod detail;

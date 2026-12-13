@@ -275,7 +275,7 @@ impl Roll {
             "Drag to draw. Drag an edge to resize. Shift+drag to select notes. Ctrl+click toggles a note. Right-click for note actions."
         );
         let painter = ui.painter_at(outer);
-        ctx.grid_lines(ui, rect, axis, snap, Some(&rows));
+        ctx.grid_lines(ui, rect, axis, Some((&rows, snap)));
         keyboard::paint(ui, ctx, &rows, piano_rect);
         let velocity = Rect::from_min_max(pos2(rect.left(), rect.bottom()), outer.max);
         painter.rect_filled(velocity, tokens::RADIUS_MARKER, tokens::PANEL);
@@ -785,7 +785,9 @@ mod tests {
         let area = Rect::from_min_max(pos2(40.0, 20.0), pos2(200.0, 260.0));
         let rows = Rows::sized(area, 48, 10.0);
         let len = 7680;
-        let axis = crate::ui::next::time_axis::Scale::clip(3840, len).axis(3840.0, 1.0, area);
+        let project = crate::model::Project::default();
+        let meter = super::super::ClipMeter::base(&project);
+        let axis = crate::ui::next::time_axis::Scale::Clip(meter, len).axis(3840.0, 1.0, area);
         let cell = |p: Pos2| (axis.tick(p.x, len), rows.pitch(p));
         assert_eq!(cell(area.left_top()), (3840, 71));
         assert_eq!(cell(pos2(120.0, 259.9)), (5760, 48));
@@ -903,7 +905,11 @@ mod tests {
             .into(),
         };
         let rect = Rect::from_min_max(pos2(0.0, 0.0), pos2(192.0, 64.0));
-        let axis = crate::ui::next::time_axis::Scale::clip(1920, 1920).axis(0.0, 1.0, rect);
+        let axis = Axis {
+            first: 0.0,
+            span: 1920.0,
+            rect,
+        };
         let rows = Rows::new(rect, 60);
         let selected = box_notes(
             &clip,

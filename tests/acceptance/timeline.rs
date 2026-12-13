@@ -4,6 +4,112 @@ use crate::{
 };
 use serde_json::json;
 
+#[test]
+#[ignore = "edits the Timeline tempo and meter maps in the real window"]
+fn ci_next_timeline_tempo_and_meter() {
+    let app = App::start(Opts::default());
+    let click = |id: &str| app.click(&app.by_id(id));
+    let arrange = |submenu: &str| {
+        click("timeline.arrange");
+        click(submenu);
+    };
+    let field = |id: &str, value: &str| {
+        click(id);
+        app.key("ctrl+a");
+        app.type_text(value);
+        app.key("Return");
+    };
+    let denominator = |id: &str| {
+        if app.tree().by_id(id).is_none() {
+            click("timeline.meter.den");
+        }
+        click(id);
+    };
+    let expect_map = |name: &str, expected: serde_json::Value| {
+        app.until(&format!("{name} = {expected}"), 5.0, |app| {
+            (app.get("/api/project").1["project"][name] == expected).then_some(())
+        });
+    };
+
+    click("view.timeline");
+    arrange("timeline.meter");
+    field("timeline.meter.num", "7");
+    denominator("timeline.meter.den.8");
+    click("timeline.meter.set");
+    let first = json!({"bar":2,"num":7,"den":8});
+    expect_map("meter_changes", json!([first]));
+    assert_eq!(app.by_id("timeline.meter.marker.2").name(), Some("7/8"));
+
+    arrange("timeline.meter");
+    field("timeline.meter.bar", "3");
+    field("timeline.meter.num", "5");
+    denominator("timeline.meter.den.4");
+    click("timeline.meter.set");
+    let both = json!([first, {"bar":3,"num":5,"den":4}]);
+    expect_map("meter_changes", both.clone());
+
+    // At 960 PPQ, one 4/4 bar and one 7/8 bar put bar 3 at 7200.
+    arrange("timeline.tempo");
+    field("timeline.tempo.bar", "3");
+    field("timeline.tempo.bpm", "96.125");
+    click("timeline.tempo.ramp");
+    click("timeline.tempo.set");
+    let ramp = json!([{"tick":7200,"bpm":96.125,"ramp":true}]);
+    expect_map("tempo_changes", ramp.clone());
+    let meter = app.by_id("timeline.meter.marker.3");
+    let tempo = app.by_id("timeline.tempo.marker.7200");
+    assert_eq!(meter.name(), Some("5/4"));
+    assert_eq!(tempo.name(), Some("96.1 BPM"));
+    assert!((meter.bounds.unwrap()[0] - tempo.bounds.unwrap()[0]).abs() < 1.0);
+    app.shot("timeline-ramp-and-meters");
+
+    click("timeline.tempo.marker.7200");
+    assert_eq!(app.by_id("timeline.tempo.ramp").toggled, Some(true));
+    // Focusing the field without typing must not round the saved point to its lane caption.
+    click("timeline.tempo.bpm");
+    click("timeline.tempo.ramp");
+    click("timeline.tempo.set");
+    expect_map("tempo_changes", json!([{"tick":7200,"bpm":96.125}]));
+    app.key("ctrl+z");
+    expect_map("tempo_changes", ramp);
+
+    arrange("timeline.meter");
+    click("timeline.meter.remove.3");
+    expect_map("meter_changes", json!([first]));
+    app.until("the second meter marker disappears", 5.0, |app| {
+        app.tree()
+            .by_id("timeline.meter.marker.3")
+            .is_none()
+            .then_some(())
+    });
+    app.key("ctrl+z");
+    expect_map("meter_changes", both);
+    assert_eq!(app.by_id("timeline.meter.marker.3").name(), Some("5/4"));
+    app.resize(900, 650);
+    click("layout.panel.detail");
+    let ruler = app.by_id("timeline.ruler");
+    let bar = "timeline.meter.marker.2";
+    let [start, _, end, _] = app.by_id(bar).bounds.unwrap();
+    app.scroll_down(&ruler);
+    app.scroll_down(&ruler);
+    let mut previous = None;
+    let point = app.until("the ramp and meter align after zooming out", 5.0, |app| {
+        let tree = app.tree();
+        let [left, _, right, _] = tree.by_id(bar)?.bounds?;
+        let point = tree.by_id("timeline.tempo.marker.7200")?;
+        let x = point.bounds?[0];
+        let last = previous.replace((tree.frame, x))?;
+        (right - left < end - start
+            && (x - right).abs() < 1.0
+            && last.0 < tree.frame
+            && last.1 == x)
+            .then(|| point.clone())
+    });
+    app.shot("timeline-ramp-and-meters-narrow");
+    app.click(&point);
+    assert_eq!(app.by_id("timeline.tempo.ramp").toggled, Some(true));
+}
+
 fn part(app: &App, track: u64, color: u8, clip: &str, pitches: &[u8]) -> (u64, u64) {
     command(
         app,

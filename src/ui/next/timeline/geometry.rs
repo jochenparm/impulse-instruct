@@ -27,11 +27,11 @@ pub(super) fn snap(tick: f64, grid: Snap<'_>) -> u32 {
         Snap::Beats(meter) => {
             let bar = meter.bar_of(at);
             let distance = |line: u64| (line as f64 - tick).abs();
-            (beats(meter, bar).chain([meter.tick_of_bar(bar + 1)])).fold(0, |best, line| {
-                match distance(line) <= distance(best) {
-                    true => line,
-                    false => best,
-                }
+            (beats(crate::ui::next::clip_meter::ClipMeter::new(meter, 0), bar)
+                .chain([meter.tick_of_bar(bar + 1)]))
+            .fold(0, |best, line| match distance(line) <= distance(best) {
+                true => line,
+                false => best,
             })
         }
     };
@@ -81,7 +81,7 @@ mod tests {
         let rect = Rect::from_min_size(pos2(40.0, 0.0), vec2(256.0, 30.0));
         for (start_bar, zoom) in [(0, 8.0), (12, 4.0), (2112, 1.0)] {
             let first = start_bar * BAR;
-            let axis = Scale::timeline(BAR).axis(f64::from(first), zoom, rect);
+            let axis = Scale::Timeline(four).axis(f64::from(first), zoom, rect);
             for fraction in [0.0, 0.25, 0.5, 1.0] {
                 let tick = f64::from(first) + axis.span * fraction;
                 assert_eq!(axis.at(axis.x(tick)), tick);
@@ -95,10 +95,11 @@ mod tests {
     #[test]
     fn zoom_preserves_the_time_under_an_off_centre_pointer() {
         let rect = Rect::from_min_size(pos2(190.0, 0.0), vec2(613.0, 50.0));
-        let axis = Scale::timeline(3840).axis(7680.0, 1.0, rect);
+        let project = crate::model::Project::default();
+        let axis = Scale::Timeline(project.meter()).axis(7680.0, 1.0, rect);
         let x = 444.0;
         for zoom in [0.75, 2.75, 16.0] {
-            let next = Scale::timeline(3840).zoom_at(axis, x, zoom);
+            let next = Scale::Timeline(project.meter()).zoom_at(axis, x, zoom);
             assert!((axis.at(x) - next.at(x)).abs() < 0.01);
             assert!((next.x(next.at(x)) - x).abs() < 0.001);
         }
