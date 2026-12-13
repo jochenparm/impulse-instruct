@@ -52,7 +52,7 @@ impl LaneTarget {
         Ok(())
     }
 
-    fn accepts(self, value: f64) -> bool {
+    pub(super) fn accepts(self, value: f64) -> bool {
         match self {
             Self::Volume | Self::Send { .. } => (0.0..=2.0).contains(&value),
             Self::Pan => (-1.0..=1.0).contains(&value),

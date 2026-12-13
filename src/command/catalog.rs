@@ -15,6 +15,8 @@ pub(crate) const RECORDING_CONTROLS: &[&str] = &[
     "audition_take",
     "record_scene",
     "record_timeline",
+    "arm_automation",
+    "touch_automation",
     "set_record_settings",
 ];
 

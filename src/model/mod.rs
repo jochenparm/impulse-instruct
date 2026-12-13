@@ -12,7 +12,9 @@ pub(crate) use track_color::TrackColors;
 pub mod midi;
 pub use midi::{MidiEvent, MidiLane, MidiPoint, MidiShape};
 mod automation;
+mod writing;
 pub use automation::{AutomationMode, LanePoint, LaneTarget, TimelineLane};
+pub use writing::{AutomationArm, AutomationPass};
 mod comp;
 mod groups;
 pub use comp::{Audition, Comp, Pick, Take, TakeId};
@@ -734,6 +736,10 @@ pub struct Performance {
     pub audition: Option<Audition>,
     #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
     pub timeline_pass: Option<Arc<TimelinePass>>,
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub automation_arm: Option<AutomationArm>,
+    #[serde(skip)]
+    pub writing: Option<Arc<AutomationPass>>,
 }
 
 impl Performance {
@@ -749,7 +755,10 @@ impl Performance {
 
     pub fn recording(&self) -> bool {
         self.playing
-            && (self.record.is_some() || self.scene_pass.is_some() || self.timeline_pass.is_some())
+            && (self.record.is_some()
+                || self.scene_pass.is_some()
+                || self.timeline_pass.is_some()
+                || self.writing.is_some())
     }
 
     pub fn has_armed(&self) -> bool {

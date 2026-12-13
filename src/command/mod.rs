@@ -15,6 +15,7 @@ mod mixer;
 mod recording;
 mod routing;
 mod timeline;
+mod writing;
 
 use std::sync::Arc;
 
@@ -756,6 +757,20 @@ pub enum Command {
     RecordScene {
         scene: Option<SceneId>,
     },
+    /// Enable recording of writable Timeline lanes independently of note arming.
+    ArmAutomation {
+        armed: bool,
+        #[serde(default)]
+        punch_in: bool,
+        #[serde(default)]
+        punch_out: bool,
+    },
+    /// Move an armed Timeline control in its native units. Omit value to release it.
+    TouchAutomation {
+        track: TrackId,
+        target: crate::model::LaneTarget,
+        value: Option<f64>,
+    },
     /// Record armed tracks at the Timeline playhead. Omit start to finish.
     RecordTimeline {
         start: Option<crate::model::TimelineRecord>,
@@ -791,6 +806,8 @@ impl Command {
                 | Command::AuditionTake { .. }
                 | Command::RecordScene { .. }
                 | Command::RecordTimeline { .. }
+                | Command::ArmAutomation { .. }
+                | Command::TouchAutomation { .. }
         )
     }
 }
@@ -1890,6 +1907,11 @@ pub fn apply(
         }
         Command::Play => {
             timeline::use_if_arranged(&project, &mut perf);
+            if !perf.playing
+                && let Some(song) = &mut perf.song
+            {
+                song.start = 0;
+            }
             perf.playing = true;
         }
         Command::Stop => perf.playing = false,
@@ -1900,6 +1922,9 @@ pub fn apply(
         | Command::RecordScene { .. }
         | Command::RecordTimeline { .. } => {
             recording::apply(&project, &mut perf, cmd, author, at_tick)?
+        }
+        Command::ArmAutomation { .. } | Command::TouchAutomation { .. } => {
+            writing::control(&mut perf, cmd, author, at_tick)?
         }
         Command::AddInsert { .. }
         | Command::AddMidiEffect { .. }
@@ -1997,6 +2022,7 @@ pub fn apply(
     if author.automated() && perf.record.is_some() && was_playing != perf.playing {
         return invalid("only the user may start or stop recording");
     }
+    writing::follow(&mut project, &mut perf, cmd, author, at_tick)?;
     Ok((Session { project, perf }, created))
 }
 
@@ -2017,7 +2043,10 @@ pub fn apply_tx(session: Session, tx: &Transaction, at_tick: u64) -> Result<Appl
     let mut created = Vec::new();
     let mut edited = false;
     for cmd in &tx.cmds {
+        let writing = session.perf.writing.clone();
         let (next, made) = apply(session, cmd, &tx.author, at_tick)?;
+        // PlayTimeline can finish one pass and open another in the same edit.
+        edited |= writing.is_some_and(|pass| !pass.matches(&next.project));
         session = next;
         created.extend(made);
         edited |= cmd.edits_project();

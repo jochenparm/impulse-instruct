@@ -11,7 +11,14 @@ use crate::sequencer::{prob_hit, render::swing_tick};
 use std::sync::Arc;
 
 pub(super) fn use_if_arranged(project: &Project, perf: &mut Performance) {
-    if perf.song.is_none() && (project.loop_region.is_some() || project.timeline_end() > 0) {
+    if perf.song.is_none()
+        && (project.loop_region.is_some()
+            || project.timeline_end() > 0
+            || project
+                .tracks
+                .iter()
+                .any(|t| !t.automation_lanes.is_empty()))
+    {
         perf.song = Some(SongTransport {
             timeline: true,
             ..Default::default()
