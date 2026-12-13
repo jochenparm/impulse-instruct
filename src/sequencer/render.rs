@@ -1164,19 +1164,61 @@ fn automate(track: &TrackPlay, launch: u64, span: &Span, out: &mut Events) {
         let inside = points
             .filter(|&(tick, _)| tick > from && tick < span.to)
             .map(|(tick, value)| (span.frame_of(tick), value));
-        let mut pending: Option<(u32, f64)> = None;
-        for (frame, value) in start.into_iter().chain(inside) {
-            match &mut pending {
-                Some((f, v)) if *f == frame => *v = value,
-                _ => {
-                    if let Some(done) = pending.replace((frame, value)) {
-                        out.push(at(done));
-                    }
+        parameters(out, at, start.into_iter().chain(inside));
+    }
+}
+
+/// Keep only the last breakpoint on a sample, including the first frame.
+fn parameters(
+    out: &mut Events,
+    at: impl Fn((u32, f64)) -> OutEvent,
+    values: impl Iterator<Item = (u32, f64)>,
+) {
+    let mut pending: Option<(u32, f64)> = None;
+    for (frame, value) in values {
+        match &mut pending {
+            Some((f, v)) if *f == frame => *v = value,
+            _ => {
+                if let Some(done) = pending.replace((frame, value)) {
+                    out.push(at(done));
                 }
             }
         }
-        if let Some(done) = pending {
-            out.push(at(done));
+    }
+    if let Some(done) = pending {
+        out.push(at(done));
+    }
+}
+
+/// A song piece never crosses a loop seam. Chase at its start and also
+/// deliver the exact breakpoints, even on tracks with no clip here.
+fn timeline_parameters(song: &super::song::SongPlay, span: &Span, out: &mut Events) {
+    use crate::model::LaneTarget;
+
+    if song.automation.is_empty() {
+        return;
+    }
+    let Some((from, _)) = song.place(span.from) else {
+        return;
+    };
+    let base = span.from - from;
+    for (&track, lines) in &song.automation {
+        for line in lines {
+            let LaneTarget::Parameter { insert, id } = line.target else {
+                continue;
+            };
+            let at = |(frame, value)| OutEvent {
+                frame,
+                track,
+                kind: EventKind::Param { insert, id, value },
+            };
+            let start = line.value_at(from).map(|v| (span.frame, v));
+            let i = line.points.partition_point(|p| f64::from(p.tick) <= from);
+            let inside = line.points[i..]
+                .iter()
+                .take_while(|p| base + f64::from(p.tick) < span.to)
+                .map(|p| (span.frame_of(base + f64::from(p.tick)), p.value));
+            parameters(out, at, start.into_iter().chain(inside));
         }
     }
 }
@@ -1249,6 +1291,7 @@ fn render_span(
             end,
             pace: span.pace.after(from - span.from),
         };
+        timeline_parameters(song, &piece, out);
         for t in &snap.tracks {
             if song.playing(t.track, tick).is_none() {
                 automate(t, t.launch, &piece, out);
