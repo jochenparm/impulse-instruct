@@ -84,7 +84,7 @@ fn gestures(
         }
         let mut output = ctx.run_ui(input, |ui| {
             let owner = Owner::Allocation(owners[strip].clone());
-            if let Some(value) = edits.adjust(ui, current, owner, |ui, value| {
+            if let Some(value) = edits.adjust(ui, current, owner, None, 1., |ui, value| {
                 let r = match control {
                     Gain => kit::fader(ui, "gain", "Gain", value),
                     Pan => pan_slider(ui, value, "pan"),

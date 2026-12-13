@@ -33,6 +33,7 @@ struct Target {
     armed: Vec<(Destination, Option<Arc<crate::model::Clip>>)>,
     single: Option<TrackId>,
     arming: Arming,
+    automation: Option<crate::model::AutomationArm>,
     pass: Option<Arc<ScenePass>>,
     timeline: Option<Arc<TimelinePass>>,
     range: Option<(crate::model::LoopRegion, bool)>,
@@ -50,6 +51,7 @@ impl PartialEq for Target {
         }
         self.single == other.single
             && self.arming == other.arming
+            && self.automation == other.automation
             && same(self.pass.as_ref(), other.pass.as_ref())
             && same(self.timeline.as_ref(), other.timeline.as_ref())
             && self.range == other.range
@@ -94,6 +96,7 @@ impl Target {
             armed,
             single: perf.record,
             arming: perf.arming.clone(),
+            automation: perf.automation_arm,
             pass: perf.scene_pass.clone(),
             timeline: perf.timeline_pass.clone(),
             range: project.loop_region.map(|r| (r, project.loop_disabled)),
@@ -209,6 +212,27 @@ impl Bar {
             perf.scene_pass.is_some(),
             perf.timeline_pass.is_none(),
         );
+        let armed = perf.automation_arm.is_some();
+        let arm = kit::icon_button(
+            ui,
+            "transport.arm_automation",
+            "Arm automation",
+            Icon::Automation,
+            armed,
+        )
+        .on_hover_text("Write enabled Write, Touch and Latch lanes during Timeline playback");
+        if kit::clicked_on(&arm, (timeline.clone(), options)) && self.pending.is_none() {
+            self.submit(
+                handle,
+                view,
+                timeline.clone(),
+                Command::ArmAutomation {
+                    armed: !armed,
+                    punch_in: options.punch_in,
+                    punch_out: options.punch_out,
+                },
+            );
+        }
         // A click on an empty slot opens its assignment menu. Shift+F9 is
         // meaningful there, but other popups own their keyboard input.
         let in_slot = match selection.cursor {

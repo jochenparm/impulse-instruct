@@ -1,6 +1,8 @@
 //! Bottom mixer shared by Scenes and Timeline. A strip edits the object it showed on press.
 use super::kit::icon::Icon;
 use super::*;
+use crate::model::LaneTarget;
+use crate::ui::next::writing::Control as LaneControl;
 use crate::{
     conductor::BusMixEdit,
     engine::supervisor::{Level, ListenPoint},
@@ -50,11 +52,17 @@ impl Edits {
         ui: &mut Ui,
         current: f32,
         owner: Owner,
+        automation: Option<LaneControl<'_>>,
+        scale: f32,
         draw: impl FnOnce(&mut Ui, &mut f32) -> Response,
     ) -> Option<f32> {
         // Each control has its own persistent scope; the kit returns the real gesture widget.
         let key = ui.scope_id();
         let held = self.drag.as_ref().filter(|d| d.widget == key);
+        let current = automation
+            .as_ref()
+            .and_then(|a| a.value)
+            .map_or(current, |v| v as f32 / scale);
         let mut value = current;
         if let Some(held) = held {
             if held.owner != owner {
@@ -65,6 +73,9 @@ impl Edits {
             value = held.value;
         }
         let response = draw(ui, &mut value);
+        let recorded = automation
+            .as_ref()
+            .is_some_and(|a| a.gesture(&response, f64::from(value * scale)));
         let pointer_down = response.is_pointer_button_down_on();
         let finished = response.drag_stopped() || response.clicked() || response.changed();
         let button = held.map(|d| d.button).unwrap_or_else(|| {
@@ -100,14 +111,15 @@ impl Edits {
         }
         if let Some(held) = self.drag.as_mut().filter(|d| d.widget == key) {
             held.value = value;
-            if released && finished {
+            if released && finished && !recorded {
                 return (value != current).then_some(value);
             }
             return None;
         }
         // A complete click may arrive between frames, with no draft to finish.
         // An unmatched release by itself must never apply an abandoned gesture.
-        (!down && (!released || pressed) && response.changed() && value != current).then_some(value)
+        (!recorded && !down && (!released || pressed) && response.changed() && value != current)
+            .then_some(value)
     }
 }
 
@@ -391,6 +403,11 @@ impl Mixer<'_> {
                     } else {
                         0.
                     };
+                let top = if perf.writing.is_some() && has_buses {
+                    top + t::CAPTION + t::SPACE_SM
+                } else {
+                    top
+                };
                 let fixed = top + t::BUTTON_HEIGHT + t::SPACE_XL + t::SPACE_XS * 3.0;
                 let fader = (controls.height() - fixed)
                     .max(t::FADER_CAP_HEIGHT + t::SPACE_XXL + t::CAPTION + t::SPACE_SM);
@@ -418,6 +435,16 @@ impl Mixer<'_> {
                     );
                     named(row, &format!("{base}.input")).on_hover_text(source);
                 }
+                if let Channel::Track(tr) = channel
+                    && let Some(text) =
+                        super::super::writing::strip_label(&self.workspace.handle, self.view, tr)
+                {
+                    let row = first.add(
+                        egui::Label::new(RichText::new(text).size(t::CAPTION).color(t::METER_CLIP))
+                            .truncate(),
+                    );
+                    named(row, &format!("{base}.automation"));
+                }
                 match channel {
                     Channel::Track(tr) if has_buses => self.sends(&mut first, tr, accent),
                     Channel::Bus(b) => {
@@ -443,13 +470,24 @@ impl Mixer<'_> {
                     }
                     _ => {}
                 }
+                let lane = |target| match channel {
+                    Channel::Track(tr) => {
+                        LaneControl::new(&self.workspace.handle, self.view, tr, target)
+                    }
+                    _ => None,
+                };
                 let level_rect = section(ui, fader);
                 let mut gain_ui = child(ui, "gain", level_rect, level_rect);
                 let gain = gain_ui
                     .with_layout(Layout::top_down(Align::Center), |ui| {
-                        self.edits.adjust(ui, gain * 0.5, owner.clone(), |ui, v| {
-                            kit::channel_level(ui, &base, name, v, accent, level)
-                        })
+                        self.edits.adjust(
+                            ui,
+                            gain * 0.5,
+                            owner.clone(),
+                            lane(LaneTarget::Volume),
+                            2.,
+                            |ui, v| kit::channel_level(ui, &base, name, v, accent, level),
+                        )
                     })
                     .inner;
                 if let Some(gain) = gain {
@@ -483,10 +521,14 @@ impl Mixer<'_> {
                     Channel::Master => None,
                 };
                 if let Some(pan) = pan
-                    && let Some(pan) =
-                        self.edits.adjust(&mut pan_ui, pan, owner.clone(), |ui, v| {
-                            pan_slider(ui, v, &base)
-                        })
+                    && let Some(pan) = self.edits.adjust(
+                        &mut pan_ui,
+                        pan,
+                        owner.clone(),
+                        lane(LaneTarget::Pan),
+                        1.,
+                        |ui, v| pan_slider(ui, v, &base),
+                    )
                 {
                     match channel {
                         Channel::Track(tr) => {
@@ -648,7 +690,13 @@ impl Mixer<'_> {
             || Owner::FreeSend(slot.clone()),
             |s| Owner::Allocation(s.allocation.clone()),
         );
-        let value = self.edits.adjust(ui, current, owner, |ui, v| {
+        let lane = LaneControl::new(
+            &self.workspace.handle,
+            self.view,
+            tr,
+            LaneTarget::Send { bus: bus.id },
+        );
+        let value = self.edits.adjust(ui, current, owner, lane, 2., |ui, v| {
             kit::parameter_knob(
                 ui,
                 id,

@@ -251,7 +251,7 @@ fn target_id(t: LaneTarget) -> String {
     }
 }
 
-fn mode_name(mode: AutomationMode) -> &'static str {
+pub(in crate::ui::next) fn mode_name(mode: AutomationMode) -> &'static str {
     match mode {
         AutomationMode::Read => "Read",
         AutomationMode::Write => "Write",
@@ -518,7 +518,18 @@ impl Graph {
         let response = ui.interact(rect, ui.make_persistent_id(base), Sense::click_and_drag());
         probe::identify(&response, &format!("{base}.graph"));
         response.widget_info(|| WidgetInfo::labeled(Role::Label, true, "Timeline automation"));
-        let gesture = self.gesture(&response, line, frame, owner);
+        let track = owner.1.id;
+        let pass = frame
+            .view
+            .session
+            .perf
+            .writing
+            .as_ref()
+            .filter(|p| p.contains(track, line.target));
+        let gesture = pass
+            .is_none()
+            .then(|| self.gesture(&response, line, frame, owner))
+            .flatten();
         let focus = gesture.as_ref().and_then(|(_, i)| *i);
         let preview = gesture.map(|(points, _)| TimelineLane {
             points,
@@ -547,6 +558,52 @@ impl Graph {
                 rect.y_range(),
                 Stroke::new(HAIRLINE, TEXT),
             );
+        }
+        if let Some(pass) = pass {
+            let tick = super::super::transport::position(frame.handle, frame.view).1 as u64;
+            let writing = pass.holding(track, line.target, tick).is_some();
+            let status = if writing {
+                "Writing"
+            } else {
+                mode_name(line.mode)
+            };
+            ui.ctx()
+                .accesskit_node_builder(response.id, |node| node.set_value(status));
+            if let Some(region) = frame.project.loop_region
+                && let Some(arm) = frame.view.session.perf.automation_arm
+                && (arm.punch_in || arm.punch_out)
+            {
+                let mut band = rect;
+                if arm.punch_in {
+                    band.min.x = self.axis.x(f64::from(region.start));
+                }
+                if arm.punch_out {
+                    band.max.x = self.axis.x(f64::from(region.end));
+                }
+                if band.is_positive() {
+                    paint.rect_filled(band, RADIUS_MARKER, METER_CLIP.gamma_multiply(0.1));
+                }
+            }
+            self.paint(&paint, line, ink.gamma_multiply(0.38));
+            if let Some(ride) = pass.preview(track, line.target, tick.saturating_add(1)) {
+                self.paint(
+                    &paint,
+                    &ride,
+                    if ride.as_ref() == line {
+                        ink
+                    } else {
+                        METER_CLIP
+                    },
+                );
+            }
+            paint.text(
+                rect.left_top() + vec2(SPACE_SM, SPACE_XS),
+                Align2::LEFT_TOP,
+                status,
+                FontId::proportional(CAPTION),
+                if writing { METER_CLIP } else { TEXT },
+            );
+            return None;
         }
         self.paint(&paint, shown, ink);
         if frame.agent_preview

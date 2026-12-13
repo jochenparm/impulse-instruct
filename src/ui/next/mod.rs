@@ -30,6 +30,7 @@ pub mod tokens;
 mod top;
 mod track_drop;
 mod transport;
+mod writing;
 
 use super::{CONSOLE_POLL, PLAYING_FRAME, projects::Projects};
 use crate::{
@@ -267,6 +268,7 @@ impl eframe::App for Shell {
             );
             context::finish(root.ctx(), &mut self.workspace, &view, &mut self.notes);
             self.workspace.devices.finish(root, &self.workspace.handle);
+            writing::finish(root, &self.workspace.handle);
             if let Some((events, held)) = modal_input {
                 root.input_mut(|input| {
                     input.events = events;

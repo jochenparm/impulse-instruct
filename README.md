@@ -66,6 +66,19 @@ For clip automation, select **Automation** in the Clip editor, then choose an in
 
 Timeline automation follows absolute song ticks through gaps and loops. An enabled lane takes precedence over the same parameter's clip envelope. Disable it or launch a live clip or Scene on that track to hear the clip envelope again. **Back to Timeline** restores the track lanes.
 
+On the **Timeline**, press **A** to show or hide all automation lanes, or use the envelope button on a track header. Choose volume, pan, a send or an instrument or insert parameter. Click the line to add a point, drag to move it, Alt-drag a segment to bend it and right-click a point to remove it. Moving a clip leaves the lane in place.
+
+Choose a mode for each enabled lane, then select **Arm automation** beside the recording buttons and play the Timeline. You can leave every MIDI track disarmed. Use the loop brace and **Punch in** or **Punch out** to limit the part of the song you overwrite.
+
+| Mode | What happens when you move a control |
+|---|---|
+| Read | The lane plays until you adjust its control by hand. This switches the lane off. Turn it back on in the lane header. |
+| Write | Recording starts at playback or punch-in with the control's setting. Each move changes the value held until the next move. |
+| Touch | Recording starts when you move the control. Release it to return to the existing line. |
+| Latch | Recording starts on the first move and holds the last value after release. |
+
+A dot marks controls with automation. Watch the red line as you move a fader, pan slider, send or device knob. Stop playback or disarm automation to commit the whole pass. One Undo restores the previous lines across all tracks.
+
 To transpose notes or add an arpeggiator, select a track and choose a plugin marked **MIDI** under **Effects** in the Browser. You can also drag it onto the track or its device chain. Each block passes through the MIDI effects, the instrument and then the audio effects. A MIDI effect waits for an instrument on that track. Bypassing or reordering MIDI effects releases held notes.
 
 Open **Studio → Mixer routing** to add up to seven inserts to a track, bus or the master. MIDI and audio effects share the seven slots on a track. Buses and the master take audio effects only. Track sends feed buses after the fader by default. Choose **Pre** on a send to feed it before volume and pan. The mixer compensates for plugin latency across each path. Choose **Reload** on a crashed instrument’s card in **Devices** to restore its last sound.
@@ -234,6 +247,8 @@ Connect an MCP client using Streamable HTTP at `http://127.0.0.1:8765/mcp`. Edit
 Use `set_send_tap` with `{"track":0,"bus":2,"tap":"pre"}` to change an existing send. Choose `"post"` for the default. Changing the level with `set_send` preserves this choice.
 
 Use `set_timeline_automation` to replace one lane. For example, `{"track":0,"target":{"kind":"volume"},"points":[{"tick":0,"value":0},{"tick":3840,"value":1}]}` fades in over four quarter notes. The lane holds its first and last values beyond the points. Each point can set `curve` from −1 (slow start) through 0 (straight) to 1 (fast start).
+
+The musician can send `{"cmd":"arm_automation","armed":true,"punch_in":true,"punch_out":true}` to use the Timeline brace. During playback, send `{"cmd":"touch_automation","track":0,"target":{"kind":"volume"},"value":0.8}` to move the fader and omit `value` to release it. Set `armed` to false to finish writing while playback continues. Agents and MCP clients can edit other lanes with `set_timeline_automation`. They cannot record gestures or interrupt a pass.
 
 Volume and `{"kind":"send","bus":2}` use linear levels from 0 to 2. Pan ranges from −1 to 1. For a plugin use `{"kind":"parameter","id":7}` with values in plugin units. Add `"insert":4` inside the target for insert 4. Set `enabled` or `mode` (`read`, `write`, `latch` or `touch`) without points to keep the current line. An empty points array removes it.
 
