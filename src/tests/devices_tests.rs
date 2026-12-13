@@ -2,6 +2,7 @@
 //! holds, and the one step each gesture on it is.
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use km_ipc::wire::{Format, ParamInfo, PluginDesc};
 
@@ -9,7 +10,8 @@ use super::engine_tests::{
     DELAY, OCTAVE, PLAIN, SINE, delay_entry, octave_entry, plain_entry, sine_entry,
 };
 use crate::agent::profile::{Entry as Wanted, Group, Profile};
-use crate::command::{At, Author, Command, Session, Transaction, apply_tx};
+use crate::command::{At, Author, Command, Created, Session, Transaction, apply_tx};
+use crate::conductor;
 use crate::engine::registry::{Entry, Registry};
 use crate::model::{InsertId, MAX_INSERTS, ModTarget, Modulator, StripRef, TrackId};
 use crate::ui::next::devices::{self, Device, Gesture, Place};
@@ -17,6 +19,7 @@ use crate::ui::next::devices::{self, Device, Gesture, Place};
 const OTHER: &str = "clap:test.other";
 const TRACK: TrackId = TrackId(0);
 const STRIP: StripRef = StripRef::Track { track: TRACK };
+const WAIT: Duration = Duration::from_secs(2);
 
 fn registry() -> Registry {
     let path = PathBuf::from("test.clap");
@@ -171,6 +174,166 @@ fn a_chain_lists_the_instrument_then_the_inserts_with_their_modulators() {
     let without = Registry::with(vec![sine_entry(PathBuf::from("test.clap"))]);
     let missing = &devices::chain(project, STRIP, &without)[1];
     assert_eq!((missing.name.as_str(), missing.installed), (DELAY, false));
+}
+
+#[test]
+fn a_gap_drop_creates_the_track_and_its_device_in_one_step() {
+    let registry = registry();
+    for (gap, plugin) in [(0, SINE), (1, DELAY), (2, OCTAVE)] {
+        let session = applied(
+            Session::default(),
+            ["Bass", "Lead"]
+                .map(|name| Command::AddTrack {
+                    name: name.into(),
+                    role: None,
+                })
+                .into(),
+        );
+        let (h, _ports, _) = conductor::spawn_with_registry(session, registry.clone());
+        let frame = h.view();
+        if gap == 1 {
+            // Renaming a neighbor replaces the track Arc, but keeps its allocation.
+            h.submit(Transaction {
+                author: Author::Api,
+                label: "Rename Bass".into(),
+                at: At::Now,
+                cmds: vec![Command::RenameTrack {
+                    track: frame.session.project.tracks[0].id,
+                    name: "Sub".into(),
+                }],
+            })
+            .recv_timeout(WAIT)
+            .unwrap()
+            .unwrap();
+        }
+        let before = h.view();
+        let tracks = before.session.project.tracks.clone();
+        let done = devices::drop_between_tracks(
+            &h,
+            frame.epoch(),
+            &frame.session.project,
+            &registry,
+            gap,
+            plugin,
+        )
+        .unwrap()
+        .recv_timeout(WAIT)
+        .unwrap()
+        .unwrap();
+        let after = h.view();
+        assert_eq!(after.history_cursor, before.history_cursor + 1);
+        let made = &after.session.project.tracks[gap];
+        assert_eq!(done.created.first(), Some(&Created::Track(made.id)));
+        assert_eq!(made.name, registry.get(plugin).unwrap().desc.name);
+        if plugin == SINE {
+            assert_eq!(made.instrument.as_ref().unwrap().plugin, SINE);
+            assert!(made.inserts.is_empty());
+        } else {
+            assert!(made.instrument.is_none());
+            assert_eq!(made.inserts.len(), 1);
+            assert_eq!(made.inserts[0].plugin, plugin);
+            assert_eq!(made.inserts[0].midi_effect, plugin == OCTAVE);
+        }
+        let mut unchanged = after.session.project.tracks.clone();
+        unchanged.remove(gap);
+        assert_eq!(unchanged, tracks);
+        assert!(h.undo().recv_timeout(WAIT).unwrap().is_some());
+        assert_eq!(h.view().session.project.tracks, tracks);
+        assert!(h.redo().recv_timeout(WAIT).unwrap().is_some());
+        assert_eq!(
+            h.view().session.project.tracks,
+            after.session.project.tracks
+        );
+    }
+}
+
+#[test]
+fn a_gap_drop_refuses_a_replaced_neighbor_and_a_reopened_frame() {
+    let registry = registry();
+    let (h, _ports, _) = conductor::spawn(Session::default(), Box::new(|_| true));
+    let add = || {
+        h.submit(Transaction {
+            author: Author::Api,
+            label: "Lead".into(),
+            at: At::Now,
+            cmds: vec![Command::AddTrack {
+                name: "Lead".into(),
+                role: None,
+            }],
+        })
+        .recv_timeout(WAIT)
+        .unwrap()
+        .unwrap()
+    };
+    add();
+    let frame = h.view();
+    let drop = |gap| {
+        devices::drop_between_tracks(
+            &h,
+            frame.epoch(),
+            &frame.session.project,
+            &registry,
+            gap,
+            SINE,
+        )
+        .unwrap()
+        .recv_timeout(WAIT)
+        .unwrap()
+    };
+    assert!(h.undo().recv_timeout(WAIT).unwrap().is_some());
+    add();
+    let replacement = h.view();
+    assert_eq!(
+        replacement.session.project.tracks,
+        frame.session.project.tracks
+    );
+    assert_eq!(
+        replacement.session.project.next_id,
+        frame.session.project.next_id
+    );
+    assert!(drop(0).is_err());
+    assert!(drop(1).is_err());
+    assert_eq!(
+        h.view().session.project.rev,
+        replacement.session.project.rev
+    );
+    h.open(frame.session.clone(), vec![], Author::Api, "Reopen")
+        .recv_timeout(WAIT)
+        .unwrap();
+    assert!(drop(0).is_err());
+    assert_eq!(h.view().session.project.tracks.len(), 1);
+}
+
+#[test]
+fn a_refused_gap_drop_cannot_leave_an_empty_track() {
+    let registry = registry();
+    let (h, _ports, _) = conductor::spawn(Session::default(), Box::new(|_| false));
+    let frame = h.view();
+    let drop = |gap, plugin: &str| {
+        devices::drop_between_tracks(
+            &h,
+            frame.epoch(),
+            &frame.session.project,
+            &registry,
+            gap,
+            plugin,
+        )
+    };
+    assert!(drop(1, SINE).is_none());
+    assert!(drop(0, "missing").is_none());
+    for plugin in [SINE, DELAY, OCTAVE] {
+        assert!(
+            drop(0, plugin)
+                .unwrap()
+                .recv_timeout(WAIT)
+                .unwrap()
+                .is_err()
+        );
+        let current = h.view();
+        assert!(current.session.project.tracks.is_empty());
+        assert_eq!(current.session.project.rev, frame.session.project.rev);
+        assert_eq!(current.history_cursor, frame.history_cursor);
+    }
 }
 
 #[test]

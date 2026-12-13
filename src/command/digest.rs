@@ -76,6 +76,9 @@ pub fn describe(cmd: &Command, project: &Project) -> String {
     };
     match cmd {
         Command::AddTrack { name, .. } => format!("added track \"{name}\""),
+        Command::InsertTrack { name, before, .. } => {
+            format!("added track \"{name}\" before {}", track_name(*before))
+        }
         Command::RemoveTrack { track } => format!("removed {}", track_name(*track)),
         Command::RenameTrack { track, name } => {
             format!("renamed {} to \"{name}\"", track_name(*track))

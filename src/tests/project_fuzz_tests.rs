@@ -138,7 +138,8 @@ fn command(rng: &mut Rng, project: &Project) -> Value {
     let note_id = 1 + rng.next(4);
     let some = maybe(rng, json!([note_id]));
     match rng.next(86) {
-        0 | 1 => json!({ "cmd": "add_track", "name": "T", "role": "bass" }),
+        0 => json!({ "cmd": "add_track", "name": "T", "role": "bass" }),
+        1 => json!({ "cmd": "insert_track", "before": track, "name": "Lead" }),
         2 => json!({ "cmd": "remove_track", "track": track }),
         3..=5 => json!({ "cmd": "add_clip", "track": track, "bars": 1 + rng.next(3),
                           "notes": notes(rng), "launch": rng.next(2) == 0 }),

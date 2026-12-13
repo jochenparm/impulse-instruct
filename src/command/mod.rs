@@ -132,6 +132,12 @@ pub enum Command {
         name: String,
         role: Option<Role>,
     },
+    /// Add an empty track immediately before an existing track.
+    InsertTrack {
+        before: TrackId,
+        name: String,
+        role: Option<Role>,
+    },
     RemoveTrack {
         track: TrackId,
     },
@@ -949,14 +955,23 @@ pub fn apply(
     } = session;
     let mut created = None;
     match cmd {
-        Command::AddTrack { name, role } => {
+        Command::AddTrack { name, role } | Command::InsertTrack { name, role, .. } => {
+            let at = if let Command::InsertTrack { before, .. } = cmd {
+                project
+                    .tracks
+                    .iter()
+                    .position(|t| t.id == *before)
+                    .ok_or(Refusal::NoTrack(*before))?
+            } else {
+                project.tracks.len()
+            };
             let id = TrackId(project.next_id);
             project.next_id += 1;
             let track = Track {
                 color: TrackColors::of(&project.tracks).take(),
                 ..Track::new(id, name.clone(), role.unwrap_or_default())
             };
-            project.tracks.push(Arc::new(track));
+            project.tracks.insert(at, Arc::new(track));
             created = Some(Created::Track(id));
         }
         Command::RemoveTrack { track } => {

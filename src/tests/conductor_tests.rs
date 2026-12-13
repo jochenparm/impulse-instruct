@@ -1357,6 +1357,50 @@ fn publish_level(h: &Handle, track: TrackId, plugin: &str) {
 }
 
 #[test]
+fn inserting_before_another_new_track_keeps_each_creation_identity_on_replay() {
+    use std::sync::Arc;
+    let before = Session::default();
+    let commands = tx(
+        Author::User,
+        At::Now,
+        vec![
+            Command::AddTrack {
+                name: "Lead".into(),
+                role: None,
+            },
+            Command::InsertTrack {
+                name: "Bass".into(),
+                before: TrackId(0),
+                role: None,
+            },
+        ],
+    );
+    let prepared = crate::command::apply_tx(before.clone(), &commands, 0).unwrap();
+    assert_eq!(
+        prepared.created,
+        [Created::Track(TrackId(0)), Created::Track(TrackId(1))]
+    );
+    let project = &prepared.session.project;
+    assert_eq!(project.tracks[0].name, "Bass");
+    let mut created: Vec<_> = [TrackId(0), TrackId(1)]
+        .map(|id| project.track(id).unwrap().allocation.clone())
+        .into();
+    let replayed = crate::conductor::replay_onto(
+        &before,
+        [&before.project, project],
+        &prepared.created,
+        &commands,
+        0,
+        &mut created,
+    )
+    .unwrap();
+    for (a, b) in replayed.project.tracks.iter().zip(&project.tracks) {
+        assert_eq!(a.id, b.id);
+        assert!(Arc::ptr_eq(&a.allocation, &b.allocation));
+    }
+}
+
+#[test]
 fn a_new_bus_keeps_its_gesture_identity_on_both_sides_of_a_pending_bar() {
     let mut session = Session::default();
     session.perf.playing = true;
