@@ -215,10 +215,21 @@ fn meter_at(
 }
 
 pub fn meter(ui: &mut Ui, id: &str, name: &str, direction: Direction, level: f32) -> Response {
+    meter_with_length(ui, id, name, direction, level, tokens::METER_LENGTH)
+}
+
+pub fn meter_with_length(
+    ui: &mut Ui,
+    id: &str,
+    name: &str,
+    direction: Direction,
+    level: f32,
+    length: f32,
+) -> Response {
     let size = if matches!(direction, Direction::LeftToRight | Direction::RightToLeft) {
-        vec2(tokens::METER_LENGTH, tokens::METER_THICKNESS)
+        vec2(length, tokens::METER_THICKNESS)
     } else {
-        vec2(tokens::METER_THICKNESS, tokens::METER_LENGTH)
+        vec2(tokens::METER_THICKNESS, length)
     };
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
     meter_at(ui, id, name, rect, direction, level, [0.68, 0.86])

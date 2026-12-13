@@ -1,8 +1,8 @@
 //! The band rail: agents, their tracks and the section they are preparing.
 mod hiring;
-mod history;
+pub(super) mod history;
 mod producer;
-mod session;
+pub(super) mod session;
 
 use egui::{Color32, Frame, RichText, ScrollArea, Sense, Ui, pos2};
 
@@ -57,6 +57,28 @@ impl Band {
         agent: &agent::Handle,
         view: &conductor::View,
     ) {
+        self.rail(ui, handle, agent, view, None);
+    }
+
+    pub(super) fn on_stage(
+        &mut self,
+        ui: &mut Ui,
+        handle: &conductor::Handle,
+        agent: &agent::Handle,
+        view: &conductor::View,
+        pinned: &mut bool,
+    ) {
+        self.rail(ui, handle, agent, view, Some(pinned));
+    }
+
+    fn rail(
+        &mut self,
+        ui: &mut Ui,
+        handle: &conductor::Handle,
+        agent: &agent::Handle,
+        view: &conductor::View,
+        stage: Option<&mut bool>,
+    ) {
         self.hiring.poll();
         let project = &view.session.project;
         let players = jam::band(project);
@@ -72,26 +94,35 @@ impl Band {
                     )
                 })
                 .collect();
-            let jam = session::JamCard {
-                running: s.jam,
-                generation: s.jam_generation,
-                heat: s.heat,
-                sections: s.sections.clone(),
-            };
+            let jam = session::JamCard::from(s);
             (members, jam)
         });
-        egui::Panel::bottom("band.session")
-            .frame(Frame::NONE)
-            .show_separator_line(false)
-            .show(ui, |ui| {
-                session::show(ui, handle, agent, view, &jam);
-            });
+        if stage.is_none() {
+            egui::Panel::bottom("band.session")
+                .frame(Frame::NONE)
+                .show_separator_line(false)
+                .show(ui, |ui| {
+                    session::show(ui, handle, agent, view, &jam);
+                });
+        }
         ScrollArea::vertical()
             .id_salt("band.rail")
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new("Band").size(tokens::HEADING).strong());
+                    if !jam.running
+                        && let Some(pinned) = stage
+                        && kit::icon_action(
+                            ui,
+                            "stage.band.fold",
+                            "Fold band",
+                            kit::icon::Icon::BandPanel,
+                        )
+                        .clicked()
+                    {
+                        *pinned = false;
+                    }
                     let count = members.len();
                     ui.weak(if count == 1 {
                         "1 agent".into()
@@ -177,7 +208,14 @@ impl Band {
                                 }
                             }
                             if let Some(text) = last {
-                                line(ui, &format!("{prefix}.line"), RichText::new(text).italics());
+                                Frame::new()
+                                    .fill(tokens::PANEL)
+                                    .corner_radius(tokens::RADIUS_INNER)
+                                    .inner_margin(tokens::SPACE_SM as i8)
+                                    .show(ui, |ui| {
+                                        ui.set_min_width(ui.available_width());
+                                        line(ui, &format!("{prefix}.line"), text);
+                                    });
                             }
                             history::show(ui, handle, view, name);
                             if name == PRODUCER {

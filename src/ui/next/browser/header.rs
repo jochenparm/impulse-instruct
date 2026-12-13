@@ -187,7 +187,11 @@ impl Browser {
                     .on_hover_text("Fold library (Ctrl+Alt+B)");
                 probe::identify(&fold, "browser.fold");
                 if fold.clicked() {
-                    state.browser = false;
+                    if state.view == View::Stage {
+                        state.stage.browser = false;
+                    } else {
+                        state.browser = false;
+                    }
                 }
                 let narrow = ui.available_width() < tokens::LIBRARY_MENU_WIDTH;
                 let label = if narrow {

@@ -10,11 +10,22 @@ use crate::{
     ui::probe,
 };
 
-pub(super) struct JamCard {
-    pub(super) running: bool,
-    pub(super) generation: u64,
-    pub(super) heat: f32,
-    pub(super) sections: Option<Sections>,
+pub(in crate::ui::next) struct JamCard {
+    pub(in crate::ui::next) running: bool,
+    pub(in crate::ui::next) generation: u64,
+    pub(in crate::ui::next) heat: f32,
+    pub(in crate::ui::next) sections: Option<Sections>,
+}
+
+impl From<&agent::Status> for JamCard {
+    fn from(s: &agent::Status) -> Self {
+        Self {
+            running: s.jam,
+            generation: s.jam_generation,
+            heat: s.heat,
+            sections: s.sections.clone(),
+        }
+    }
 }
 
 pub(super) fn show(
@@ -126,45 +137,102 @@ pub(super) fn show(
                 RichText::new(format!("{percent:.0} %")).monospace().small(),
             );
         });
-        let section = sections.filter(|s| running && s.can_adjust);
-        let held = sections.is_some_and(|s| s.held);
-        // Extend and Hold act on the section shown when pressed, or not at all.
-        let shown = section.map(|s| (view.epoch(), generation, s.start_bar, s.current, held));
-        ui.horizontal_wrapped(|ui| {
-            let extend = ui
-                .add_enabled_ui(section.is_some() && !held, |ui| {
-                    kit::button(ui, "band.jam.extend", "Extend 4 bars")
-                })
-                .inner;
-            if kit::clicked_on(&extend, shown)
-                && let Some(s) = section
-            {
-                agent.adjust_section_when(
-                    view.epoch(),
-                    generation,
-                    s.start_bar,
-                    Adjustment::Extend,
-                );
-            }
-            let action = if held { "Release hold" } else { "Hold section" };
-            super::wrap_action(ui, action);
-            let hold = ui
-                .add_enabled_ui(section.is_some(), |ui| {
-                    kit::pill(ui, "band.jam.hold", action, held)
-                })
-                .inner;
-            if kit::clicked_on(&hold, shown)
-                && let Some(s) = section
-            {
-                agent.adjust_section_when(
-                    view.epoch(),
-                    generation,
-                    s.start_bar,
-                    Adjustment::Hold(!held),
-                );
-            }
-        });
+        ui.horizontal_wrapped(|ui| adjustments(ui, agent, view, jam, None));
     });
+}
+
+/// Both the pinned Jam card and the performance controls bind actions to
+/// the exact section and generation that were visible when pressed.
+pub(in crate::ui::next) fn adjustments(
+    ui: &mut Ui,
+    agent: &agent::Handle,
+    view: &conductor::View,
+    jam: &JamCard,
+    stage: Option<&str>,
+) {
+    let section = jam
+        .sections
+        .as_ref()
+        .filter(|s| jam.running && s.can_adjust);
+    let held = section.is_some_and(|s| s.held);
+    let shown = section.map(|s| (view.epoch(), jam.generation, s.start_bar, s.current, held));
+    let extend = ui
+        .add_enabled_ui(section.is_some() && !held, |ui| {
+            if stage.is_some() {
+                action(
+                    ui,
+                    "stage.jam.extend",
+                    "Extend 4 bars",
+                    kit::icon::Icon::Extend,
+                    None,
+                )
+            } else {
+                kit::button(ui, "band.jam.extend", "Extend 4 bars")
+            }
+        })
+        .inner;
+    if kit::clicked_on(&extend, shown)
+        && let Some(s) = section
+    {
+        agent.adjust_section_when(
+            view.epoch(),
+            jam.generation,
+            s.start_bar,
+            Adjustment::Extend,
+        );
+    }
+    let label = if held { "Release hold" } else { "Hold section" };
+    if stage.is_none() {
+        super::wrap_action(ui, label);
+    }
+    let hold = ui
+        .add_enabled_ui(section.is_some(), |ui| {
+            if let Some(name) = stage {
+                let text = if held || name.is_empty() {
+                    label.into()
+                } else {
+                    format!("Hold {name}")
+                };
+                action(
+                    ui,
+                    "stage.jam.hold",
+                    &text,
+                    kit::icon::Icon::Hold,
+                    Some(held),
+                )
+            } else {
+                kit::pill(ui, "band.jam.hold", label, held)
+            }
+        })
+        .inner;
+    if kit::clicked_on(&hold, shown)
+        && let Some(s) = section
+    {
+        agent.adjust_section_when(
+            view.epoch(),
+            jam.generation,
+            s.start_bar,
+            Adjustment::Hold(!held),
+        );
+    }
+}
+
+fn action(
+    ui: &mut Ui,
+    id: &str,
+    name: &str,
+    icon: kit::icon::Icon,
+    selected: Option<bool>,
+) -> egui::Response {
+    ui.allocate_ui_with_layout(
+        egui::vec2(tokens::STAGE_ACTION_WIDTH, tokens::STAGE_ACTION_ROW),
+        egui::Layout::top_down(egui::Align::Center),
+        |ui| {
+            ui.spacing_mut().item_spacing.y = tokens::SPACE_XS;
+            kit::stage_action(ui, id, name, icon, selected)
+        },
+    )
+    .inner
 }
 
 #[cfg(test)]

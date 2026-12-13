@@ -25,16 +25,26 @@ pub(super) fn show(
     let folded_width = tokens::BUTTON_HEIGHT + folded_frame.total_margin().sum().x;
     workspace.browser.poll(&workspace.engine);
     let active = state.view;
-    let full_stage = active == View::Stage;
-    if !full_stage
-        && workspace
-            .browser
-            .search_requested(root, state.browser, projects.has_dialog())
-    {
-        state.browser = true;
+    let on_stage = active == View::Stage;
+    let library = if on_stage {
+        &mut state.stage.browser
+    } else {
+        &mut state.browser
+    };
+    if workspace.browser.search_requested(
+        root,
+        *library && !(on_stage && state.stage.focus),
+        projects.has_dialog(),
+    ) {
+        if on_stage {
+            state.stage.focus = false;
+        }
+        *library = true;
     }
-    if state.browser && !full_stage {
-        let response = Panel::left("browser")
+    let focus = on_stage && state.stage.focus;
+    if *library && !focus {
+        let panel = if on_stage { "stage.library" } else { "browser" };
+        let response = Panel::left(panel)
             .default_size(state.browser_width)
             .size_range(fitted(BROWSER_WIDTH, side_limit))
             .frame(style::panel())
@@ -42,14 +52,16 @@ pub(super) fn show(
                 ui.set_min_width(ui.available_width());
                 browser::show(ui, workspace, state, projects, frame_view);
             });
-        state.browser_width = response.response.rect.width();
-        identify_splitter(root, "browser", "Resize browser", "panel.browser.resize");
-    } else if !full_stage {
+        if !on_stage {
+            state.browser_width = response.response.rect.width();
+        }
+        identify_splitter(root, panel, "Resize browser", "panel.browser.resize");
+    } else if !focus {
         Panel::left("browser.folded")
             .exact_size(folded_width)
             .frame(folded_frame)
             .show(root, |ui| {
-                state.browser |= workspace.browser.folded(ui);
+                *library |= workspace.browser.folded(ui);
             });
     }
 
@@ -60,17 +72,35 @@ pub(super) fn show(
         folded_width
     };
     let hover_area = region.with_min_x(region.right() - hover_width);
-    let hovering = !full_stage
+    let hovering = !on_stage
         && root
             .ctx()
             .pointer_hover_pos()
             .is_some_and(|p| hover_area.contains(p));
     // Keep ownership while a temporary rail's splitter is being dragged or its menu is open.
     workspace.band.hovering = hovering
-        || (!full_stage
+        || (!on_stage
             && workspace.band.hovering
             && (egui::Popup::is_any_open(root.ctx()) || root.input(|i| i.pointer.primary_down())));
-    if !full_stage && (state.band || workspace.band.hovering || workspace.agent.status(|s| s.jam)) {
+    let jamming = workspace.agent.status(|s| s.jam);
+    // At the minimum width Stage has space for one expanded rail and the
+    // performance controls. Opening the other rail swaps the two.
+    let room_for_band = !state.stage.browser || region.width() >= tokens::STAGE_HERO_MIN;
+    if on_stage && !focus && room_for_band && (state.stage.band || jamming) {
+        Panel::right("stage.band")
+            .exact_size(tokens::BAND_WIDTH.min(side_limit))
+            .frame(style::panel())
+            .show(root, |ui| {
+                ui.set_min_width(ui.available_width());
+                workspace.band.on_stage(
+                    ui,
+                    &workspace.handle,
+                    &workspace.agent,
+                    frame_view,
+                    &mut state.stage.band,
+                );
+            });
+    } else if !on_stage && (state.band || workspace.band.hovering || jamming) {
         let response = Panel::right("band")
             .default_size(state.band_width)
             .size_range(fitted(BAND_WIDTH, side_limit))
@@ -83,12 +113,22 @@ pub(super) fn show(
             });
         state.band_width = response.response.rect.width();
         identify_splitter(root, "band", "Resize band rail", "panel.band.resize");
-    } else if !full_stage {
+    } else if !focus {
         Panel::right("band.folded")
             .exact_size(folded_width)
             .frame(folded_frame)
             .show(root, |ui| {
-                state.band |= super::band::Band::folded(ui, &workspace.agent, frame_view);
+                let open = super::band::Band::folded(ui, &workspace.agent, frame_view);
+                if on_stage {
+                    if open {
+                        state.stage.band = true;
+                        if !room_for_band {
+                            state.stage.browser = false;
+                        }
+                    }
+                } else {
+                    state.band |= open;
+                }
             });
     }
 
@@ -147,6 +187,28 @@ pub(super) fn show(
                 if kit::pill(ui, id, label, active == view).clicked() {
                     state.view = view;
                 }
+            }
+            if on_stage {
+                let width = ui.available_size_before_wrap().x;
+                if width < tokens::BUTTON_HEIGHT {
+                    ui.end_row();
+                }
+                ui.allocate_ui_with_layout(
+                    egui::vec2(ui.available_size_before_wrap().x, tokens::BUTTON_HEIGHT),
+                    egui::Layout::right_to_left(egui::Align::Center),
+                    |ui| {
+                        use kit::icon::Icon;
+                        let (name, icon) = if focus {
+                            ("Show Stage rails", Icon::Restore)
+                        } else {
+                            ("Focus Stage", Icon::FullScreen)
+                        };
+                        let action = kit::icon_button(ui, "stage.focus", name, icon, focus);
+                        if kit::clicked_on(&action, focus) {
+                            state.stage.focus = !focus;
+                        }
+                    },
+                );
             }
         });
         ui.separator();

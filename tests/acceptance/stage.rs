@@ -30,6 +30,7 @@ fn ci_next_stage_room() {
         script: Some(json!({
             "producer": [{"calls":[["plan_section",{"scene":2,"briefs":[{"player":"Keys","task":"Write suspended chords."}]}]]},
                          {"text":"Drop is next."}],
+            "player": vec![json!({"text":"Listening before I write."}); 12],
         })),
         ..Opts::default()
     });
@@ -209,6 +210,23 @@ fn ci_next_stage_room() {
     for p in ["browser", "band", "detail"] {
         assert!(tree.by_id(&format!("panel.{p}.resize")).is_none());
     }
+    // The temporary rail shows the players. Only Stage owns the jam controls.
+    assert!(tree.by_id("band.agent.Drummer.name").is_some());
+    assert!(tree.by_id("band.jam.hold").is_none());
+    let extended = bar.parse::<u32>().unwrap() + 4;
+    let expected = format!("Lands at bar {extended}");
+    let owed = format!("Due by bar {extended}");
+    app.click(&app.by_id("stage.jam.extend"));
+    app.until(
+        "Stage extends both the ready and the owed part by four bars",
+        5.0,
+        |a| {
+            let t = a.tree();
+            (t.by_id("stage.agent.Drummer.landing")?.name()? == expected
+                && t.by_id("stage.agent.Keys.landing")?.name()? == owed)
+                .then_some(())
+        },
+    );
     let before = app.by_id("stage.position").name().unwrap().to_owned();
     app.until("the Stage clock advances", 5.0, |a| {
         (a.tree().by_id("stage.position")?.name()? != before).then_some(())
@@ -225,6 +243,86 @@ fn ci_next_stage_room() {
             .then_some(())
     });
     app.shot("stage-warm");
+    app.resize(800, 500);
+    let hold = app.until("Stage controls fit at the minimum size", 5.0, |a| {
+        let t = a.tree();
+        let footer = t.by_id("stage.jam")?.bounds?[1];
+        for id in [
+            "stage.current",
+            "stage.next",
+            "stage.position",
+            "stage.tempo",
+            "stage.progress",
+            "stage.countdown",
+        ] {
+            let bounds = t.by_id(id)?.bounds?;
+            if !a.client_contains(bounds, t.pixels_per_point) || bounds[3] > footer {
+                return None;
+            }
+        }
+        for id in [
+            "stage.focus",
+            "stage.jam",
+            "stage.jam.extend",
+            "stage.jam.hold",
+            "stage.heat",
+            "stage.heat.value",
+            "stage.performer",
+        ] {
+            if !a.client_contains(t.by_id(id)?.bounds?, t.pixels_per_point) {
+                return None;
+            }
+        }
+        let hold = t.by_id("stage.jam.hold")?;
+        (!hold.disabled && hold.toggled == Some(false)).then(|| hold.clone())
+    });
+    app.shot("stage-minimum");
+    app.click(&hold);
+    let focus = app.until("Stage holds this section and disables Extend", 5.0, |a| {
+        let t = a.tree();
+        let focus = t.by_id("stage.focus")?;
+        (t.by_id("stage.jam.hold")?.toggled == Some(true)
+            && t.by_id("stage.jam.extend")?.disabled
+            && t.by_id("stage.countdown")?.name()? == "Section held")
+            .then(|| focus.clone())
+    });
+    app.click(&focus);
+    let focus = app.until(
+        "focused Stage keeps controls and hides both rails",
+        5.0,
+        |a| {
+            let t = a.tree();
+            let focus = t.by_id("stage.focus")?;
+            (focus.toggled == Some(true)
+                && t.by_id("browser.folded.search").is_none()
+                && t.by_id("band.agent.Drummer.name").is_none()
+                && t.by_id("stage.jam.hold")?.toggled == Some(true))
+            .then(|| focus.clone())
+        },
+    );
+    app.click(&focus);
+    let release = app.until(
+        "the temporary rails and Release hold return together",
+        5.0,
+        |a| {
+            let t = a.tree();
+            let release = t.by_id("stage.jam.hold")?;
+            (t.by_id("stage.focus")?.toggled == Some(false)
+                && t.by_id("browser.folded.search").is_some()
+                && t.by_id("band.agent.Drummer.name").is_some()
+                && release.toggled == Some(true))
+            .then(|| release.clone())
+        },
+    );
+    app.click(&release);
+    app.until("Stage resumes the extended section", 5.0, |a| {
+        let t = a.tree();
+        (t.by_id("stage.jam.hold")?.toggled == Some(false)
+            && t.by_id("stage.agent.Drummer.landing")?.name()? == expected)
+            .then_some(())
+    });
+    app.resize(1600, 920);
+    app.shot("stage-controls");
     app.click(&app.by_id("view.scenes"));
     // The bottom panel remeasures the expanded Jam card when the band rail
     // returns. Its first frame can place Hold below the visible rail.
