@@ -668,13 +668,8 @@ pub(super) fn draw(
         egui::Popup::menu(&r).show(|ui| {
             // A single click both selects an empty slot and opens its assignment
             // menu. While that menu owns the keyboard the shell ignores shortcuts.
-            use kit::shortcuts::{Action, Create};
-            let add = Action::Create(Create::Clip).entry();
-            if selected
-                && add
-                    .key
-                    .is_some_and(|key| ui.input_mut(|i| i.consume_shortcut(&key)))
-            {
+            use kit::shortcuts::{self, Action, Create};
+            if selected && shortcuts::consume(ui.ctx(), Action::Create(Create::Clip)) {
                 frame.create_clip(track, create::Destination::Slot(scene.id), None);
                 ui.close();
             } else {

@@ -179,11 +179,20 @@ fn ci_create_menu_and_keys() {
     });
     app.key("ctrl+i");
     let slot = "scenes.cell.3.1.select";
+    let add = "scene.3.track.1.clip.add";
     click(slot);
-    app.until("the selected empty slot", 5.0, |a| {
-        (a.tree().by_id(slot)?.toggled == Some(true)).then_some(())
-    });
+    app.until(
+        "the selected empty slot and its assignment menu",
+        5.0,
+        |a| {
+            let t = a.tree();
+            (t.by_id(slot)?.toggled == Some(true) && !t.by_id(add)?.disabled).then_some(())
+        },
+    );
     let before = project(&app);
+    app.key("ctrl+alt+shift+m");
+    assert!(app.tree().by_id(add).is_some(), "extra Alt closed the menu");
+    assert_eq!(project(&app), before, "extra Alt changed the slot");
     app.key("ctrl+shift+m");
     let after = verify(&app, &before, 1, slot, 3840);
     assert_eq!(after["scenes"][0]["clips"], json!({"1":4}));
