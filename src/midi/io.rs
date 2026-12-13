@@ -407,7 +407,15 @@ impl Routing {
 
     /// Identify the endpoint on the MIDI thread, before the next scan.
     fn observe(&mut self, tap: Tap, flow: Flow) {
-        let press = self.observe_note(&tap, &flow);
+        let addr = Addr {
+            client: tap.client,
+            port: tap.port,
+        };
+        self.observe_on(tap, flow, addr);
+    }
+
+    fn observe_on(&mut self, tap: Tap, flow: Flow, endpoint: Addr) {
+        let press = self.observe_note(&tap, &flow, endpoint);
         let mut named = tap.named(&self.names);
         named.press = press;
         named.flow = flow;
@@ -415,7 +423,7 @@ impl Routing {
     }
 
     fn tap(&mut self, at: Instant, dir: Dir, addr: Addr, msg: Msg) {
-        self.tap_with_flow(at, dir, addr, msg, Flow::Direct);
+        self.observe(self.midi_tap(at, dir, addr, msg), Flow::Direct);
     }
 
     /// Direct incoming notes to the current project and armed track.

@@ -286,6 +286,80 @@ fn monitor_rules(app: &App, keyboard: &Keyboard, dest: alsa::seq::Addr, track: u
 }
 
 #[test]
+#[ignore = "virtual MIDI ports on a private display"]
+fn local_next_virtual_note_releases() {
+    let keyboard = Keyboard::open();
+    let app = App::start(Opts {
+        private_midi: true,
+        midi_input: Some(keyboard.addr),
+        ..Opts::default()
+    });
+    let tracks = crate::producer::submit(
+        &app,
+        json!([
+            {"cmd":"add_track","name":"One"},{"cmd":"add_track","name":"Two"}
+        ]),
+    );
+    let route = |i: usize, name: &str| json!({"cmd":"add_route","from":{"kind":"virtual","name":name},"to":{"kind":"track","track":tracks[i]["track"]}});
+    crate::producer::submit(&app, json!([route(0, "A"), route(1, "B")]));
+    app.click(&app.by_id("view.studio"));
+    let port = |name: &str| {
+        app.until("virtual input ready", 5., |app| {
+            let status = app.get("/api/midi/routes").1;
+            let port = status["virtual_ports"]
+                .as_array()?
+                .iter()
+                .find(|p| p["name"] == name)?;
+            Some(alsa::seq::Addr {
+                client: status["client"].as_i64()? as i32,
+                port: port["port"].as_i64()? as i32,
+            })
+        })
+    };
+    let (a, b) = (port("A"), port("B"));
+    let release = |p: alsa::seq::Addr| format!("monitor.release.in.{}.{}.0.60", p.client, p.port);
+    keyboard.key_to(a, 60, true);
+    keyboard.key_to(b, 60, true);
+    let first = app.by_id(&release(a));
+    app.by_id(&release(b));
+    app.click(&first);
+    app.until("release A without releasing B", 5., |app| {
+        let tree = app.tree();
+        (tree.by_id(&release(a)).is_none() && tree.by_id(&release(b)).is_some()).then_some(())
+    });
+    keyboard.key_to(a, 60, false);
+    app.until(
+        "the log keeps the sender of both virtual inputs",
+        5.,
+        |app| {
+            let events = app.get("/api/midi/monitor?since=0").1;
+            let mut incoming = events
+                .as_array()?
+                .iter()
+                .filter(|r| {
+                    r["dir"] == "in"
+                        && r["client"] == keyboard.addr.client
+                        && r["port"] == keyboard.addr.port
+                })
+                .map(|r| &r["msg"]["type"]);
+            (incoming.next()? == "note_on"
+                && incoming.next()? == "note_on"
+                && incoming.next()? == "note_off")
+                .then_some(())
+        },
+    );
+    app.by_id(&release(b));
+    keyboard.key_to(b, 60, false);
+    app.until("releasing B leaves no stale input", 5., |app| {
+        let tree = app.tree();
+        [a, b, keyboard.addr]
+            .iter()
+            .all(|p| tree.by_id(&release(*p)).is_none())
+            .then_some(())
+    });
+}
+
+#[test]
 #[ignore = "opens the Studio mixer on the private display"]
 fn ci_next_studio_full_height() {
     let app = App::start(Opts::default());
