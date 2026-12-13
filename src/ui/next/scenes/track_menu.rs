@@ -1,5 +1,5 @@
 //! Actions on a track header and clips that have no scene cell of their own.
-use super::{Frame, Selection, cells, kit, named, t};
+use super::{Frame, Selection, cells, create, kit, named, t};
 use crate::{
     command::Command,
     model::{LockTarget, Track},
@@ -16,7 +16,7 @@ pub(super) fn show(
 ) {
     let track_id = track.id.0;
     if named(ui.button("Add clip"), &format!("track.{track_id}.clip.add")).clicked() {
-        frame.create_clip(track, None, open);
+        frame.create_clip(track, create::Destination::Unassigned, open);
         ui.close();
     }
     cells::lock(

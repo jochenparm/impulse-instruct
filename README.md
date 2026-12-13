@@ -32,7 +32,9 @@ In **Scenes** or **Timeline**, select a track to open its **Device chain** in De
 
 Undo, Redo and Go To keep a native editor open while the same plugin instance occupies its slot. Removing or replacing that instance closes its window. A project switch or app close shuts the editors to capture their sounds. If the operation is abandoned, each editor reopens if its original instance still owns the slot in the same project.
 
-Double-click an empty slot in **Scenes** to create a clip there, or double-click a free bar in **Timeline** to fill it with a new clip in that bar’s time signature. The clip opens for editing without starting playback. One Undo removes it and its assignment.
+In **Scenes**, use **+** below the scene names to add an empty scene. Use **+** below a track to add a scene with a new clip on that track. Double-click an empty slot to create a clip in an existing scene.
+
+In **Timeline**, double-click a free bar to fill it with a new clip in that bar’s time signature. In either view, the clip opens for editing without starting playback. One Undo removes the clip and any scene created with it.
 
 Press **Ctrl+D** or choose **Duplicate** to copy selected clips without changing the clipboard. In **Scenes**, copies go into the next free rows. In **Timeline**, copies follow the selected span, keeping gaps and playback offsets. An overlap disables Duplicate. One Undo removes the copies.
 
