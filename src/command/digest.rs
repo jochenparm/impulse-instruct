@@ -406,6 +406,7 @@ pub fn describe(cmd: &Command, project: &Project) -> String {
         Command::RenameClip { clip, name } => {
             format!("renamed {} to \"{name}\"", clip_name(*clip))
         }
+        Command::EditAudioClip { clip, .. } => format!("edited the audio in {}", clip_name(*clip)),
         Command::SetClipLength { clip, len } => {
             format!("set the length of {} to {len} ticks", clip_name(*clip))
         }

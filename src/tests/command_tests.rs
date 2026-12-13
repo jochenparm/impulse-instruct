@@ -477,6 +477,93 @@ fn editing_notes_keeps_their_ids_and_changes_only_the_given_fields() {
 }
 
 #[test]
+fn audio_edits_are_atomic_and_keep_the_recording_and_clip_identity() {
+    use crate::command::catalog::from_named;
+    use crate::model::{
+        AudioClip,
+        audio::{MediaRef, Pcm},
+    };
+    use serde_json::{Value, json};
+    use std::sync::Arc;
+
+    let pcm = Arc::new(Pcm::new(48000, vec![[0.25; 2]; 500]));
+    let audio = AudioClip::new(MediaRef {
+        ext: "wav".into(),
+        sha256: "af".repeat(32),
+        frames: 500,
+        sample_rate: 48000,
+        channels: 2,
+        pcm: Some(pcm.clone()),
+    });
+    let before = Session {
+        project: crate::tests::project_folder_tests::with_audio(audio).project,
+        ..Default::default()
+    };
+    let edit = |mut args: Value| {
+        args["clip"] = json!(1);
+        from_named("edit_audio_clip", args.as_object().unwrap().clone()).unwrap()
+    };
+    let patch = edit(
+        json!({"start":50,"end":450,"gain":0.5,"reverse":true,"looped":false,"fade_in":{"ticks":3,"curve":-1.0},"fade_out":{"ticks":5,"curve":0.5}}),
+    );
+    assert!(matches!(
+        run(bass(), Author::User, vec![patch.clone()]),
+        Err(Refusal::Invalid(_))
+    ));
+    let applied = run(before.clone(), Author::Api, vec![patch.clone()]).unwrap();
+    let after = applied.session;
+    assert_eq!(after.project.rev, before.project.rev + 1);
+    let old = &before.project.tracks[0].clips[0];
+    let new = &after.project.tracks[0].clips[0];
+    assert!(old.same_instance(new));
+    assert_eq!(old.audio.as_ref().unwrap().start, 0);
+    let a = new.audio.as_ref().unwrap();
+    assert!(Arc::ptr_eq(&pcm, a.media.pcm().unwrap()));
+    assert_eq!(
+        (a.start, a.end, a.gain, a.looped, a.reverse),
+        (50, 450, 0.5, false, true)
+    );
+    assert_eq!((a.fade_in.ticks, a.fade_out.curve), (3, 0.5));
+    let changed = run(
+        after.clone(),
+        Author::User,
+        vec![edit(json!({"gain":1.0,"reverse":null}))],
+    )
+    .unwrap()
+    .session;
+    let clip = changed.project.tracks[0].clips[0].audio.as_ref().unwrap();
+    assert_eq!(
+        (clip.gain, clip.reverse, clip.start, clip.fade_out),
+        (1., true, 50, a.fade_out)
+    );
+    for args in [
+        json!({"start":450}),
+        json!({"end":501}),
+        json!({"gain":-1.0}),
+        json!({"fade_out":{"ticks":21,"curve":0.0}}),
+        json!({"fade_in":{"ticks":1,"curve":1.01}}),
+    ] {
+        assert!(matches!(
+            run(after.clone(), Author::User, vec![edit(args)]),
+            Err(Refusal::Invalid(_))
+        ));
+    }
+    let locked = run(
+        after,
+        Author::User,
+        vec![Command::Lock {
+            target: LockTarget::Clip(ClipId(1)),
+        }],
+    )
+    .unwrap()
+    .session;
+    assert!(matches!(
+        run(locked, Author::Agent("Producer".into()), vec![patch]),
+        Err(Refusal::Locked(_))
+    ));
+}
+
+#[test]
 fn shortening_a_clip_drops_the_notes_past_its_end() {
     let s = run(
         bass(),

@@ -463,6 +463,18 @@ pub enum Command {
         clip: ClipId,
         name: String,
     },
+    /// Change playback without altering the recording. The range is in
+    /// original source frames, start inclusive and end exclusive. Gain is linear.
+    EditAudioClip {
+        clip: ClipId,
+        start: Option<u64>,
+        end: Option<u64>,
+        gain: Option<f32>,
+        reverse: Option<bool>,
+        looped: Option<bool>,
+        fade_in: Option<crate::model::audio::Fade>,
+        fade_out: Option<crate::model::audio::Fade>,
+    },
     /// Loop length in ticks; notes starting at or after it are removed.
     SetClipLength {
         clip: ClipId,
@@ -1562,6 +1574,33 @@ pub fn apply(
                     name: name.clone(),
                     ..c.clone()
                 })
+            })?;
+        }
+        Command::EditAudioClip {
+            clip,
+            start,
+            end,
+            gain,
+            reverse,
+            looped,
+            fade_in,
+            fade_out,
+        } => {
+            project = edit_clip(project, author, *clip, |c| {
+                let mut edited = c.clone();
+                let Some(audio) = &mut edited.audio else {
+                    return invalid(format!("{clip} is not an audio clip"));
+                };
+                let audio = Arc::make_mut(audio);
+                audio.start = start.unwrap_or(audio.start);
+                audio.end = end.unwrap_or(audio.end);
+                audio.gain = gain.unwrap_or(audio.gain);
+                audio.reverse = reverse.unwrap_or(audio.reverse);
+                audio.looped = looped.unwrap_or(audio.looped);
+                audio.fade_in = fade_in.unwrap_or(audio.fade_in);
+                audio.fade_out = fade_out.unwrap_or(audio.fade_out);
+                audio.check(c.len).map_err(Refusal::Invalid)?;
+                Ok(edited)
             })?;
         }
         Command::SetClipLength { clip, len } => {
