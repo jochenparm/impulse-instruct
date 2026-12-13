@@ -12,6 +12,13 @@ fn fits(node: &Node, viewport: [f64; 4]) -> bool {
     })
 }
 
+/// Follow a visible row relative to the grid, even if its bottom is clipped.
+fn row_y(node: &Node, viewport: [f64; 4]) -> Option<f64> {
+    let [left, top, right, bottom] = node.bounds?;
+    (viewport[0] <= left && right <= viewport[2] && top < viewport[3] && bottom > viewport[1])
+        .then_some(top - viewport[1])
+}
+
 #[test]
 #[ignore = "requires Surge XT on the acceptance display"]
 fn local_00_scroll_modulator_parameters() {
@@ -69,18 +76,17 @@ fn local_00_scroll_modulator_parameters() {
             assert_eq!(knob.name(), Some("A Osc 1 Octave"));
             return Some(knob.clone());
         }
-        // Follow a visible knob through the wheel gesture, even when the target
-        // is several virtualized rows away. Wait for the scrolling to settle.
-        let anchor = tree.nodes.iter().rev().find(|n| {
-            n.id.as_deref().is_some_and(|id| id.starts_with(&prefix)) && fits(n, bounds)
+        // A notch can remove the only fully visible row from the tree.
+        // Follow the lowest visible row instead. Only the click needs a full knob.
+        let (anchor_id, old_y) = tree.nodes.iter().rev().find_map(|n| {
+            let id = n.id.as_deref().filter(|id| id.starts_with(&prefix))?;
+            Some((id, row_y(n, bounds)?))
         })?;
-        let anchor_id = anchor.id.as_ref()?;
-        let old_y = anchor.bounds?[1];
         app.scroll_down(viewport);
         let mut previous = None;
         app.until("one wheel notch moves and settles", 4.0, |a| {
             let frame = a.tree();
-            let y = frame.by_id(anchor_id)?.bounds?[1];
+            let y = row_y(frame.by_id(anchor_id)?, frame.by_id(&grid)?.bounds?)?;
             previous
                 .replace((frame.frame, y))
                 .and_then(|(prior, last)| {
