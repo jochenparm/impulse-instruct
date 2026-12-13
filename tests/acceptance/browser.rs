@@ -457,31 +457,32 @@ fn ci_next_audio_files() {
         });
         fs::write(folder.join(name), bytes).unwrap();
     };
-    write("Keys.wav", 440.);
+    let recording = format!("Keys {}take.wav", "long ".repeat(38));
+    write(&recording, 440.);
     write("Bass.wav", 220.);
     let click = |id: &str| app.click(&app.by_id(id));
     click("view.timeline");
     app.expand_rail("browser");
     click("browser.group.files");
     click("audio.folder.Piano");
-    let file = "audio.file.Keys.wav";
-    app.by_id(file);
+    let file = format!("audio.file.{recording}");
+    app.by_id(&file);
     let initial = project(&app);
     let capture = app.start_recording();
-    let preview = "audio.preview.Keys.wav";
-    click(preview);
+    let preview = format!("audio.preview.{recording}");
+    click(&preview);
     app.until("file preview is playing", 5., |a| {
-        (a.tree().by_id(preview)?.toggled == Some(true)).then_some(())
+        (a.tree().by_id(&preview)?.toggled == Some(true)).then_some(())
     });
     app.by_id("browser.preview.progress");
     app.shot("audio-files");
     app.until("file preview ends", 10., |a| {
-        (a.tree().by_id(preview)?.toggled == Some(false)).then_some(())
+        (a.tree().by_id(&preview)?.toggled == Some(false)).then_some(())
     });
     assert!(sound::peak(&capture.finish()) > 0.01);
     assert_eq!(project(&app), initial);
     let place = |id: &str| {
-        let node = app.by_id(file);
+        let node = app.by_id(&file);
         let (x, y) = node.center().unwrap();
         let (tx, ty) = app.by_id(id).center().unwrap();
         app.drag(&node, tx - x, ty - y);
@@ -512,7 +513,7 @@ fn ci_next_audio_files() {
     };
     let track = add("Guitar");
     let lane = format!("timeline.track.{track}.lane");
-    let from = app.by_id(file);
+    let from = app.by_id(&file);
     let (x, y) = from.center().unwrap();
     let (tx, ty) = app.by_id(&lane).center().unwrap();
     app.drag_then(&from, tx - x, ty - y, || {
@@ -550,8 +551,12 @@ fn ci_next_audio_files() {
     assert_eq!(saved["tracks"][0]["clips"][1]["audio"]["looped"], true);
     app.shot("audio-slot");
     app.resize(800, 500);
-    app.by_id(file);
     app.shot("audio-minimum");
+    let [_, top, _, bottom] = app.by_id(&file).bounds.unwrap();
+    assert!(
+        top < bottom && bottom <= 500.,
+        "file row at {top}..{bottom}"
+    );
     app.fullscreen();
     let (status, reply) = app.post("/api/projects/checkpoint", json!({"name":"Samples"}));
     assert_eq!(status, 200, "{reply}");
@@ -568,13 +573,15 @@ fn ci_next_audio_files() {
     click(&format!("{cell}.select"));
     click("audio.locate");
     click("audio.folder.Piano");
+    app.resize(800, 500);
+    assert!(app.by_id(&file).bounds.unwrap()[3] <= 500.);
     click("audio.file.Bass.wav");
     app.by_id("audio.replace.confirm");
     app.shot("audio-confirm");
     click("audio.replace.cancel");
     assert_eq!(project(&app), saved);
     assert!(!original.exists());
-    click(file);
+    click(&file);
     app.until("restore the original without a new edit", 10., |a| {
         (original.is_file() && a.tree().by_id("audio.locate").is_none()).then_some(())
     });
