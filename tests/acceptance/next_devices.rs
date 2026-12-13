@@ -68,8 +68,14 @@ fn ci_next_sidechain() {
         },
         || assert_eq!(row().name(), Some("Kick")),
     );
+    // A long hold can exceed egui's click interval. In that case release
+    // cancels the click and the menu stays open until explicitly dismissed.
+    assert!(route(&app).is_null());
+    if app.tree().by_id(&format!("{base}.meter")).is_some() {
+        app.key("Escape");
+    }
     app.until(
-        "release closes the picker without routing the replacement",
+        "the picker to close without routing the replacement",
         5.,
         |a| {
             (a.tree().by_id(&format!("{base}.meter")).is_none() && route(a).is_null()).then_some(())

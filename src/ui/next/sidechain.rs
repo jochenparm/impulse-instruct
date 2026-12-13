@@ -233,3 +233,88 @@ fn chooser(ui: &mut Ui, handle: &Handle, view: &View, effect: &Insert, key: &Key
             }
         });
 }
+
+#[test]
+fn a_short_press_cannot_transfer_to_a_new_source_with_the_same_id_and_name() {
+    use crate::{
+        command::Session,
+        conductor,
+        model::TrackId,
+        ui::next::screen_tests::{Screen, press, release},
+    };
+    use std::time::Duration;
+
+    let (h, _clock, _) = conductor::spawn(Session::default(), Box::new(|_| true));
+    let wait = Duration::from_secs(2);
+    let add = |name: &str| Command::AddTrack {
+        name: name.into(),
+        role: None,
+    };
+    let submit = |cmds| {
+        h.submit(
+            Gesture {
+                label: "Setup".into(),
+                cmds,
+            }
+            .transaction(),
+        )
+        .recv_timeout(wait)
+        .unwrap()
+        .unwrap();
+    };
+    submit(vec![
+        add("Bass"),
+        Command::AddInsert {
+            strip: StripRef::Track { track: TrackId(0) },
+            plugin: "clap:delay".into(),
+            at: None,
+        },
+    ]);
+    submit(vec![add("Kick")]);
+
+    let screen = Screen::new(egui::vec2(880., 600.));
+    let draw = |events| {
+        let view = h.view();
+        let insert = &view.session.project.tracks[0].inserts[0];
+        let key = KeyInfo {
+            insert: insert.id,
+            instance: insert.instance(),
+            channels: 2,
+            level: [0.; 2],
+            delay: 0,
+        };
+        screen.frame(events, |ui| {
+            let response = button(ui, &h, &view, insert, Some(&key));
+            probe::identify(&response, "picker");
+        })
+    };
+    let row = "insert.1.sidechain.track.2";
+    for replace in [true, false] {
+        draw(vec![]);
+        let menu = draw(vec![])["picker"].rect.center();
+        draw(press(menu));
+        draw(release(menu));
+        draw(vec![]);
+        let point = draw(vec![])[row].rect.center();
+        draw(press(point));
+        if replace {
+            assert!(h.undo().recv_timeout(wait).unwrap().is_some());
+            submit(vec![add("Kick")]);
+        }
+        let before = h.view().session.project.rev;
+        assert_eq!(draw(vec![])[row].rect.center(), point);
+        draw(release(point));
+        assert!(!draw(vec![]).contains_key(row));
+        // Flush the window command without changing history.
+        assert!(
+            h.undo_when_at(Some(u64::MAX))
+                .recv_timeout(wait)
+                .unwrap()
+                .is_none()
+        );
+        let view = h.view();
+        let route = view.session.project.tracks[0].inserts[0].sidechain;
+        assert_eq!(route.is_some(), !replace);
+        assert_eq!(view.session.project.rev, before + u64::from(!replace));
+    }
+}
