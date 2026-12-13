@@ -103,15 +103,16 @@ fn rebuilding_before_the_first_block_preserves_one_pending_instrument_reset() {
     other.adopt(&mut opened);
     assert!(!replacement.status.reset_notes.load(Ordering::Relaxed));
 
-    // The second rebuild includes a parameter rescan on the same live helper.
+    // Cold Undo can recreate the track while retaining the same live instrument.
+    // The second rebuild rescans that restored track's parameters.
+    let restored = Arc::new(());
     let mut rebuild = |instrument: &mut Running| {
         let (chain, fd) = Chain::create().unwrap();
         helper.activate(48_000, 128, 0, None, fd.as_fd()).unwrap();
         instrument.chain = Arc::new(chain);
         instrument.status = Default::default();
         let mut rebuilt = plan(instrument, 2);
-        // Cold Undo can recreate the track while retaining the same live instrument.
-        rebuilt.strips[0].owner = Arc::default();
+        rebuilt.strips[0].owner = restored.clone();
         rebuilt.adopt(&mut opened);
         opened = rebuilt;
     };
