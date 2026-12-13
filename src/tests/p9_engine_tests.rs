@@ -281,13 +281,15 @@ fn a_crashed_insert_leaves_its_track_playing_until_it_is_reloaded() {
 
 #[test]
 fn a_stuck_insert_is_the_plugin_stopped() {
-    let Some(mut rig) = Rig::start(128, crate::engine::DEADLINE, a4_all_bar()) else {
+    let Some(mut rig) = Rig::start(128, 50.0, a4_all_bar()) else {
         return;
     };
     let delay = rig.add_delay(StripRef::Track { track: TRACK });
     let slot = supervisor::SlotKey::Insert { insert: delay };
     assert!(peak(&rig.play(BAR / 128)) > 0.4);
     let pid = rig.slot(slot).pid.unwrap();
+    // Give the single attack the offline allowance, then exercise the live deadline.
+    rig.engine = rig.engine.with_deadline(crate::engine::DEADLINE);
     signal(pid, rustix::process::Signal::STOP);
     rig.wait_for("the stuck delay to be stopped", |s| {
         s.iter()
