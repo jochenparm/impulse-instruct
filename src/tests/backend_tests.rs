@@ -95,6 +95,22 @@ fn old_config_file_inherits_default_providers_and_models() {
     assert!(!cfg.providers.is_empty());
     assert!(!cfg.models.is_empty());
     assert!(cfg.budget_usd > 0.0);
+    assert_eq!(cfg.jam_min_section_seconds, 30);
+}
+
+#[test]
+fn jam_minimum_accepts_whole_seconds() {
+    let seconds = |value: &str| {
+        let cfg = parse_config(Some(&format!(
+            r#"{{"jam_min_section_seconds":{value},"budget_usd":0.10}}"#
+        )));
+        assert_eq!(cfg.budget_usd, 0.10);
+        cfg.jam_min_section_seconds
+    };
+    assert_eq!(seconds("8"), 8);
+    for bad in ["-1", "3.5", "65536", "null"] {
+        assert_eq!(seconds(bad), 30, "{bad}");
+    }
 }
 
 #[test]

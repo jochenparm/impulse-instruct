@@ -56,21 +56,21 @@ fn touch(player: &str) -> Directive {
 
 #[test]
 fn sections_get_shorter_with_heat_in_whole_phrases() {
-    assert_eq!(section_bars(0.0, 120.0, |_| 4.0), 32);
-    assert_eq!(section_bars(0.5, 120.0, |_| 4.0), 20);
+    assert_eq!(section_bars(0.0, 120.0, 30, |_| 4.0), 32);
+    assert_eq!(section_bars(0.5, 120.0, 30, |_| 4.0), 20);
     assert_eq!(
-        section_bars(1.0, 90.0, |_| 4.0),
+        section_bars(1.0, 90.0, 30, |_| 4.0),
         12,
         "8 bars at 90 BPM are 21 s: too short"
     );
-    assert!(section_bars(0.3, 120.0, |_| 4.0) > section_bars(0.8, 120.0, |_| 4.0));
+    assert!(section_bars(0.3, 120.0, 30, |_| 4.0) > section_bars(0.8, 120.0, 30, |_| 4.0));
     for heat in [0.0, 0.25, 0.7, 1.0, 9.0, -1.0] {
-        assert_eq!(section_bars(heat, 128.0, |_| 4.0) % 4, 0);
+        assert_eq!(section_bars(heat, 128.0, 30, |_| 4.0) % 4, 0);
     }
 }
 
 #[test]
-fn a_section_never_lasts_less_than_thirty_seconds() {
+fn a_section_lasts_at_least_thirty_seconds_by_default() {
     // Bars in quarter notes: 4/4, 3/4, 7/8 (3.5) and 7/4.
     for (bpm, quarters) in [
         (174.0, 4.0),
@@ -80,7 +80,7 @@ fn a_section_never_lasts_less_than_thirty_seconds() {
         (60.0, 4.0),
         (300.0, 7.0),
     ] {
-        let bars = section_bars(1.0, bpm, |_| quarters);
+        let bars = section_bars(1.0, bpm, 30, |_| quarters);
         let seconds = f64::from(bars) * quarters * 60.0 / bpm;
         assert!(
             seconds >= 30.0,
@@ -88,12 +88,22 @@ fn a_section_never_lasts_less_than_thirty_seconds() {
         );
     }
     assert!(
-        section_bars(1.0, 0.0, |_| 0.0) >= 4,
+        section_bars(1.0, 0.0, 30, |_| 0.0) >= 4,
         "nonsense tempo must not panic or return 0"
     );
     // A bar of 4/4, then 2/4: 2 s, then 1 s a bar at 120 BPM.
-    let bars = section_bars(1.0, 120.0, |bar| if bar == 0 { 4.0 } else { 2.0 });
+    let bars = section_bars(1.0, 120.0, 30, |bar| if bar == 0 { 4.0 } else { 2.0 });
     assert_eq!(bars, 32, "2 + 31 s");
+}
+
+#[test]
+fn a_short_minimum_still_respects_heat_and_whole_phrases() {
+    // At 240 BPM a 1/4 bar lasts a quarter of a second.
+    assert_eq!(section_bars(0.2, 240., 8, |_| 1.), 32);
+    assert_eq!(section_bars(0.2, 240., 6, |_| 1.), 28);
+    assert_eq!(section_bars(1., 240., 7, |_| 1.5), 20);
+    // An override below the turn deadline still leaves time to begin a round.
+    assert_eq!(section_bars(1., 240., 4, |_| 0.5), 48);
 }
 
 #[test]

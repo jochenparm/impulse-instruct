@@ -4,9 +4,9 @@
 //
 // It holds the cloud LLM setup: which providers exist (name, wire format,
 // base URL, name of the key variable), which models are offered and what
-// they cost, which model each agent role uses, and the session's spending
-// limit.  A model id is `<provider>:<model>`.  API keys are NOT here: see
-// `secrets.rs`.
+// they cost, which model each agent role uses, the session's spending
+// limit and jam timing. A model id is `<provider>:<model>`. See `secrets.rs`
+// for API keys.
 
 use serde::Deserialize;
 use std::sync::OnceLock;
@@ -80,6 +80,9 @@ pub struct Config {
     /// What one session may spend on cloud calls, in US dollars; 0 = no limit.
     #[serde(default)]
     pub budget_usd: f64,
+    /// Minimum planning time per jam section. Heat still sets its length in bars.
+    #[serde(default)]
+    pub jam_min_section_seconds: u16,
     /// Speech model, `<provider>:<model>` on a provider with a Realtime endpoint.
     #[serde(default)]
     pub tts_model: String,
@@ -114,6 +117,11 @@ pub fn parse_config(file_json: Option<&str>) -> Config {
     match file_json.map(serde_json::from_str::<serde_json::Value>) {
         Some(Ok(serde_json::Value::Object(file))) => {
             for (key, value) in file {
+                // A mistyped section length must not reset the user's spending limit.
+                if key == "jam_min_section_seconds" && u16::deserialize(&value).is_err() {
+                    log::warn!("jam_min_section_seconds must be a whole number from 0 to 65535");
+                    continue;
+                }
                 merged[key] = value;
             }
         }

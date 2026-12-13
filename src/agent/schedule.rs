@@ -13,10 +13,8 @@ use std::time::Duration;
 
 /// Sections are this long at the lowest heat ...
 const CALM_BARS: f64 = 32.0;
-/// ... and this long at the highest, ...
+/// ... and this long at the highest, before allowing time for the players.
 const HOT_BARS: f64 = 8.0;
-/// ... but never shorter than this, so the models can keep up at any tempo.
-const SHORTEST: Duration = Duration::from_secs(30);
 /// Below this heat nobody touches a playing section.
 const TOUCH_HEAT: f32 = 0.3;
 /// A touch must land this many bars before the switch, so it never collides
@@ -140,15 +138,22 @@ pub enum Event {
 }
 
 /// How long a section lasts at this heat and tempo, in bars: whole phrases
-/// of four, shorter when hotter, never shorter than [`SHORTEST`].
+/// of four, shorter when hotter, allowing at least `minimum_seconds` to compose.
 /// `quarters` gives the length of each of its bars (from 0) in quarter notes
 /// (3.5 in 7/8), as the meter changes along it.
-pub fn section_bars(heat: f32, bpm: f64, quarters: impl Fn(u32) -> f64) -> u32 {
+pub fn section_bars(
+    heat: f32,
+    bpm: f64,
+    minimum_seconds: u16,
+    quarters: impl Fn(u32) -> f64,
+) -> u32 {
     let heat = f64::from(heat.clamp(0.0, 1.0));
     let wanted = CALM_BARS + (HOT_BARS - CALM_BARS) * heat;
+    // Leave time for a player to start a round after the Producer's brief.
+    let minimum = f64::from(minimum_seconds).max(super::turn::ROUND_WINDOW.as_secs_f64().ceil());
     let seconds = |bar| quarters(bar).max(0.25) * 60.0 / bpm.max(1.0);
     let (mut bars, mut lasts) = (0, 0.0);
-    while f64::from(bars) < wanted || lasts < SHORTEST.as_secs_f64() - 1e-9 {
+    while f64::from(bars) < wanted || lasts < minimum - 1e-9 {
         lasts += (bars..bars + 4).map(seconds).sum::<f64>();
         bars += 4;
     }

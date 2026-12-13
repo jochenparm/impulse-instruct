@@ -39,6 +39,7 @@ pub struct Opts {
     /// The session's spending limit in dollars (`budget_usd`; the app
     /// takes 0 as no limit, so a real model needs more).
     pub budget: f64,
+    pub jam_min_section_seconds: Option<u16>,
     /// Without a `model`: what the stand-in answers and hears
     /// (`--mock-script`, the format in `src/llm/mock.rs`) instead of the
     /// keywords of `--mock`.
@@ -54,6 +55,7 @@ impl Default for Opts {
             plugins: vec![test_plugin()],
             model: None,
             budget: 0.5,
+            jam_min_section_seconds: None,
             script: None,
         }
     }
@@ -221,6 +223,9 @@ impl App {
         )
         .expect("config.json is JSON");
         config["budget_usd"] = json!(opts.budget);
+        if let Some(seconds) = opts.jam_min_section_seconds {
+            config["jam_min_section_seconds"] = json!(seconds);
+        }
         if let Some(model) = &opts.model {
             config["roles"] = json!({ "producer": model, "player": model });
         }
