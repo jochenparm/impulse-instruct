@@ -397,6 +397,7 @@ pub struct Running {
 /// The chain of `strip` with the running plugins `inserts` names (after
 /// its instrument, if `instrument`), and the frames it delays by.
 fn chain_plan(
+    project: &Project,
     running: &[Running],
     strip: StripRef,
     instrument: bool,
@@ -413,16 +414,11 @@ fn chain_plan(
     let mut stages = Vec::new();
     let mut latency = 0;
     let mut append = |s: &RunningStage| {
-        let key = s.insert.filter(|_| s.key_channels > 0).map(|id| {
-            let source = inserts
-                .iter()
-                .find(|i| i.id == id)
-                .and_then(|i| i.sidechain)
-                .filter(|k| k.enabled)
-                .map(|k| k.source);
+        let key = s.insert.filter(|_| s.key_channels > 0).and_then(|id| {
+            let insert = inserts.iter().find(|i| i.id == id)?;
             let index = keys.len();
-            keys.push(Key::new(id, source));
-            index
+            keys.push(Key::new(project, insert));
+            Some(index)
         });
         stages.push(Stage {
             helper_instance: s.helper_instance,
@@ -478,14 +474,15 @@ pub fn mix_plan(project: &Project, running: &[Running], taps: &Taps, fed: &Feeds
             let strip = StripRef::Track { track: t.id };
             let input = match &t.instrument {
                 Some(i) if !i.bypass => {
-                    let (chain, latency) = chain_plan(running, strip, true, &t.inserts, &mut keys)?;
+                    let (chain, latency) =
+                        chain_plan(project, running, strip, true, &t.inserts, &mut keys)?;
                     return Some((t, Some(chain), latency, Input::Instrument));
                 }
                 Some(_) => Input::Instrument,
                 None if t.is_group() => Input::Group([vec![0.; MAX_FRAMES], vec![0.; MAX_FRAMES]]),
                 None => Input::External(fed.get(&t.id)?.clone()),
             };
-            let chain = chain_plan(running, strip, false, &t.inserts, &mut keys);
+            let chain = chain_plan(project, running, strip, false, &t.inserts, &mut keys);
             let latency = chain.as_ref().map_or(0, |c| c.1);
             Some((t, chain.map(|c| c.0), latency, input))
         })
@@ -495,6 +492,7 @@ pub fn mix_plan(project: &Project, running: &[Running], taps: &Taps, fed: &Feeds
         .iter()
         .map(|b| {
             let chain = chain_plan(
+                project,
                 running,
                 StripRef::Bus { bus: b.id },
                 false,
@@ -506,6 +504,7 @@ pub fn mix_plan(project: &Project, running: &[Running], taps: &Taps, fed: &Feeds
         })
         .collect();
     let master = chain_plan(
+        project,
         running,
         StripRef::Master,
         false,
@@ -3684,7 +3683,15 @@ fn plan_inputs(
     let bits = |gains: [f32; 2]| gains.map(f32::to_bits);
     let inserts = |list: &[Insert]| -> Vec<_> {
         list.iter()
-            .map(|i| (i.id, i.bypass, i.midi_effect, i.sidechain))
+            .map(|i| {
+                (
+                    i.id,
+                    Arc::as_ptr(&i.allocation),
+                    i.bypass,
+                    i.midi_effect,
+                    i.sidechain,
+                )
+            })
             .collect()
     };
     for t in &project.tracks {
@@ -3695,6 +3702,7 @@ fn plan_inputs(
             .collect();
         (
             t.id,
+            Arc::as_ptr(&t.allocation),
             t.is_group(),
             t.parent,
             t.instrument.as_ref().map(|i| i.bypass),
@@ -3707,7 +3715,13 @@ fn plan_inputs(
         (sends, inserts(&t.inserts)).hash(&mut h);
     }
     for b in &project.buses {
-        (b.id, bits(b.mix.channel_gains(false)), inserts(&b.inserts)).hash(&mut h);
+        (
+            b.id,
+            Arc::as_ptr(&b.allocation),
+            bits(b.mix.channel_gains(false)),
+            inserts(&b.inserts),
+        )
+            .hash(&mut h);
     }
     (
         project.master.gain.to_bits(),
@@ -3914,6 +3928,88 @@ mod settled_tests {
             },
         );
         track
+    }
+
+    #[test]
+    fn only_the_same_endpoints_inherit_a_buffered_sidechain_sample() {
+        use crate::model::{Bus, Sidechain};
+        let bus = BusId(3);
+        let source = StripRef::Bus { bus };
+        let mut project = Project::default();
+        project.buses.push(Arc::new(Bus {
+            id: bus,
+            name: "Return".into(),
+            allocation: Arc::default(),
+            inserts: vec![],
+            mix: Default::default(),
+        }));
+        let insert = |id| Insert {
+            id: InsertId(id),
+            plugin: "delay".into(),
+            allocation: Arc::default(),
+            knob_players: Default::default(),
+            midi_effect: false,
+            sidechain: (id == 1).then_some(Sidechain {
+                source,
+                enabled: true,
+            }),
+            params: Default::default(),
+            bypass: false,
+        };
+        project.master.inserts = vec![insert(0), insert(1)];
+        let master = Running {
+            strip: StripRef::Master,
+            chain: Arc::new(Chain::create().unwrap().0),
+            status: Default::default(),
+            stages: (0..2)
+                .map(|id| RunningStage {
+                    helper_instance: u64::from(id),
+                    insert: Some(InsertId(id)),
+                    slot: id as usize,
+                    key_channels: if id == 1 { 2 } else { 0 },
+                    latency: 1,
+                    parameters: Default::default(),
+                })
+                .collect(),
+        };
+        let make = |project: &Project| {
+            mix_plan(
+                project,
+                std::slice::from_ref(&master),
+                &Taps::default(),
+                &Feeds::new(),
+            )
+        };
+        let next = |destination: &Project| {
+            let mut old = make(&project);
+            assert_eq!(old.keys[0].delay, 1);
+            Key::feed(
+                &mut old.keys,
+                &old.buses[0].keys,
+                &[vec![0.75], vec![0.]],
+                1,
+                0.,
+            );
+            let mut current = make(destination);
+            current.adopt(&mut old);
+            Key::feed(
+                &mut current.keys,
+                &current.buses[0].keys,
+                &[vec![0.], vec![0.]],
+                1,
+                0.,
+            );
+            current.keys[0].block[0][0]
+        };
+        assert_eq!(next(&project), 0.75);
+        let mut other = project.clone();
+        Arc::make_mut(&mut other.buses[0]).allocation = Arc::default();
+        let mut replacement = project.clone();
+        replacement.master.inserts[1] = insert(1);
+        assert_eq!((next(&other), next(&replacement)), (0., 0.));
+        let fingerprint = |p| plan_inputs(0, p, &[], &Taps::default(), &Feeds::new());
+        assert_ne!(fingerprint(&project), fingerprint(&other));
+        assert_ne!(fingerprint(&project), fingerprint(&replacement));
     }
 
     #[test]
