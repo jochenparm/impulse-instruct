@@ -550,7 +550,7 @@ impl Engine {
                 };
                 let ran = strip.chain.as_mut().map(|chain| {
                     let index = if parallel {
-                        chain.finish(&cycle)
+                        chain.finish(Some(strip.track), &cycle, keys, &mut self.scratch)
                     } else {
                         chain.run(Some(strip.track), input, &cycle, keys, &mut self.scratch)
                     };
@@ -646,7 +646,7 @@ impl Engine {
                 let input = [&bus.input[0][..frames], &bus.input[1][..frames]];
                 let ran = bus.chain.as_mut().map(|chain| {
                     let index = if parallel {
-                        chain.finish(&cycle)
+                        chain.finish(None, &cycle, keys, &mut self.scratch)
                     } else {
                         chain.run(None, Some(input), &cycle, keys, &mut self.scratch)
                     };

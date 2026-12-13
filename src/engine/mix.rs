@@ -498,7 +498,7 @@ impl ChainPlan {
         scratch: &mut Vec<Event>,
     ) -> Option<usize> {
         self.start(track, input, cycle, keys, scratch);
-        self.finish(cycle)
+        self.finish(track, cycle, keys, scratch)
     }
 
     /// The first half of [`run`](Self::run): hand the chain its block and
@@ -526,12 +526,56 @@ impl ChainPlan {
             return false;
         }
         let midi_len = self.midi_path().len();
-        let reset = midi_len != 0 && self.status.reset_notes.swap(false, Ordering::Relaxed);
-        let mut stages = self.stages.iter_mut().enumerate().peekable();
-        while let Some((k, stage)) = stages.next() {
+        let end = if midi_len != 0 && self.hold.is_some() {
+            midi_len
+        } else {
+            self.stages.len()
+        };
+        self.prepare(0..end, track, cycle, keys, scratch);
+        if midi_len == 0 {
+            // SAFETY: as above, the app owns the buffers while it is idle.
+            let buffer = unsafe { &mut *self.chain.buffer_ptr(0) };
+            if let Some([left, right]) = input {
+                buffer[0][..cycle.frames].copy_from_slice(&left[..cycle.frames]);
+                buffer[1][..cycle.frames].copy_from_slice(&right[..cycle.frames]);
+            } else {
+                // With the instrument off, let the inserts ring out over silence.
+                for channel in buffer.iter_mut() {
+                    channel[..cycle.frames].fill(0.);
+                }
+            }
+            if let Some(delay) = &mut self.hold {
+                align_input(delay, buffer, cycle.frames);
+            }
+        }
+        // SAFETY: as above.
+        unsafe { write_transport(&self.chain, cycle.transport) };
+        self.status.started.store(cycle.number, Ordering::Relaxed);
+        start_cycle(&self.chain, cycle.number, first);
+        true
+    }
+
+    // Only drain controls for helpers we are about to wake. A late
+    // instrument may prevent the audio effects from running this cycle.
+    fn prepare(
+        &mut self,
+        range: std::ops::Range<usize>,
+        track: Option<TrackId>,
+        cycle: &Cycle<'_>,
+        keys: &[Key],
+        scratch: &mut Vec<Event>,
+    ) {
+        let midi_len = self.midi_path().len();
+        let reset = range.start == 0
+            && midi_len != 0
+            && self.status.reset_notes.swap(false, Ordering::Relaxed);
+        let first = range.start;
+        let mut stages = self.stages[range].iter_mut().enumerate().peekable();
+        while let Some((index, stage)) = stages.next() {
+            let k = first + index;
             let words = &self.chain.stages[stage.slot];
             if let Some(key) = stage.key {
-                // SAFETY: the previous cycle is idle. No stage can wake
+                // SAFETY: the segment is idle. No stage can wake
                 // until both input channels have been written.
                 let target = unsafe { &mut *words.key_ptr() };
                 for (out, signal) in target.iter_mut().zip(&keys[key].block) {
@@ -546,11 +590,7 @@ impl ChainPlan {
                 .store(u32::from(k + 1 < midi_len), Ordering::Relaxed);
             // The k-th stage reads buffer k % 2 and writes the other one.
             words.io.store((k % 2) as u32, Ordering::Relaxed);
-            let next = if k + 1 == midi_len && self.hold.is_some() {
-                TAIL
-            } else {
-                stages.peek().map_or(TAIL, |(_, n)| n.slot as u32)
-            };
+            let next = stages.peek().map_or(TAIL, |(_, n)| n.slot as u32);
             words.next.store(next, Ordering::Relaxed);
             scratch.clear();
             let retire = reset && k < midi_len;
@@ -665,40 +705,21 @@ impl ChainPlan {
             }
             stage.controls.advance(scratch, cycle.frames);
             stage.parameters.drain_after(scratch, prefix);
-            // SAFETY: the chain is idle (checked above), so the app owns
+            // SAFETY: the segment is idle, so the app owns
             // every stage's events.
             unsafe { write_events(&self.chain, stage.slot, scratch) };
         }
-        if midi_len == 0 {
-            // SAFETY: as above, the app owns the buffers while it is idle.
-            let buffer = unsafe { &mut *self.chain.buffer_ptr(0) };
-            if let Some([left, right]) = input {
-                buffer[0][..cycle.frames].copy_from_slice(&left[..cycle.frames]);
-                buffer[1][..cycle.frames].copy_from_slice(&right[..cycle.frames]);
-            } else {
-                // With the instrument off, let the inserts ring out over silence.
-                for channel in buffer.iter_mut() {
-                    channel[..cycle.frames].fill(0.);
-                }
-            }
-        }
-        if midi_len == 0
-            && let Some(delay) = &mut self.hold
-        {
-            // SAFETY: still idle, with the dry input in buffer zero.
-            let buffer = unsafe { &mut *self.chain.buffer_ptr(0) };
-            align_input(delay, buffer, cycle.frames);
-        }
-        // SAFETY: as above.
-        unsafe { write_transport(&self.chain, cycle.transport) };
-        self.status.started.store(cycle.number, Ordering::Relaxed);
-        start_cycle(&self.chain, cycle.number, first);
-        true
     }
 
     /// The second half of [`run`](Self::run): wait for the block
     /// [`start`](Self::start) handed the chain, until the cycle's deadline.
-    pub(super) fn finish(&mut self, cycle: &Cycle<'_>) -> Option<usize> {
+    pub(super) fn finish(
+        &mut self,
+        track: Option<TrackId>,
+        cycle: &Cycle<'_>,
+        keys: &[Key],
+        scratch: &mut Vec<Event>,
+    ) -> Option<usize> {
         if self.status.started.load(Ordering::Relaxed) != cycle.number {
             return None;
         }
@@ -719,6 +740,7 @@ impl ChainPlan {
             // this buffer until resume_cycle wakes the first audio effect.
             let buffer = unsafe { &mut *self.chain.buffer_ptr(midi_len % 2) };
             align_input(delay, buffer, cycle.frames);
+            self.prepare(midi_len..self.stages.len(), track, cycle, keys, scratch);
             if !resume_cycle(&self.chain, cycle.number, self.stages[midi_len].slot)
                 || !finish_cycle(
                     &self.chain,
@@ -1185,6 +1207,127 @@ mod tests {
         }
     }
 
+    fn instrument_chain(before: &[usize]) -> ChainPlan {
+        let (chain, _fd) = Chain::create().unwrap();
+        let stages = before
+            .iter()
+            .enumerate()
+            .map(|(slot, &before)| Stage {
+                before,
+                controls: Default::default(),
+                key: None,
+                helper_instance: slot as u64,
+                slot,
+                insert: slot.checked_sub(1).map(|id| InsertId(id as u32)),
+                parameters: Arc::new(Parameters::new(String::new(), vec![])),
+            })
+            .collect();
+        ChainPlan {
+            hold: None,
+            chain: Arc::new(chain),
+            stages,
+            status: Default::default(),
+        }
+    }
+
+    fn block64(number: u32, events: &[OutEvent]) -> Cycle<'_> {
+        Cycle {
+            number,
+            transport: Transport {
+                frames: 64,
+                ..Default::default()
+            },
+            deadline: Instant::now() + Duration::from_secs(2),
+            frames: 64,
+            events,
+        }
+    }
+
+    #[test]
+    fn automation_follows_the_audio_to_an_effect_after_a_delay_across_plan_adoption() {
+        let track = TrackId(7);
+        let mut plan = instrument_chain(&[0, 0, 100]);
+        plan.align(0, 0);
+        let events = [OutEvent {
+            frame: 17,
+            track,
+            kind: EventKind::Param {
+                insert: Some(InsertId(1)),
+                id: 8,
+                value: 0.75,
+            },
+        }];
+        let mut scratch = Vec::with_capacity(64);
+        for number in 1..=2 {
+            if number == 2 {
+                let mut next = instrument_chain(&[0, 0, 100]);
+                next.align(0, 0);
+                next.adopt(Some(&mut plan));
+                plan = next;
+            }
+            let cycle = block64(number, if number == 1 { &events } else { &[] });
+            assert!(plan.start(Some(track), None, &cycle, &[], &mut scratch));
+            for slot in 0..3 {
+                assert_eq!(
+                    wait_go(&plan.chain, slot, 0, Duration::ZERO, Some(cycle.deadline)),
+                    Some(number)
+                );
+                // SAFETY: this test is the sole helper between wait_go and stage_done.
+                let events = unsafe { block(&plan.chain, slot) }.events;
+                if number == 2 && slot == 2 {
+                    assert_eq!(events.len(), 1);
+                    let event = events[0];
+                    assert_eq!((event.offset, event.id, event.value), (53, 8, 0.75));
+                } else {
+                    assert!(events.is_empty());
+                }
+                stage_done(&plan.chain, slot, number);
+            }
+        }
+    }
+
+    #[test]
+    fn a_late_synth_cannot_acknowledge_controls_for_an_effect_that_never_ran() {
+        use km_ipc::wire::ParamInfo;
+        let mut plan = instrument_chain(&[0, 0]);
+        plan.align(0, 100);
+        let knob = Arc::new(Parameters::new(
+            String::new(),
+            vec![ParamInfo {
+                id: 1,
+                min: 0.,
+                max: 1.,
+                ..Default::default()
+            }],
+        ));
+        plan.stages[1].parameters = knob.clone();
+        assert!(knob.preview(1, 0.75));
+        knob.project_changed();
+        let mut cycle = block64(1, &[]);
+        let mut scratch = Vec::with_capacity(64);
+        assert!(plan.start(Some(TrackId(7)), None, &cycle, &[], &mut scratch));
+        assert_eq!(
+            wait_go(&plan.chain, 0, 0, Duration::ZERO, Some(cycle.deadline)),
+            Some(1)
+        );
+        cycle.deadline = Instant::now();
+        assert_eq!(
+            plan.finish(Some(TrackId(7)), &cycle, &[], &mut scratch),
+            None
+        );
+        stage_done(&plan.chain, 0, 1);
+        assert_eq!(plan.chain.stages[1].go.load(Ordering::Acquire), 0);
+        // Powering down the effect still needs to deliver its pending knob.
+        let mut delivered = Vec::new();
+        knob.deliver_inactive(|values| {
+            delivered = values;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(delivered, [(1, 0.75)]);
+        assert!(knob.project_applied());
+    }
+
     #[test]
     fn expressive_midi_reaches_the_instrument_stage_in_plugin_units() {
         let track = TrackId(7);
@@ -1206,36 +1349,8 @@ mod tests {
                 kind: EventKind::from_midi(Msg::from_bytes(bytes).unwrap()).unwrap(),
             })
             .collect();
-        let (chain, _fd) = Chain::create().unwrap();
-        let stages = [None, Some(InsertId(0))]
-            .into_iter()
-            .enumerate()
-            .map(|(slot, insert)| Stage {
-                before: 0,
-                controls: Default::default(),
-                key: None,
-                helper_instance: slot as u64,
-                slot,
-                insert,
-                parameters: Arc::new(Parameters::new(String::new(), vec![])),
-            })
-            .collect();
-        let mut plan = ChainPlan {
-            hold: None,
-            chain: Arc::new(chain),
-            stages,
-            status: Default::default(),
-        };
-        let cycle = Cycle {
-            number: 1,
-            transport: Transport {
-                frames: 64,
-                ..Default::default()
-            },
-            deadline: Instant::now() + Duration::from_secs(2),
-            frames: 64,
-            events: &events,
-        };
+        let mut plan = instrument_chain(&[0, 0]);
+        let cycle = block64(1, &events);
         assert!(plan.start(Some(track), None, &cycle, &[], &mut Vec::with_capacity(64)));
         for slot in 0..2 {
             assert_eq!(
