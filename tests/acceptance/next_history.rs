@@ -112,6 +112,48 @@ fn ci_next_history_branch() {
     let marker = shown(&app, "the fork marker", &format!("history.branch.{fork}"));
     assert_eq!(marker.name(), Some("1 other line"));
     app.shot("other-line");
+
+    // At minimum width the current chip must leave room for both its own
+    // markers even with a long label and another fork hidden to its left.
+    command(
+        &app,
+        json!({"label": "M".repeat(28), "cmds": [{"cmd":"set_tempo","bpm":152}]}),
+    );
+    let wide = history(&app)["current"].as_u64().unwrap();
+    let (status, reply) = app.post("/api/projects/checkpoint", json!({"name":"Wide"}));
+    assert_eq!(status, 200, "{reply}");
+    command(&app, json!({"cmd":"set_tempo","bpm":153}));
+    let first = history(&app)["current"].as_u64().unwrap();
+    assert_eq!(app.post("/api/undo", json!({})).0, 200);
+    command(&app, json!({"cmd":"set_tempo","bpm":154}));
+    assert_eq!(app.post("/api/undo", json!({})).0, 200);
+    assert_eq!(history(&app)["current"], wide);
+    app.resize(800, 500);
+    let fork = app.until("the checkpointed fork at minimum width", 5.0, |app| {
+        let tree = app.tree();
+        let chip = tree.by_id(&format!("history.step.{wide}"))?;
+        let flag = tree.by_id(&format!("history.checkpoint.{wide}"))?;
+        let fork = tree.by_id(&format!("history.branch.{wide}"))?;
+        let spend = tree.by_id("spend.session")?;
+        tree.by_id("history.branch.earlier")?;
+        assert!(chip.bounds?[2] <= flag.bounds?[0]);
+        assert!(flag.bounds?[2] <= fork.bounds?[0]);
+        assert!(
+            fork.bounds?[2] < spend.bounds?[0],
+            "fork {:?}, spend {:?}",
+            fork.bounds,
+            spend.bounds
+        );
+        Some(fork.clone())
+    });
+    app.shot("compact-fork");
+    app.click(&fork);
+    app.click(&app.by_id(&format!("history.line.{first}")));
+    app.until(
+        "the branch at the end of the compact strip opens",
+        5.0,
+        |app| (history(app)["current"] == first).then_some(()),
+    );
 }
 
 #[test]
