@@ -649,6 +649,7 @@ mod tests {
             len: 3840,
             notes: std::sync::Arc::new(vec![note(1, 0, 40), note(2, 1920, 50)]),
             next_note: 3,
+            comp: None,
             automation: Vec::new(),
             midi: Default::default(),
         };

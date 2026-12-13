@@ -11,6 +11,8 @@ pub use track_color::TRACK_COLORS;
 pub(crate) use track_color::TrackColors;
 pub mod midi;
 pub use midi::{MidiEvent, MidiLane, MidiPoint, MidiShape};
+mod comp;
+pub use comp::{Comp, Take, TakeId};
 pub mod mixer;
 pub mod modulation;
 pub use modulation::{ModTarget, Modulation, Modulator};
@@ -139,6 +141,9 @@ pub struct Clip {
     /// Channel messages in playback order, shared by copies of this clip.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub midi: Arc<Vec<MidiEvent>>,
+    /// Original passes behind the notes and expression heard in this clip.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comp: Option<Arc<Comp>>,
 }
 
 impl Clip {

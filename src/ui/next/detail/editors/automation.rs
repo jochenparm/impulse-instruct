@@ -308,6 +308,7 @@ mod tests {
             name: "Answer".into(),
             len: 3840,
             next_note: 1,
+            comp: None,
             notes: Default::default(),
             automation: vec![],
             midi: Default::default(),

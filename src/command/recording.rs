@@ -101,6 +101,9 @@ pub(super) fn apply(
                         ));
                     };
                     let (_, source) = project.clip(clip).ok_or(Refusal::NoClip(clip))?;
+                    if source.comp.is_some() {
+                        return invalid(format!("flatten {clip} before recording into it"));
+                    }
                     let len = u64::from(source.len);
                     let phase = ((at_tick - active.launch) % len + u64::from(offset)) % len;
                     // Live launches start at clip zero. Keep the current pass in phase.

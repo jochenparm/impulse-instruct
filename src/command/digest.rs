@@ -320,6 +320,10 @@ pub fn describe(cmd: &Command, project: &Project) -> String {
             notes.as_ref().map_or(0, Vec::len),
             track_name(*track)
         ),
+        Command::RecordTakes { track, takes, .. } => {
+            format!("recorded {} takes on {}", takes.len(), track_name(*track))
+        }
+        Command::FlattenComp { clip } => format!("flattened the takes in {}", clip_name(*clip)),
         Command::RemoveClip { clip } => format!("removed {}", clip_name(*clip)),
         Command::RenameClip { clip, name } => {
             format!("renamed {} to \"{name}\"", clip_name(*clip))

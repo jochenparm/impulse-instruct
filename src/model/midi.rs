@@ -164,7 +164,7 @@ impl MidiPoint {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct MidiEvent {
     pub lane: MidiLane,
     #[serde(flatten)]

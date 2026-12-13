@@ -210,6 +210,7 @@ pub(super) fn join(
         name: first_clip.map_or_else(|| format!("Clip {}", id.0), |c| numbered(&c.name, &t.clips)),
         len,
         next_note: notes.len() as u32 + 1,
+        comp: None,
         notes: Arc::new(notes),
         automation: Vec::new(),
         midi: Arc::new(midi),

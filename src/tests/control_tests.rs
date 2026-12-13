@@ -123,6 +123,7 @@ async fn mcp_lists_typed_tools_and_the_conductor_attributes_their_transactions()
         "record",
         "arm_track",
         "set_record_input",
+        "record_takes",
         "set_record_settings",
         "record_scene",
     ] {
@@ -144,6 +145,7 @@ async fn mcp_lists_typed_tools_and_the_conductor_attributes_their_transactions()
         json!({"cmd":"set_record_input","track":0,"input":{"kind":"routed"}}),
         json!({"cmd":"set_record_settings","settings":{"grid":240,"replace":true}}),
         json!({"cmd":"record_scene","scene":null}),
+        json!({"cmd":"record_takes","track":0,"name":"Voice","len":100,"takes":[{"notes":[],"midi":[]}]}),
     ]
     .into_iter()
     .enumerate()

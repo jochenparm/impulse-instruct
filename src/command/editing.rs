@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use super::{
-    Author, Command, Created, MAX_CLIP_TICKS, NoteSpec, Refusal, edit_clip, edit_track, invalid,
+    Author, Command, Created, MAX_CLIP_TICKS, NoteSpec, Refusal, edit_content, edit_track, invalid,
     sort_notes, with_notes, writable,
 };
 use crate::model::{AutoPoint, Automation, Clip, ClipId, Note, Project, TrackId};
@@ -23,7 +23,7 @@ pub(super) fn apply(
             points,
             allow_tail,
         } => {
-            project = edit_clip(project, author, *clip, |c| {
+            project = edit_content(project, author, *clip, |c| {
                 lane.check().map_err(Refusal::Invalid)?;
                 let end = if *allow_tail { u32::MAX } else { c.len };
                 for point in points {
@@ -80,7 +80,7 @@ pub(super) fn apply(
             if !(0.0..=1.0).contains(strength) {
                 return invalid(format!("strength {strength} is outside 0..=1"));
             }
-            project = edit_clip(project, author, *clip, |c| {
+            project = edit_content(project, author, *clip, |c| {
                 each_note(c, ids.as_deref(), |n| {
                     Ok(quantize(n, c.len, *grid, *strength, *ends))
                 })
@@ -91,7 +91,7 @@ pub(super) fn apply(
             ids,
             semitones,
         } => {
-            project = edit_clip(project, author, *clip, |c| {
+            project = edit_content(project, author, *clip, |c| {
                 let mut next = each_note(c, ids.as_deref(), |n| {
                     let pitch = i64::from(n.pitch) + i64::from(*semitones);
                     if !(0..=127).contains(&pitch) {
@@ -113,7 +113,7 @@ pub(super) fn apply(
             velocity,
             seed,
         } => {
-            project = edit_clip(project, author, *clip, |c| {
+            project = edit_content(project, author, *clip, |c| {
                 each_note(c, ids.as_deref(), |n| {
                     Ok(humanize(n, c.len, *timing, *velocity, *seed))
                 })
@@ -137,7 +137,7 @@ pub(super) fn apply(
             let (first, second) = halves(source, *at, id, numbered(&source.name, &track.clips));
             let track = track.id;
             project.next_id += 1;
-            project = edit_clip(project, author, *clip, |_| Ok(first))?;
+            project = edit_content(project, author, *clip, |_| Ok(first))?;
             project = beside(project, track, *clip, second)?;
             created = Some(Created::Clip(id));
         }
@@ -145,7 +145,7 @@ pub(super) fn apply(
             let Some(key) = project.key else {
                 return invalid("the project has no key to fold into: set_key first");
             };
-            project = edit_clip(project, author, *clip, |c| {
+            project = edit_content(project, author, *clip, |c| {
                 each_note(c, ids.as_deref(), |n| {
                     Ok(Note {
                         pitch: crate::music::snap_to_scale(n.pitch, key.root, key.scale),
@@ -174,7 +174,7 @@ pub(super) fn apply(
                     cond: None,
                 })
                 .collect();
-            project = edit_clip(project, author, *clip, |c| {
+            project = edit_content(project, author, *clip, |c| {
                 with_notes(c, c.notes.to_vec(), &chord)
             })?;
         }
@@ -295,6 +295,7 @@ fn halves(clip: &Clip, at: u32, id: ClipId, name: String) -> (Clip, Clip) {
         len: clip.len - at,
         notes: Arc::new(after.into_iter().map(moved).collect()),
         next_note: clip.next_note,
+        comp: None,
         automation: lanes.collect(),
         midi: Arc::new(super::midi_lane::tail(clip, at)),
     };

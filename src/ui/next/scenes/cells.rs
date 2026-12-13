@@ -1215,6 +1215,7 @@ mod tests {
             len: 3840,
             notes: Default::default(),
             next_note: 1,
+            comp: None,
             automation: vec![],
             midi: Default::default(),
         });

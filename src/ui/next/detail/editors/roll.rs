@@ -778,6 +778,7 @@ mod tests {
                 name: "Pair".into(),
                 len: 1920,
                 next_note: 3,
+                comp: None,
                 automation: vec![],
                 midi: Default::default(),
                 notes: vec![
@@ -815,6 +816,7 @@ mod tests {
             name: "Answer".into(),
             len: 1920,
             next_note: 4,
+            comp: None,
             automation: vec![],
             midi: Default::default(),
             notes: vec![
