@@ -372,7 +372,10 @@ fn audition_reaches_the_device_but_stays_out_of_listening_and_stems() {
     use crate::command::TakeSpec;
     use crate::engine::supervisor::ListenPoint;
     use crate::model::TakeId;
-    let Some(mut rig) = Rig::start(128, 50.0, vec![]) else {
+    // The original clip would play just after the solo ends at sample 7680.
+    let mut notes = a4_on_the_second_sixteenth();
+    notes[0].start = 320;
+    let Some(mut rig) = Rig::start(128, 50.0, notes) else {
         return;
     };
     let done = rig.submit(vec![Command::RecordTakes {
@@ -402,7 +405,8 @@ fn audition_reaches_the_device_but_stays_out_of_listening_and_stems() {
     assert_cosine(&heard, NOTE + LATENCY, 0.5);
     assert_eq!(stem.written(), start, "the ring pauses during the solo");
     rig.submit(vec![Command::AuditionTake { clip, take: None }]);
-    rig.run(4);
+    let stopped = rig.run(4);
+    assert_eq!(first_sound(&stopped[LATENCY + LIMITER_DELAY..]), None);
     assert!(stem.written() > start, "the ring resumes after the switch");
     for point in [track, ListenPoint::Master] {
         let heard = rig.supervisor.listen(point, 1.0).unwrap();

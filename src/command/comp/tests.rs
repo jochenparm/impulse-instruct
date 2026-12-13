@@ -211,6 +211,24 @@ fn audition_preserves_the_performance_and_does_not_start_the_arrangement() {
 }
 
 #[test]
+fn ending_a_solo_started_at_rest_stops_the_clock_before_restoring_the_mix() {
+    use crate::conductor::{ClockMsg, spawn};
+    let (handle, mut ports, _thread) = spawn(multi(), Box::new(|_| true));
+    for cmd in [hear(Some(1)), hear(None)] {
+        handle
+            .submit(transaction(vec![cmd]))
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap()
+            .unwrap();
+    }
+    // A block can start after any one of these messages.
+    let mut messages = std::iter::from_fn(|| ports.from_conductor.pop().ok());
+    assert!(messages.any(|m| matches!(m, ClockMsg::Play { .. })));
+    assert!(matches!(messages.next(), Some(ClockMsg::Stop)));
+    assert!(matches!(messages.next(), Some(ClockMsg::Snapshot(s)) if s.audition.is_none()));
+}
+
+#[test]
 fn switching_passes_and_returning_to_the_comp_releases_notes_and_sustain() {
     use crate::model::routing::Msg;
     use crate::sequencer::render::{
