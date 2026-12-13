@@ -301,7 +301,7 @@ impl Backend for Vst3Backend {
             // Plugins without use for it answer "not implemented".
             self.processor.setProcessing(1);
             Activated {
-                key_channels: 0,
+                key_channels: buses.key.map_or(0, |(_, count)| count as u8),
                 latency: self.processor.getLatencySamples(),
                 tail: self.processor.getTailSamples(),
             }

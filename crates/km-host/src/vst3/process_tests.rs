@@ -261,6 +261,7 @@ fn bench_with(in_channels: usize, out_channels: usize, mirror: bool) -> Bench {
         sample_rate: 48_000.0,
         max_frames: 64,
         buses: Buses {
+            key: None,
             inputs: usize::from(in_channels > 0),
             outputs: 2,
             in_channels,

@@ -295,12 +295,14 @@ pub struct Buses {
     pub outputs: usize,
     /// Channels of the main input bus, 0 if it is not fed.
     pub in_channels: usize,
+    /// Index and channel count of the active auxiliary input.
+    pub key: Option<(usize, usize)>,
     /// Channels of the main output bus, 0 if there is none.
     pub out_channels: usize,
 }
 
-/// Ask for stereo main buses, switch the main buses on and every other
-/// audio bus off, and report what the plugin settled on.  Called on the
+/// Ask for stereo main buses and retain the first usable auxiliary input.
+/// Report what the plugin settled on. Called on the
 /// main thread while the component is inactive.
 pub fn setup_buses(
     component: &ComPtr<IComponent>,
@@ -330,8 +332,19 @@ pub fn setup_buses(
         let mut outs = wanted(OUTPUT, outputs, true);
         // A refusal leaves the plugin's own arrangement, read back below.
         processor.setBusArrangements(ins.as_mut_ptr(), inputs, outs.as_mut_ptr(), outputs);
+        let mut key = None;
         for index in 0..inputs {
-            component.activateBus(AUDIO, INPUT, index, TBool::from(index == 0 && effect));
+            let mut info: BusInfo = std::mem::zeroed();
+            let aux = effect
+                && index > 0
+                && key.is_none()
+                && component.getBusInfo(AUDIO, INPUT, index, &mut info) == kResultOk
+                && info.busType == vst3::Steinberg::Vst::BusTypes_::kAux as i32
+                && matches!(info.channelCount, 1 | 2);
+            let active = (index == 0 && effect) || aux;
+            if component.activateBus(AUDIO, INPUT, index, TBool::from(active)) == kResultOk && aux {
+                key = Some((index as usize, info.channelCount as usize));
+            }
         }
         for index in 0..outputs {
             component.activateBus(AUDIO, OUTPUT, index, TBool::from(index == 0));
@@ -350,6 +363,7 @@ pub fn setup_buses(
             }
         };
         Buses {
+            key,
             inputs: inputs as usize,
             outputs: outputs as usize,
             in_channels: channels(INPUT, effect && inputs > 0),
@@ -416,10 +430,12 @@ pub struct Vst3Processor {
     programs: ProgramMap,
     context: ProcessContext,
     max_frames: usize,
-    /// One entry per audio bus; only the main buses carry channels.
+    /// One entry per audio bus, including inactive buses.
+    key: Option<usize>,
+    main_channels: usize,
     inputs: Vec<AudioBusBuffers>,
     outputs: Vec<AudioBusBuffers>,
-    /// Channel pointers of the main buses, rewritten every block.
+    /// Main channels, then key channels. Pointers are rewritten every block.
     in_ptrs: Vec<*mut f32>,
     out_ptrs: Vec<*mut f32>,
     /// Our copy of the input, so the plugin never gets a pointer into
@@ -463,7 +479,14 @@ impl Vst3Processor {
             outputs,
             in_channels,
             out_channels,
+            key,
         } = setup.buses;
+        let mut inputs = buses(inputs, in_channels);
+        let mut total = in_channels;
+        if let Some((index, count)) = key {
+            inputs[index] = bus(count);
+            total += count;
+        }
         // SAFETY: `ProcessContext` is plain C data for which all-zero bytes
         // are a valid value.
         let mut context: ProcessContext = unsafe { std::mem::zeroed() };
@@ -484,11 +507,13 @@ impl Vst3Processor {
             programs: setup.programs,
             context,
             max_frames: setup.max_frames,
-            inputs: buses(inputs, in_channels),
+            inputs,
+            key: key.map(|(i, _)| i),
+            main_channels: in_channels,
             outputs: buses(outputs, out_channels),
-            in_ptrs: vec![std::ptr::null_mut(); in_channels],
+            in_ptrs: vec![std::ptr::null_mut(); total],
             out_ptrs: vec![std::ptr::null_mut(); out_channels],
-            in_bufs: vec![vec![0.0; setup.max_frames]; in_channels],
+            in_bufs: vec![vec![0.0; setup.max_frames]; total],
             out_extra: vec![vec![0.0; setup.max_frames]; out_channels.saturating_sub(2)],
         }
     }
@@ -605,19 +630,14 @@ impl Vst3Processor {
         }
     }
 
-    /// Point the main buses at this block's audio. A MIDI effect can have no audio buses.
+    /// Point active buses at this block. A MIDI effect can have no audio buses.
     fn fill_buffers(&mut self, block: &mut Block<'_>) {
-        match self.in_bufs.as_mut_slice() {
-            [] => {}
-            [mono] => {
-                let stereo = block.input[0].iter().zip(block.input[1]);
-                for (sample, (left, right)) in mono.iter_mut().zip(stereo) {
-                    *sample = (left + right) * 0.5;
-                }
-            }
-            [left, right, ..] => {
-                left[..block.input[0].len()].copy_from_slice(block.input[0]);
-                right[..block.input[1].len()].copy_from_slice(block.input[1]);
+        let count = self.main_channels;
+        let (main, key) = self.in_bufs.split_at_mut(count);
+        for (channels, samples) in [(main, block.input), (key, block.key)] {
+            let mono = channels.len() == 1;
+            for (ch, out) in channels.iter_mut().take(2).enumerate() {
+                crate::backend::copy_input(&mut out[..samples[0].len()], samples, mono, ch);
             }
         }
         for (pointer, buffer) in self.in_ptrs.iter_mut().zip(&mut self.in_bufs) {
@@ -638,8 +658,12 @@ impl Vst3Processor {
                 }
             }
         }
-        if let (Some(bus), false) = (self.inputs.first_mut(), self.in_ptrs.is_empty()) {
-            bus.__field0.channelBuffers32 = self.in_ptrs.as_mut_ptr();
+        let (main, key) = self.in_ptrs.split_at_mut(count);
+        if !main.is_empty() {
+            self.inputs[0].__field0.channelBuffers32 = main.as_mut_ptr();
+        }
+        if let Some(index) = self.key {
+            self.inputs[index].__field0.channelBuffers32 = key.as_mut_ptr();
         }
         if let Some(bus) = self.outputs.first_mut() {
             bus.silenceFlags = 0;
