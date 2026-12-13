@@ -885,6 +885,7 @@ fn ci_next_timeline_saved_loop_draft() {
         app.by_id("timeline.loop.end").value.as_deref(),
         Some("11520")
     );
+    let saved_x = app.by_id("timeline.loop.brace.start").center().unwrap().0;
     app.drag(&start, 25.0, 0.0);
     let from = app.until("the edited loop start", 5.0, |app| {
         app.tree()
@@ -901,6 +902,11 @@ fn ci_next_timeline_saved_loop_draft() {
         (region() == json!({"start":from,"end":11520})).then_some(())
     });
 
+    app.until("the loop brace to move and the menu to close", 5., |a| {
+        let tree = a.tree();
+        let x = tree.by_id("timeline.loop.brace.start")?.center()?.0;
+        (x > saved_x && tree.by_id("timeline.loop").is_none()).then_some(())
+    });
     open();
     app.drag(&app.by_id("timeline.loop.end"), -25.0, 0.0);
     let to = app.until("the end field to show the draft", 5.0, |app| {
