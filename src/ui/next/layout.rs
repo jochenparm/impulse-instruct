@@ -26,6 +26,13 @@ pub(super) fn show(
     workspace.browser.poll(&workspace.engine);
     let active = state.view;
     let full_stage = active == View::Stage;
+    if !full_stage
+        && workspace
+            .browser
+            .search_requested(root, state.browser, projects.has_dialog())
+    {
+        state.browser = true;
+    }
     if state.browser && !full_stage {
         let response = Panel::left("browser")
             .default_size(state.browser_width)

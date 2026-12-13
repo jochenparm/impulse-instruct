@@ -15,6 +15,106 @@ fn search(app: &App, words: &str) {
 }
 
 #[test]
+#[ignore = "auditions and loads a Library row on the private display and sound server"]
+fn ci_library_rows() {
+    use crate::producer::{project, submit};
+    use serde_json::json;
+
+    let app = App::start(Opts::default());
+    app.fullscreen();
+    submit(
+        &app,
+        json!([
+            {"cmd": "add_track", "name": "Bass"},
+            {"cmd": "add_track", "name": "Lead"}
+        ]),
+    );
+    app.click(&app.by_id("track.1.select"));
+    app.until("Lead selected", 5.0, |a| {
+        (a.tree().by_id("track.1.select")?.toggled == Some(true)).then_some(())
+    });
+    let before = project(&app);
+    app.expand_rail("browser");
+    let tabs = [
+        "instruments",
+        "effects",
+        "sounds",
+        "presets",
+        "styles",
+        "projects",
+        "files",
+    ];
+    for tab in tabs {
+        app.by_id(&format!("browser.group.{tab}"));
+    }
+    app.click(&app.by_id("browser.fold"));
+    for tab in tabs {
+        app.by_id(&format!("browser.folded.{tab}"));
+    }
+    app.shot("library-folded");
+    app.click(&app.by_id("browser.folded.effects"));
+    app.until("Library reopens on Effects", 5.0, |a| {
+        (a.tree().by_id("browser.heading")?.name()? == "Effects").then_some(())
+    });
+    app.click(&app.by_id("browser.fold"));
+    app.by_id("browser.folded.search");
+    app.key("ctrl+f");
+    app.until("focus the Library search", 5.0, |a| {
+        let t = a.tree();
+        (t.nodes.get(t.focused?)?.id.as_deref() == Some("browser.search")).then_some(())
+    });
+    app.type_text("test sine");
+    app.key("Escape");
+    let row = format!("browser.instruments.{SINE}");
+    let preview = format!("{row}.preview");
+    let play = app.until("Sine preview available", 10.0, |a| {
+        let t = a.tree();
+        let play = t.by_id(&preview)?;
+        (!play.disabled && t.by_id("browser.heading")?.name()? == "Instruments")
+            .then(|| play.clone())
+    });
+    let capture = app.start_recording();
+    app.click(&play);
+    app.until("Sine row is playing", 10.0, |a| {
+        let t = a.tree();
+        let progress: f32 = t
+            .by_id("browser.preview.progress")?
+            .value
+            .as_deref()?
+            .parse()
+            .ok()?;
+        (progress >= 0.25 && t.by_id(&preview)?.name()? == "Stop preview of KM Test Sine")
+            .then_some(())
+    });
+    app.shot("library-preview");
+    app.until("Sine preview complete", 15.0, |a| {
+        (a.tree().by_id(&preview)?.name()? == "Preview KM Test Sine").then_some(())
+    });
+    assert!(
+        sound::peak(&capture.finish()) > 0.001,
+        "the instrument preview was silent"
+    );
+    assert_eq!(project(&app), before, "preview changed the project");
+    app.double_click(&app.by_id(&row));
+    app.until("Sine loaded only on Lead", 10.0, |a| {
+        let p = project(a);
+        (p["tracks"][1]["instrument"]["plugin"] == SINE && p["tracks"][0] == before["tracks"][0])
+            .then_some(())
+    });
+    search(&app, "test octave");
+    let effect = "browser.effects.clap:kapellmeister.test.octave";
+    app.double_click(&app.by_id(effect));
+    app.until("a single MIDI effect on Lead", 10.0, |a| {
+        let p = project(a);
+        let inserts = p["tracks"][1]["inserts"].as_array()?;
+        (inserts.len() == 1
+            && inserts[0]["plugin"] == "clap:kapellmeister.test.octave"
+            && p["tracks"][0] == before["tracks"][0])
+            .then_some(())
+    });
+}
+
+#[test]
 #[ignore = "opens the window and auditions a plugin on the private sink"]
 fn ci_next_browser_sound_library() {
     let app = App::start(Opts::default());

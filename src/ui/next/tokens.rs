@@ -67,7 +67,10 @@ pub const PANEL_INSET: f32 = 10.0;
 /// The top bar's two rows; its panel adds its frame's margins.
 pub const TOP_HEIGHT: f32 = TOP_ROW_HEIGHT + BUTTON_HEIGHT;
 pub const TOP_ROW_HEIGHT: f32 = 58.0;
-pub const BROWSER_WIDTH: f32 = 260.0;
+pub const BROWSER_WIDTH: f32 = 340.0;
+pub const LIBRARY_ROW_HEIGHT: f32 = 48.0;
+pub const LIBRARY_MENU_WIDTH: f32 = 80.0;
+pub const LIBRARY_SEARCH_HEIGHT: f32 = 26.0;
 pub const BAND_WIDTH: f32 = 340.0;
 pub const DETAIL_HEIGHT: f32 = 280.0;
 pub const BROWSER_LIMITS: RangeInclusive<f32> = 216.0..=560.0;

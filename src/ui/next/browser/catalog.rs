@@ -72,7 +72,7 @@ pub(super) struct Item {
 }
 
 impl Item {
-    fn new(
+    pub(super) fn new(
         group: Group,
         key: &str,
         name: &str,
