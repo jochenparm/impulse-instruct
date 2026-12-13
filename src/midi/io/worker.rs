@@ -120,12 +120,32 @@ fn publish_offline(shared: &Shared, project: &Project) {
 /// Run the MIDI thread.  Without an ALSA sequencer it logs why and
 /// discards events.
 pub fn spawn(events: Consumer<Timed>, handle: Handle) -> JoinHandle<()> {
-    spawn_with_ports(events, handle, scan_ports)
+    spawn_with_input(events, handle, None)
 }
 
+/// Optionally restrict inputs to one sequencer address. Keep outputs and
+/// port-change notifications visible so hotplug and output lookup still work.
+pub fn spawn_with_input(
+    events: Consumer<Timed>,
+    handle: Handle,
+    input_source: Option<Addr>,
+) -> JoinHandle<()> {
+    start(events, handle, input_source, scan_ports)
+}
+
+#[cfg(test)]
 pub(crate) fn spawn_with_ports(
+    events: Consumer<Timed>,
+    handle: Handle,
+    ports: impl FnMut(Option<i32>) -> Result<Vec<PortInfo>, String> + Send + 'static,
+) -> JoinHandle<()> {
+    start(events, handle, None, ports)
+}
+
+fn start(
     mut events: Consumer<Timed>,
     handle: Handle,
+    input_source: Option<Addr>,
     mut ports: impl FnMut(Option<i32>) -> Result<Vec<PortInfo>, String> + Send + 'static,
 ) -> JoinHandle<()> {
     std::thread::Builder::new()
@@ -171,6 +191,12 @@ pub(crate) fn spawn_with_ports(
                 let mut view = routing.current_project(&output, &handle);
                 while let Some(input) = output.out.read() {
                     match input {
+                        // Addressed messages bypass subscriptions.
+                        Input::Midi { from, .. } | Input::SysEx { from, .. }
+                            if input_source.is_some_and(|source| source != from) =>
+                        {
+                            continue;
+                        }
                         Input::Changed => routing.rescan = true,
                         Input::ClientChanged(client) => {
                             routing.rescan |= routing.ports.iter().any(|p| p.client == client);
@@ -236,7 +262,15 @@ pub(crate) fn spawn_with_ports(
                 let rescan = std::mem::take(&mut routing.rescan);
                 if rescan {
                     match ports(Some(output.out.client())) {
-                        Ok(ports) => routing.ports = ports,
+                        Ok(mut ports) => {
+                            if let Some(source) = input_source {
+                                ports.retain_mut(|p| {
+                                    p.input &= p.addr() == source;
+                                    p.input || p.output
+                                });
+                            }
+                            routing.ports = ports;
+                        }
                         Err(e) => log::warn!("MIDI: cannot list ports: {e}"),
                     }
                     // Track outputs look their ports up again as well.

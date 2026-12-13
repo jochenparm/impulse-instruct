@@ -25,6 +25,8 @@ const POLL: Duration = Duration::from_millis(25);
 const START_SECS: f64 = 90.0;
 
 pub struct Opts {
+    /// Keep a private sequencer source for scenarios where the first CC matters.
+    pub midi_input: Option<alsa::seq::Addr>,
     /// Start a loopback OSC listener on a kernel-assigned port.
     pub osc: bool,
     /// Plugin files or bundles to offer (`.clap`, `.vst3`, `.lv2`).
@@ -44,6 +46,7 @@ pub struct Opts {
 impl Default for Opts {
     fn default() -> Self {
         Self {
+            midi_input: None,
             osc: false,
             plugins: vec![test_plugin()],
             model: None,
@@ -237,7 +240,7 @@ impl App {
 
         let inherited = |name: &str| std::env::var(name).unwrap_or_default();
         let path = |p: &Path| p.display().to_string();
-        let env = vec![
+        let mut env = vec![
             ("PATH", format!("{}:{}", bin.display(), inherited("PATH"))),
             ("DISPLAY", inherited("DISPLAY")),
             ("XAUTHORITY", inherited("XAUTHORITY")),
@@ -266,6 +269,12 @@ impl App {
             ("GTK_USE_PORTAL", "0".into()),
             ("JACK_NO_START_SERVER", "1".into()),
         ];
+        if let Some(input) = opts.midi_input {
+            env.push((
+                "KM_TEST_MIDI_INPUT",
+                format!("{}:{}", input.client, input.port),
+            ));
+        }
         // 256 frames: at 128 every underrun of ALSA's pulse plugin stalls the
         // callback for about two seconds.
         let mut args = vec![
