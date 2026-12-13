@@ -267,6 +267,48 @@ fn triangle(ui: &Ui, rect: Rect, color: Color32, filled: bool) {
     }
 }
 
+/// The last row scrolls with the cells but always appends to the live project.
+pub(super) fn add(ui: &Ui, rect: Rect, frame: &Frame<'_>, track: Option<&Track>) {
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let (id, label) = match track {
+        Some(track) => (
+            format!("track.{}.scene-clip.add", track.id.0),
+            format!("Add a clip on {} in a new scene", track.name),
+        ),
+        None => ("scene.add".into(), "Add an empty scene".into()),
+    };
+    let r = ui.interact(rect, ui.make_persistent_id(&id), Sense::click());
+    r.widget_info(|| WidgetInfo::labeled(Role::Button, r.enabled(), &label));
+    let r = named(r, &id).on_hover_text(label);
+    let active = r.hovered() || r.has_focus();
+    kit::dashed(
+        ui,
+        rect,
+        if active {
+            t::TEXT_MUTED
+        } else {
+            t::LINE_STRONG
+        },
+    );
+    ui.painter_at(rect).text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        "+",
+        FontId::proportional(t::ICON_SIZE),
+        if active { t::TEXT } else { t::TEXT_MUTED },
+    );
+    if kit::clicked_on(&r, (frame.view.epoch(), frame.project.rev)) {
+        match track {
+            Some(track) => frame.create_clip(track, create::Destination::NewScene, None),
+            None => frame
+                .handle
+                .user("Add scene", create::new_scene(frame.project)),
+        }
+    }
+}
+
 pub(super) fn draw(
     ui: &mut Ui,
     rect: Rect,
@@ -674,7 +716,7 @@ fn assign_menu(
     )
     .clicked()
     {
-        frame.create_clip(track, Some(scene), open);
+        frame.create_clip(track, create::Destination::Slot(scene.id), open);
         ui.close();
     }
     if let Some(&clip) = scene.clips.get(&track.id) {

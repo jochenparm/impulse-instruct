@@ -90,17 +90,14 @@ impl Frame<'_> {
     fn create_clip(
         &self,
         track: &Track,
-        scene: Option<&Scene>,
+        dest: create::Destination,
         open: Option<&super::context::Open>,
     ) {
         let cell = Cell {
             track: track.id,
-            scene: scene.map(|s| s.id),
+            scene: dest.scene(self.project),
             clip: ClipId(self.project.next_id),
         };
-        let dest = cell
-            .scene
-            .map_or(create::Destination::Unassigned, create::Destination::Slot);
         let reply = match open {
             Some(target) => target.submit(self.handle, dest.transaction(self.project, track.id)),
             None => create::submit(self.handle, self.view.epoch(), self.project, track.id, dest),
@@ -258,14 +255,6 @@ pub(super) fn show(
                 }
             });
         named(picker.response, "scenes.quantize");
-        if kit::button(ui, "scene.add", "Add scene").clicked() {
-            handle.user(
-                "Add scene",
-                Command::AddScene {
-                    name: format!("Scene {}", project.scenes.len() + 1),
-                },
-            );
-        }
         if kit::button(ui, "track.add", "Add track").clicked() {
             add_track();
         }
@@ -341,7 +330,7 @@ pub(super) fn show(
         .auto_shrink([false, false])
         .show_viewport(&mut content, |ui, viewport| {
             let origin = ui.max_rect().min;
-            ui.set_min_size(vec2(pitch * (n + 1) as f32, row * rows.len() as f32));
+            ui.set_min_size(vec2(pitch * (n + 1) as f32, row * (rows.len() + 1) as f32));
             let background = ui.interact(
                 ui.clip_rect(),
                 ui.make_persistent_id("scene-grid-background"),
@@ -390,7 +379,7 @@ pub(super) fn show(
                             .is_some()
                         {
                             workspace.selection.scene_cursor(track.id, scene.id);
-                            frame.create_clip(track, Some(scene), None);
+                            frame.create_clip(track, create::Destination::Slot(scene.id), None);
                             egui::Popup::close_all(ui.ctx());
                         } else if let Some(band) = Band::start(&response, origin) {
                             state.band = Some(band);
@@ -399,6 +388,13 @@ pub(super) fn show(
                         }
                     }
                 }
+            }
+            for ti in tracks.clone().take_while(|&i| i < project.tracks.len()) {
+                let rect = Rect::from_min_size(
+                    origin + vec2(ti as f32 * pitch, rows.len() as f32 * row),
+                    vec2(t::SCENE_TRACK_WIDTH, t::CLIP_HEIGHT),
+                );
+                cells::add(ui, rect, &frame, Some(&columns[ti]));
             }
             if let Some(band) = state.band {
                 if let Some((rect, released)) = band.bounds(ui, origin, ui.clip_rect()) {
@@ -451,6 +447,12 @@ pub(super) fn show(
             kit::dashed(&band, full, if agent { t::AGENT } else { t::TEXT_MUTED });
         }
     }
+    let add_row = Rect::from_min_size(
+        pos2(avail.left(), origin.y + rows.len() as f32 * row),
+        vec2(label_width - t::SPACE_XS, t::CLIP_HEIGHT),
+    );
+    let plus = child(ui, "new scene", add_row, labels);
+    cells::add(&plus, add_row, &frame, None);
     let corner = Rect::from_min_max(avail.min, pos2(split - t::SPACE_XS, top));
     ui.painter_at(corner).text(
         corner.left_center() + egui::Vec2::X * t::SPACE_SM,
