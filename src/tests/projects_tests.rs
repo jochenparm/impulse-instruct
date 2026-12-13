@@ -1484,6 +1484,111 @@ fn a_delayed_settled_edit_survives_tempo_changes_and_retired_helpers_cannot_repl
 }
 
 #[test]
+fn an_admitted_load_finishes_before_close_and_later_loads_leave_the_sound_untouched() {
+    use super::engine_tests::{SINE, sine_rig, sine_state};
+    use crate::engine::supervisor::CaptureAt;
+    use crossbeam_channel::bounded;
+
+    let Some(mut rig) = sine_rig() else { return };
+    let home = test_dir("close-during-load");
+    let projects = Handle::start(rig.handle.clone(), home.clone()).unwrap();
+    let folder = home.join("projects").join(projects.status().name);
+    let (closing, capture_queued) = bounded(1);
+    let supervisor = rig.supervisor.clone();
+    projects.bind_capture(
+        supervisor.engine_instance(),
+        Arc::new(move |epoch, revision, at, timeout| {
+            let result = supervisor.capture_boundary(epoch, revision, at)?;
+            if at == CaptureAt::Close {
+                closing.send(()).unwrap();
+            }
+            result.recv_timeout(timeout).unwrap()
+        }),
+    );
+    projects.attach_engine(&rig.supervisor);
+    let track = TrackId(0);
+    let slot = SlotKey::Instrument { track };
+    rig.submit(vec![
+        Command::AddTrack {
+            name: "Part".into(),
+            role: None,
+        },
+        Command::SetInstrument {
+            track,
+            plugin: Some(SINE.into()),
+        },
+    ]);
+    crate::agent::wait_for_instrument(&rig.handle, track, SINE, WAIT).unwrap();
+    rig.run(4);
+    rig.supervisor
+        .slot_set_state(slot, sine_state(0.375, 0.))
+        .unwrap();
+    projects.checkpoint("Before", Author::User).unwrap();
+    let before = rig.handle.view();
+
+    // Pause after the real helper applied the sound, until Close has queued
+    // its final capture at the previous revision.
+    let (applied, load) = bounded(1);
+    let h = rig.handle.clone();
+    rig.supervisor
+        .on_sound_change(Arc::new(move |event, cursor| {
+            if let Some(cursor) = cursor {
+                if event.bytes == Some(sine_state(0.25, 0.)) {
+                    applied.send(()).unwrap();
+                    capture_queued.recv_timeout(WAIT).unwrap();
+                }
+                h.loaded_sound(event, cursor).recv_timeout(WAIT).unwrap()
+            } else {
+                h.settled_sound(event);
+                Ok(())
+            }
+        }));
+    let loader = rig.supervisor.clone();
+    let worker = std::thread::spawn(move || loader.slot_set_state(slot, sine_state(0.25, 0.)));
+    load.recv_timeout(WAIT).unwrap();
+    projects.close(WAIT).unwrap();
+    worker.join().unwrap().unwrap();
+
+    let after = rig.handle.view();
+    let expected = vec![(slot, SINE.to_owned(), sine_state(0.25, 0.))];
+    assert_ne!(after.current_step, before.current_step);
+    assert_eq!(after.history_sounds.seeds(), expected);
+    assert_eq!(
+        reopen_repo(&folder).unwrap().unwrap().content.states,
+        expected
+    );
+
+    // Only the final capture can follow the load, and only from this Close.
+    for (at, rev) in [
+        (CaptureAt::Checkpoint, before.session.project.rev),
+        (CaptureAt::Close, before.session.project.rev - 1),
+    ] {
+        assert!(
+            rig.supervisor
+                .capture_boundary(after.epoch(), rev, at)
+                .unwrap()
+                .recv_timeout(WAIT)
+                .unwrap()
+                .is_err()
+        );
+    }
+
+    // After the capture guard drops, a new load still stops before SetState.
+    assert_eq!(
+        rig.supervisor
+            .slot_set_state(slot, sine_state(0.75, 0.))
+            .unwrap_err(),
+        conductor::CLOSING
+    );
+    assert_eq!(
+        rig.supervisor.slot_state(slot).unwrap(),
+        sine_state(0.25, 0.)
+    );
+    assert_eq!(rig.handle.view().current_step, after.current_step);
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
 fn a_close_rejects_later_edits_before_awaiting_the_final_plugin_bytes() {
     use crate::engine::supervisor::CaptureAt;
     use crossbeam_channel::bounded;
