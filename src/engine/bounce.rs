@@ -548,25 +548,9 @@ pub fn arranged_end(project: &Project) -> Option<u64> {
 /// Write `frames` as a 32-bit float stereo WAV file.
 pub fn write_wav(path: &Path, sample_rate: u32, frames: &[[f32; 2]]) -> Result<(), String> {
     let failed = |e: std::io::Error| format!("cannot write {}: {e}", path.display());
-    let data = u32::try_from(frames.len() * 8)
-        .ok()
-        .filter(|d| *d <= u32::MAX - 36)
+    let header = crate::audio::stereo_header(sample_rate, frames.len())
         .ok_or_else(|| format!("{} would be over 4 GB", path.display()))?;
     let mut out = std::io::BufWriter::new(std::fs::File::create(path).map_err(failed)?);
-    let mut header = Vec::with_capacity(44);
-    header.extend_from_slice(b"RIFF");
-    header.extend_from_slice(&(36 + data).to_le_bytes());
-    header.extend_from_slice(b"WAVEfmt ");
-    header.extend_from_slice(&16u32.to_le_bytes());
-    // IEEE float, two channels, eight bytes a frame.
-    header.extend_from_slice(&3u16.to_le_bytes());
-    header.extend_from_slice(&2u16.to_le_bytes());
-    header.extend_from_slice(&sample_rate.to_le_bytes());
-    header.extend_from_slice(&(sample_rate * 8).to_le_bytes());
-    header.extend_from_slice(&8u16.to_le_bytes());
-    header.extend_from_slice(&32u16.to_le_bytes());
-    header.extend_from_slice(b"data");
-    header.extend_from_slice(&data.to_le_bytes());
     out.write_all(&header).map_err(failed)?;
     for [l, r] in frames {
         out.write_all(&l.to_le_bytes()).map_err(failed)?;

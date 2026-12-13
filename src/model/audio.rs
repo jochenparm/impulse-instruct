@@ -46,6 +46,8 @@ pub struct Pcm {
     /// Analysis always describes the original file, even at a different output rate.
     pub rhythm: Arc<Rhythm>,
     pub(crate) original: Option<Arc<Pcm>>,
+    /// The journal releases the encoded bytes after syncing the immutable file.
+    pub(crate) pending: Option<Arc<std::sync::Mutex<Vec<u8>>>>,
 }
 
 impl Pcm {
@@ -56,6 +58,7 @@ impl Pcm {
             rhythm,
             peaks: Peaks::new(&samples),
             original: None,
+            pending: None,
             samples,
         }
     }
@@ -66,6 +69,7 @@ impl Pcm {
             peaks: Peaks::new(&samples),
             rhythm: original.rhythm.clone(),
             original: Some(original),
+            pending: None,
             samples,
         }
     }
