@@ -83,6 +83,10 @@ Arm one or more tracks on the mixer strips or in the Timeline headers. Each arme
 
 Arming leaves Undo history alone. Removing a track disarms it. **Studio → MIDI → Record** selects a single track instead. In that mode **Play** starts a new clip and **Stop** finishes it. With mixer arms, **Play** alone only starts playback.
 
+On the **Timeline**, select a clip with takes to see its passes below the track. Drag across a pass to use that range in the clip. The newest pass fills gaps. Every placement of the clip shares those choices. Delete a pass with its trash button, or use **Flatten comp** in the track header to keep just the assembled notes and expression. Each action takes one **Undo**.
+
+Click the headphones to hear one pass through the track's instrument and MIDI output. Click again to return to the mix or to stop if playback was stopped. Bounces and exported stems use the assembled clip. The band's listening pauses during the solo and its processing delay. Once the mix resumes, the band can hear any echo or reverb that is still ringing out.
+
 Under **Studio → Devices → Controller learning**, select the track and plugin parameter, choose **Learn controller**, then turn the hardware knob.
 
 Click the **Metronome** beside the time signature to hear the beat during playback. Hover, hold or right-click it to adjust volume and the first-beat accent. The click goes only to your monitoring output. Recordings, exports, stems and the band's listening stay free of it.

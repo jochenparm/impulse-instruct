@@ -387,6 +387,7 @@ fn audition_reaches_the_device_but_stays_out_of_listening_and_stems() {
     let Created::Clip(clip) = done.created[0] else {
         panic!("no clip")
     };
+    rig.add_delay(StripRef::Track { track: TRACK });
     let track = ListenPoint::Track(TRACK);
     rig.supervisor.listen(track, 1.0).unwrap();
     let stem = rig.supervisor.stem(track).unwrap();

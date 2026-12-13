@@ -5,6 +5,154 @@ use crate::{
 use serde_json::json;
 
 #[test]
+#[ignore = "pick and audition Timeline passes on a private display"]
+fn ci_timeline_comp() {
+    let app = App::start(Opts {
+        no_audio: true,
+        private_midi: true,
+        ..Default::default()
+    });
+    app.fullscreen();
+    app.click(&app.by_id("view.timeline"));
+    let track = command(&app, json!({"cmd":"add_track","name":"Voice"}))["created"][0]["track"]
+        .as_u64()
+        .unwrap();
+    command(
+        &app,
+        json!({"cmd":"set_track_color","track":track,"color":10}),
+    );
+    let bar = 3840;
+    let takes = [60, 65, 68].map(|pitch| {
+        let notes: Vec<_> = (0..32)
+            .map(|i| {
+                json!({
+                    "pitch":pitch + [0,4,7,9,7,3,7,4][i%8],"start":i*480,"len":360
+                })
+            })
+            .collect();
+        json!({"notes":notes,"midi":[]})
+    });
+    let clip = command(
+        &app,
+        json!({"cmd":"record_takes","track":track,"name":"Hook","len":4*bar,"takes":takes}),
+    )["created"][0]["clip"]
+        .as_u64()
+        .unwrap();
+    command(
+        &app,
+        json!({"cmd":"place_clip","clip":clip,"start":bar,"len":4*bar}),
+    );
+    let base = format!("timeline.comp.{clip}");
+    let lane = |take| format!("{base}.take.{take}");
+    let click = |id: &str| app.click(&app.by_id(id));
+    let project = || app.get("/api/project").1;
+    let part = || project()["project"]["tracks"][0]["clips"][0].clone();
+    let revision = || project()["project"]["rev"].as_u64().unwrap();
+    let painted = || {
+        let frame = app.tree().frame;
+        app.until("render the changed take lanes", 5., |a| {
+            (a.tree().frame > frame).then_some(())
+        });
+    };
+    let wait = |what: &str, check: &dyn Fn() -> bool| {
+        app.until(what, 10., |_| check().then_some(()));
+        painted();
+    };
+    let drag = |take, from: f64, to: f64, held: &dyn Fn()| {
+        let mut node = app.by_id(&lane(take));
+        let [left, top, right, bottom] = node.bounds.unwrap();
+        let x = left + from * (right - left);
+        node.bounds = Some([x, top, x, bottom]);
+        app.drag_then(&node, (to - from) * (right - left), 0., held);
+    };
+    app.by_id(&lane(1));
+    painted();
+    drag(2, 0.02, 0.49, &|| {});
+    let first = json!([{"take":2,"from":0,"to":2*bar}]);
+    wait("first two bars from pass 2", &|| {
+        part()["comp"]["picks"] == first
+    });
+    drag(1, 0.98, 0.75, &|| {
+        app.shot("comp-picking");
+    });
+    wait("last bar from pass 1", &|| {
+        part()["comp"]["picks"][1] == json!({"take":1,"from":3*bar,"to":4*bar})
+    });
+    let assembled = part();
+    for (i, pitch) in [(0, 65), (16, 68), (24, 60)] {
+        assert_eq!(assembled["notes"][i]["pitch"], pitch);
+    }
+    app.shot("comp-lanes");
+    app.key("ctrl+z");
+    wait("one Undo removes one pick", &|| {
+        part()["comp"]["picks"] == first
+    });
+    app.key("ctrl+shift+z");
+    wait("Redo restores the chosen ranges", &|| part() == assembled);
+    let at = revision();
+    click(&format!("{}.solo", lane(1)));
+    wait("only Take 1 is playing", &|| {
+        project()["performance"]["audition"]["take"] == 1
+    });
+    click(&format!("{}.solo", lane(2)));
+    wait("audition switched to Take 2", &|| {
+        project()["performance"]["audition"]["take"] == 2
+    });
+    click(&format!("{}.solo", lane(2)));
+    wait("audition ended", &|| {
+        project()["performance"]["playing"] == false
+    });
+    assert_eq!(revision(), at);
+    click(&format!("{}.delete", lane(1)));
+    wait("newest fills the deleted take's range", &|| {
+        part()["comp"]["takes"].as_array().unwrap().len() == 2 && part()["comp"]["picks"] == first
+    });
+    app.key("ctrl+z");
+    wait("Undo restores the deleted take", &|| part() == assembled);
+    drag(1, 0.1, 0.5, &|| {
+        command(&app, json!({"cmd":"delete_take","clip":clip,"take":2}));
+        painted();
+    });
+    assert!(
+        part()["comp"]["picks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|p| p["from"] == 3 * bar)
+    );
+    app.key("ctrl+z");
+    wait("the interrupted gesture left no edit", &|| {
+        part() == assembled
+    });
+    app.resize(800, 500);
+    app.by_id(&format!("{base}.flatten"));
+    app.shot("comp-minimum");
+    click(&format!("{base}.flatten"));
+    wait("flatten removes takes", &|| part()["comp"].is_null());
+    assert_eq!(part()["notes"], assembled["notes"]);
+    assert!(app.tree().by_id(&lane(3)).is_none());
+    app.key("ctrl+z");
+    wait("Undo restores the comp", &|| part() == assembled);
+    let top = app.by_id(&format!("timeline.track.{track}.lane"));
+    let visible = || {
+        let tree = app.tree();
+        (1..=3).all(|id| {
+            tree.by_id(&lane(id))
+                .and_then(|n| n.bounds)
+                .is_some_and(|b| b[1] >= 205. && b[3] < 490.)
+        })
+    };
+    for _ in 0..10 {
+        if visible() {
+            break;
+        }
+        app.scroll_down(&top);
+    }
+    wait("all the passes at minimum height", &visible);
+    app.shot("comp-minimum-lanes");
+}
+
+#[test]
 #[ignore = "Timeline controls and Browser drops in a real window"]
 fn ci_timeline_track_handles() {
     use crate::{

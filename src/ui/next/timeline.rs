@@ -5,6 +5,7 @@ mod geometry;
 mod header;
 mod lanes;
 mod locators;
+mod takes;
 #[cfg(test)]
 mod tests;
 
@@ -228,6 +229,7 @@ pub(super) fn show(
             };
             let mut rows = Vec::with_capacity(project.tracks.len());
             let mut headers = Vec::with_capacity(project.tracks.len());
+            let mut sources = Vec::with_capacity(project.tracks.len());
             for track in &project.tracks {
                 let (head, lane) = row(ui, labels, "", TIMELINE_TRACK_HEIGHT);
                 rows.push((track.as_ref(), lane));
@@ -242,7 +244,6 @@ pub(super) fn show(
                     state.detail = true;
                     selection.track(track.id);
                 }
-                headers.push(name);
                 state.detail |=
                     timeline.lane(ui, Axis { rect: lane, ..axis }, track, &frame, selection);
                 let painter = ui.painter_at(lane);
@@ -258,6 +259,9 @@ pub(super) fn show(
                         Stroke::new(STROKE_WIDTH, TEXT),
                     );
                 }
+                let source = timeline.take_lanes(ui, &frame, axis, labels, track, selection);
+                headers.push(name);
+                sources.push(source);
                 if let Some(future) = upcoming.and_then(|u| u.project.track(track.id)) {
                     lanes::preview(ui, axis, labels, future, Some(track), frame.preview_color(future));
                 }
@@ -283,9 +287,9 @@ pub(super) fn show(
             timeline.finish_band(ui, axis, &rows, &frame, selection);
             // A later track or lane can change focus. Paint and announce every
             // header from the selection that won this frame.
-            for (track, name) in project.tracks.iter().zip(&headers) {
+            for ((track, name), source) in project.tracks.iter().zip(&headers).zip(sources) {
                 let selected = matches!(selection.focus, Selection::Track(id) | Selection::Clip(id, _) if id == track.id);
-                lanes::track_header(ui, track, selected, name, &frame);
+                lanes::track_header(timeline, ui, track, selected, name, &frame, source.as_ref());
             }
             if let Some(upcoming) = upcoming {
                 for track in upcoming
