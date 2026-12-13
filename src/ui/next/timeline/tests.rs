@@ -1,6 +1,66 @@
 use super::*;
 use crate::model::{ClipId, Role};
 
+#[test]
+fn headers_agree_on_the_frame_that_selects_a_track_or_placement() {
+    use crate::{
+        agent,
+        api::EngineApi,
+        command, conductor,
+        ui::next::screen_tests::{Screen, press, release},
+    };
+    use egui::accesskit::Toggled::{False, True};
+
+    let (handle, _clock, _thread) =
+        conductor::spawn(command::Session::default(), Box::new(|_| true));
+    external_edit(
+        &handle,
+        serde_json::json!([
+            {"cmd":"add_track","name":"Bass"},
+            {"cmd":"add_track","name":"Keys"},
+            {"cmd":"add_clip","track":0,"name":"Loop"},
+            {"cmd":"place_clip","clip":2,"start":0,"len":3840}
+        ]),
+    );
+    let view = handle.view();
+    let engine = EngineApi::default();
+    let agent = agent::spawn_with(
+        handle.clone(),
+        engine.registry.clone(),
+        agent::scripted_models(vec![], vec![]),
+        agent::outside::Outside::new(None, std::env::temp_dir().join("km-timeline-headers"))
+            .without_provider(),
+    );
+    let mut workspace = Workspace {
+        handle: handle.in_epoch(view.epoch()),
+        engine,
+        agent,
+        selection: Default::default(),
+        clipboard: Default::default(),
+        gallery: Default::default(),
+        studio: Default::default(),
+        timeline: Default::default(),
+        browser: Default::default(),
+        editors: Default::default(),
+        devices: Default::default(),
+        band: Default::default(),
+    };
+    workspace.selection.track(TrackId(0));
+    let mut window = WindowState::default();
+    let screen = Screen::new(vec2(1200.0, 800.0));
+    let mut draw = |events| screen.frame(events, |ui| show(ui, &mut window, &mut workspace, &view));
+    for (target, expected) in [
+        ("track.1.select", [False, True]),
+        ("timeline.placement.0.0", [True, False]),
+    ] {
+        let at = draw(vec![])[target].rect.center();
+        draw(press(at));
+        let released = draw(release(at));
+        let states = ["track.0.select", "track.1.select"].map(|id| released[id].toggled.unwrap());
+        assert_eq!(states, expected, "on release of {target}");
+    }
+}
+
 fn external_edit(handle: &Handle, cmds: serde_json::Value) {
     handle
         .submit(Transaction {

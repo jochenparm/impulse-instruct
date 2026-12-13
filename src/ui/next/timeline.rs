@@ -224,7 +224,8 @@ pub(super) fn show(
                 agent_preview,
                 origin: ui.max_rect().min,
             };
-            let mut rows = Vec::new();
+            let mut rows = Vec::with_capacity(project.tracks.len());
+            let mut headers = Vec::with_capacity(project.tracks.len());
             for track in &project.tracks {
                 let (head, lane) = row(ui, labels, "", CLIP_HEIGHT);
                 rows.push((track.as_ref(), lane));
@@ -240,8 +241,7 @@ pub(super) fn show(
                     state.detail = true;
                     selection.track(track.id);
                 }
-                let selected = matches!(selection.focus, Selection::Track(id) | Selection::Clip(id, _) if id == track.id);
-                lanes::track_header(ui, head, track, selected, &name);
+                headers.push(name);
                 state.detail |=
                     timeline.lane(ui, Axis { rect: lane, ..axis }, track, &frame, selection);
                 let painter = ui.painter_at(lane);
@@ -280,6 +280,12 @@ pub(super) fn show(
                 }
             }
             timeline.finish_band(ui, axis, &rows, &frame, selection);
+            // A later track or lane can change focus. Paint and announce every
+            // header from the selection that won this frame.
+            for ((track, _), name) in rows.iter().zip(headers) {
+                let selected = matches!(selection.focus, Selection::Track(id) | Selection::Clip(id, _) if id == track.id);
+                lanes::track_header(ui, name.rect, track, selected, &name);
+            }
             if let Some(upcoming) = upcoming {
                 for track in upcoming
                     .project
