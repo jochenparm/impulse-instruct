@@ -566,6 +566,39 @@ fn graphical_rules(app: &App, route: u64) {
         });
     });
     assert_eq!(saved()[0]["then"][0]["semitones"], 7);
+    let extreme = json!([{"when":{}, "then":[
+        {"action":"transpose","semitones":-128},
+        {"action":"velocity","min":1,"max":127,"gamma":500.0},
+        {"action":"velocity","min":1,"max":127,"gamma":0.001}
+    ]}]);
+    crate::producer::submit(
+        app,
+        json!([{"cmd":"set_route","route":route,"rules":extreme}]),
+    );
+    let before = saved();
+    let frame = app.tree().frame;
+    app.until("the imported rules are displayed", 5., |app| {
+        let tree = app.tree();
+        (tree.frame > frame && tree.by_id(&id)?.name()? == "Rules (1)").then_some(())
+    });
+    click("");
+    for (i, field) in ["transpose", "gamma", "gamma"].iter().enumerate() {
+        let chip = format!(".0.action.{i}");
+        click(&chip);
+        let popup = format!("{id}{chip}.{field}");
+        app.by_id(&popup);
+        app.key("Escape");
+        app.until("action popup closed", 5., |app| {
+            app.tree().by_id(&popup).is_none().then_some(())
+        });
+    }
+    click(".apply");
+    crate::producer::submit(app, json!([{"cmd":"set_tempo","bpm":132}]));
+    assert_eq!(
+        saved(),
+        before,
+        "inspecting a valid action changed its value"
+    );
     app.resize(800, 500);
     app.shot("studio-routing-minimum");
 }
