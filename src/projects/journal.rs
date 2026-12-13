@@ -821,6 +821,7 @@ impl Worker {
         id: u64,
         snapshot: &crate::conductor::history::Snapshot,
     ) -> Result<(), Fail> {
+        super::media::save_recordings(&self.git.dir, &snapshot.project)?;
         let mut states = snapshot.sounds.seeds();
         // An explicitly empty engine sound clears the state file.
         states.retain(|(_, _, bytes)| !bytes.is_empty());
@@ -911,6 +912,8 @@ impl Worker {
         if self.history_enabled && self.catalog.cursor == Some(step.id) {
             return Ok(());
         }
+        // Never publish a reference until its take has reached durable storage.
+        super::media::save_recordings(&self.git.dir, &session.project)?;
         let content = Content::of(&session.project, &session.perf, states.seeds());
         let mut next = super::folder::files(&content)?;
         if !self.history_enabled {
@@ -1314,6 +1317,8 @@ impl Worker {
         }
         let idle = self.git.wait_for_orphans().map_err(String::from)?;
         super::recovery::duplicate_folder(&self.git.dir, path, &files)?;
+        // A rescued copy must include takes the outgoing journal could not save.
+        super::media::copy_recordings(path, &session.project)?;
         drop(idle);
         let copy = Git {
             dir: path.to_owned(),
@@ -1406,6 +1411,7 @@ impl Worker {
         if !force {
             self.retry_writes()?;
         }
+        super::media::save_recordings(&self.git.dir, &session.project)?;
         let content = Content::of(
             &session.project,
             &session.perf,
@@ -1448,6 +1454,7 @@ impl Worker {
 
     fn commit_session(&mut self, session: &Session, entry: &LogEntry) -> Result<(), Fail> {
         self.retry_pending()?;
+        super::media::save_recordings(&self.git.dir, &session.project)?;
         let content = Content::of(
             &session.project,
             &session.perf,

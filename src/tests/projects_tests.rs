@@ -3272,3 +3272,62 @@ fn original_media_stays_out_of_git_and_follows_history_copies_and_exports() {
     assert_eq!(fs::read(&archive).unwrap(), saved);
     projects.close(WAIT).unwrap();
 }
+
+#[test]
+fn recorded_sources_reach_disk_before_their_reference_and_reopen_bit_exactly() {
+    use crate::model::{AudioClip, audio::MediaRef};
+    let home = test_dir("recorded-source");
+    let (h, projects) = start(&home);
+    let rate = projects.sample_rate();
+    let frames = vec![[1.25, -0.5], [-0.0, 0.0], [0.123456, -0.75]];
+    let source = MediaRef::recorded(rate, frames.clone()).unwrap();
+    let file = home
+        .join("projects")
+        .join(projects.status().name)
+        .join("media")
+        .join(format!("{}.wav", source.sha256));
+    assert!(!file.exists());
+    edit(
+        &h,
+        vec![
+            Command::AddAudioTrack {
+                name: "Voice".into(),
+                role: None,
+            },
+            Command::AddAudioClip {
+                track: TrackId(0),
+                name: "Pass".into(),
+                len: 1,
+                audio: Arc::new(AudioClip::new(source.clone())),
+            },
+        ],
+    );
+    projects.close(WAIT).unwrap();
+    assert_eq!(
+        crate::projects::media::digest(&std::fs::read(&file).unwrap()),
+        source.sha256
+    );
+    let (h, projects) = start(&home);
+    let current = h.view();
+    let loaded = &current.session.project.tracks[0].clips[0]
+        .audio
+        .as_ref()
+        .unwrap()
+        .media;
+    assert_eq!(*loaded, source);
+    let reopened = &loaded.pcm().unwrap().samples;
+    assert_eq!(
+        reopened
+            .iter()
+            .map(|frame| frame.map(f32::to_bits))
+            .collect::<Vec<_>>(),
+        frames
+            .iter()
+            .map(|frame| frame.map(f32::to_bits))
+            .collect::<Vec<_>>()
+    );
+    projects.close(WAIT).unwrap();
+    for invalid in [vec![], vec![[f32::NAN, 0.]]] {
+        assert!(MediaRef::recorded(rate, invalid).is_err());
+    }
+}
