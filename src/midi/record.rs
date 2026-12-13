@@ -130,6 +130,53 @@ impl FinishedPass {
     }
 }
 
+/// A short view of the latest notes for the window. Only the MIDI worker writes it.
+#[derive(Default)]
+pub(crate) struct Monitor {
+    draft: std::sync::RwLock<Option<Arc<Draft>>>,
+    notice: std::sync::Mutex<Option<String>>,
+}
+
+impl Monitor {
+    pub(crate) fn show(&self, pass: Option<&Pass>) {
+        let draft = pass.and_then(Pass::draft).map(Arc::new);
+        *self.draft.write().unwrap_or_else(|e| e.into_inner()) = draft;
+    }
+
+    pub(crate) fn draft(&self, pass: &Arc<ScenePass>) -> Option<Arc<Draft>> {
+        self.draft
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .filter(|d| Arc::ptr_eq(&d.pass, pass))
+            .cloned()
+    }
+
+    pub(crate) fn failed(&self, reason: String) {
+        log::error!("Could not save recording: {reason}");
+        self.notify(format!("Could not save recording. {reason}"));
+    }
+
+    pub(crate) fn notify(&self, message: String) {
+        *self.notice.lock().unwrap_or_else(|e| e.into_inner()) = Some(message);
+    }
+
+    pub(crate) fn take_notice(&self) -> Option<String> {
+        self.notice.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+}
+
+pub(crate) struct Draft {
+    pass: Arc<ScenePass>,
+    pub notes: BTreeMap<TrackId, Vec<DraftNote>>,
+}
+
+pub(crate) struct DraftNote {
+    pub start: u64,
+    pub end: Option<u64>,
+    pub key: u8,
+}
+
 pub(crate) struct Pass {
     destination: Destination,
     takes: BTreeMap<TrackId, Take>,
@@ -151,6 +198,40 @@ impl Pass {
         Some(Self {
             destination: Destination::Studio(track.id, track.allocation.clone()),
             takes: BTreeMap::from([(track.id, Take::new(track.id))]),
+        })
+    }
+
+    fn draft(&self) -> Option<Draft> {
+        let Destination::Scene(pass) = &self.destination else {
+            return None;
+        };
+        let notes = self
+            .takes
+            .iter()
+            .map(|(&id, t)| {
+                // A miniature has 48 columns and eight rows. Bound the worker's copy
+                // independently of the duration of a take.
+                let recent = t
+                    .notes
+                    .iter()
+                    .rev()
+                    .take(48 * 8)
+                    .map(|&(start, end, key, _)| DraftNote {
+                        start: start.round() as u64,
+                        end: Some(end.round() as u64),
+                        key,
+                    });
+                let held = t.held.iter().map(|(&key, &(start, _))| DraftNote {
+                    start: start.round() as u64,
+                    end: None,
+                    key,
+                });
+                (id, recent.chain(held).collect())
+            })
+            .collect();
+        Some(Draft {
+            pass: pass.clone(),
+            notes,
         })
     }
 
@@ -193,6 +274,10 @@ impl Pass {
             recordings: clips,
         })
     }
+}
+
+pub(crate) fn clip_limit(bar: u32) -> u32 {
+    MAX_CLIP_TICKS / bar * bar
 }
 
 impl Take {
@@ -271,7 +356,7 @@ impl Take {
             None if first < 0.0 => (first / f64::from(bar)).floor() * f64::from(bar),
             None => bars.bar_start(first as u64) as f64,
         };
-        let longest = MAX_CLIP_TICKS / bar * bar;
+        let longest = clip_limit(bar);
         let playing = pass.and_then(|p| p.slots[&self.track].playing.as_ref());
         let position = |tick: f64| match playing {
             Some((clip, launch)) => {

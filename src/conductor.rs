@@ -787,6 +787,7 @@ pub struct Shared {
     /// Set by the MIDI thread from a take's start until the conductor has
     /// answered for its clip: until then no other project may open.
     pub(crate) take_pending: AtomicBool,
+    pub(crate) recording: crate::midi::record::Monitor,
     midi_requests: Sender<MidiRequest>,
     /// Taken by the MIDI thread: where notes routed to tracks go.
     live_in: std::sync::Mutex<Option<Producer<(u64, OutEvent)>>>,
@@ -1729,6 +1730,7 @@ fn spawn_checked(session: Session, known: PluginCheck) -> (Handle, ClockPorts, J
         routing: RwLock::default(),
         monitor: Monitor::default(),
         take_pending: AtomicBool::new(false),
+        recording: Default::default(),
         midi_requests,
         live_in: std::sync::Mutex::new(Some(live_in)),
         midi_inbox: std::sync::Mutex::new(Some(midi_inbox)),
@@ -1976,6 +1978,18 @@ impl Conductor {
             if self.closing_since.is_none() {
                 self.drop_stopped();
                 self.land_pending();
+                if let Some(pass) = &self.session.perf.scene_pass
+                    && let Some(bar) = pass.new_clip_bar
+                    && let (true, tick) = self.shared.clock.get()
+                    && (tick as u64).saturating_sub(pass.start)
+                        >= u64::from(crate::midi::record::clip_limit(bar))
+                {
+                    self.session.perf.scene_pass = None;
+                    self.shared
+                        .recording
+                        .notify("Recording ended at the maximum clip length".into());
+                    self.publish();
+                }
             }
             if self.closing_since.is_none()
                 && self
@@ -2417,9 +2431,13 @@ impl Conductor {
         if self.session.perf.scene_pass.is_some() {
             return Some("finish recording before moving through history");
         }
+        let pending = self.shared.take_pending.load(Ordering::Acquire);
+        if pending && !self.session.perf.recording() {
+            return Some(TAKE_PENDING);
+        }
         (matches!(reply, Some(CursorReply::Watched(author, _)) if author.automated())
-            && (self.session.perf.has_armed() || self.shared.take_pending.load(Ordering::Acquire)))
-        .then_some(RECORDING_MOVE)
+            && (self.session.perf.has_armed() || pending))
+            .then_some(RECORDING_MOVE)
     }
 
     fn request_cursor(

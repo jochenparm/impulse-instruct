@@ -784,35 +784,51 @@ fn count_in_only_holds_an_armed_start_by_the_musician() {
     assert!(run(Author::User, vec![Command::Play]));
 }
 
+fn record_scene(handle: &Handle, author: Author) {
+    handle
+        .submit(tx(
+            author,
+            At::Now,
+            vec![
+                Command::AddScene {
+                    name: "Verse".into(),
+                },
+                Command::ArmTrack {
+                    track: TrackId(0),
+                    armed: true,
+                },
+                Command::RecordScene {
+                    scene: Some(crate::model::SceneId(2)),
+                },
+            ],
+        ))
+        .recv_timeout(WAIT)
+        .unwrap()
+        .unwrap();
+}
+
 #[test]
 fn explicit_scene_recording_counts_in_for_a_controller_as_well_as_the_window() {
     for author in [Author::User, Author::Api, Author::Osc] {
         let (handle, _ports) = started();
         let click = &handle.shared().metronome;
         click.set_count_bars(1);
-        handle
-            .submit(tx(
-                author,
-                At::Now,
-                vec![
-                    Command::AddScene {
-                        name: "Verse".into(),
-                    },
-                    Command::ArmTrack {
-                        track: TrackId(0),
-                        armed: true,
-                    },
-                    Command::RecordScene {
-                        scene: Some(crate::model::SceneId(2)),
-                    },
-                ],
-            ))
-            .recv_timeout(WAIT)
-            .unwrap()
-            .unwrap();
+        record_scene(&handle, author);
         assert!(handle.view().session.perf.scene_pass.is_some());
         assert!(!click.accepts(std::time::Instant::now()));
     }
+}
+
+#[test]
+fn an_empty_slot_finishes_at_the_last_whole_bar_that_fits() {
+    let (handle, _ports) = started();
+    handle.user("Meter", Command::SetMeter { num: 3, den: 4 });
+    record_scene(&handle, Author::User);
+    let bar = 3 * crate::model::PPQ;
+    let limit = crate::command::MAX_CLIP_TICKS / bar * bar;
+    handle.shared().clock.set(true, f64::from(limit));
+    wait_for_view(&handle, |v| v.session.perf.scene_pass.is_none());
+    assert!(handle.view().session.perf.playing);
 }
 
 #[test]
