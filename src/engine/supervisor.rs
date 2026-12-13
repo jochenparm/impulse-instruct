@@ -214,9 +214,16 @@ fn same_snapshot(left: &View, right: &View) -> bool {
     left.epoch() == right.epoch() && left.session.project.rev == right.session.project.rev
 }
 
-enum PluginChange {
+pub(crate) enum PluginChange {
     State(Vec<u8>),
     Preset(String),
+}
+
+#[derive(Default)]
+struct ChangeTarget {
+    plugin: Option<String>,
+    epoch: Option<u64>,
+    instance: Option<InsertInstance>,
 }
 
 fn not_found(key: SlotKey) -> String {
@@ -468,22 +475,13 @@ enum Ask {
         Option<(u64, InsertInstance)>,
         Sender<Result<Vec<u8>, String>>,
     ),
-    /// The project the asker meant ([`View::epoch`]), if it named one.
-    SetState(
+    ChangeState(
         SlotKey,
-        Option<String>,
-        Option<u64>,
-        Vec<u8>,
+        ChangeTarget,
+        PluginChange,
         Sender<Result<(), String>>,
     ),
     Presets(SlotKey, Option<String>, Sender<Result<Vec<Preset>, String>>),
-    LoadPreset(
-        SlotKey,
-        Option<String>,
-        Option<u64>,
-        String,
-        Sender<Result<(), String>>,
-    ),
     Boundary {
         epoch: u64,
         revision: u64,
@@ -753,7 +751,14 @@ impl Supervisor {
 
     /// Load a state from [`slot_state`](Self::slot_state) into a plugin.
     pub fn slot_set_state(&self, slot: SlotKey, state: Vec<u8>) -> Result<(), String> {
-        self.ask(|reply| Ask::SetState(slot, None, None, state, reply))
+        self.ask(|reply| {
+            Ask::ChangeState(
+                slot,
+                ChangeTarget::default(),
+                PluginChange::State(state),
+                reply,
+            )
+        })
     }
 
     /// The sounds a plugin ships (its factory presets or programs), with
@@ -768,7 +773,14 @@ impl Supervisor {
     /// those change again.
     pub fn slot_load_preset(&self, slot: SlotKey, id: &str) -> Result<(), String> {
         let id = id.to_string();
-        self.ask(|reply| Ask::LoadPreset(slot, None, None, id, reply))
+        self.ask(|reply| {
+            Ask::ChangeState(
+                slot,
+                ChangeTarget::default(),
+                PluginChange::Preset(id),
+                reply,
+            )
+        })
     }
 
     /// [`state`](Self::state), only while the track's instrument is the
@@ -797,8 +809,7 @@ impl Supervisor {
         state: Vec<u8>,
         epoch: Option<u64>,
     ) -> Result<(), String> {
-        let (slot, expected) = (SlotKey::Instrument { track }, Some(expected.into()));
-        self.ask(|reply| Ask::SetState(slot, expected, epoch, state, reply))
+        self.change_instrument(track, expected, epoch, None, PluginChange::State(state))
     }
 
     /// [`slot_presets`](Self::slot_presets) of the track's instrument,
@@ -818,9 +829,31 @@ impl Supervisor {
         id: &str,
         epoch: Option<u64>,
     ) -> Result<(), String> {
-        let (slot, expected) = (SlotKey::Instrument { track }, Some(expected.into()));
-        let id = id.to_string();
-        self.ask(|reply| Ask::LoadPreset(slot, expected, epoch, id, reply))
+        self.change_instrument(
+            track,
+            expected,
+            epoch,
+            None,
+            PluginChange::Preset(id.into()),
+        )
+    }
+
+    /// A delayed sound load supplies the instance in the installation receipt.
+    /// Keep it with the request until the supervisor is about to write.
+    pub(crate) fn change_instrument(
+        &self,
+        track: TrackId,
+        expected: &str,
+        epoch: Option<u64>,
+        instance: Option<InsertInstance>,
+        change: PluginChange,
+    ) -> Result<(), String> {
+        let target = ChangeTarget {
+            plugin: Some(expected.into()),
+            epoch,
+            instance,
+        };
+        self.ask(|reply| Ask::ChangeState(SlotKey::Instrument { track }, target, change, reply))
     }
 
     /// Enqueue a strict capture. The storage worker waits on the receiver
@@ -2562,19 +2595,25 @@ impl State {
         &mut self,
         view: &View,
         key: SlotKey,
-        expected: Option<String>,
-        epoch: Option<u64>,
+        target: ChangeTarget,
         change: PluginChange,
     ) -> Result<(), String> {
         if self.opened.unwrap_or(0) != view.epoch()
-            || epoch.is_some_and(|epoch| epoch != view.epoch())
+            || target.epoch.is_some_and(|epoch| epoch != view.epoch())
             || !same_snapshot(view, &self.conductor.view())
         {
             return Err(conductor::REPLACED.into());
         }
         let slot = self.slots.get_mut(&key).ok_or_else(|| not_found(key))?;
-        if !slot.holds(&expected) {
-            return Err(slot.not(&expected));
+        if !slot.holds(&target.plugin) {
+            return Err(slot.not(&target.plugin));
+        }
+        if target
+            .instance
+            .as_ref()
+            .is_some_and(|owner| slot.instance.as_ref() != Some(owner))
+        {
+            return Err("The instrument was replaced before its sound could be loaded.".into());
         }
         if !slot.belongs_to(&view.session.project, key) {
             return Err(conductor::REPLACED.into());
@@ -2630,8 +2669,7 @@ impl State {
             match &ask {
                 Ask::Editor(_, _, _, reply)
                 | Ask::Reload(_, _, reply)
-                | Ask::SetState(_, _, _, _, reply)
-                | Ask::LoadPreset(_, _, _, _, reply) => {
+                | Ask::ChangeState(_, _, _, reply) => {
                     let _ = reply.send(Err(HELD.into()));
                     return;
                 }
@@ -2723,9 +2761,8 @@ impl State {
                 };
                 Box::new(move || drop(reply.send(result)))
             }
-            Ask::SetState(key, expected, epoch, state, reply) => {
-                let result =
-                    self.change_state(&view, key, expected, epoch, PluginChange::State(state));
+            Ask::ChangeState(key, target, change, reply) => {
+                let result = self.change_state(&view, key, target, change);
                 Box::new(move || drop(reply.send(result)))
             }
             Ask::Presets(key, expected, reply) => {
@@ -2738,11 +2775,6 @@ impl State {
                         Err(e) => Err(e),
                     },
                 };
-                Box::new(move || drop(reply.send(result)))
-            }
-            Ask::LoadPreset(key, expected, epoch, id, reply) => {
-                let result =
-                    self.change_state(&view, key, expected, epoch, PluginChange::Preset(id));
                 Box::new(move || drop(reply.send(result)))
             }
             Ask::Boundary {
