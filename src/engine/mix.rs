@@ -83,6 +83,54 @@ impl Delay {
         }
         self.write = (self.write + frames) & mask;
     }
+
+    /// Add this block to the parent at the offset that aligns its members.
+    /// This tap is never later than the existing master and stem tap.
+    pub(super) fn sum_into(&self, input: &mut Input, delay: usize, frames: usize) {
+        let Input::Group(sum) = input else {
+            unreachable!("only groups sum members")
+        };
+        let len = self.ring[0].len();
+        let start = self.write + len - frames - delay;
+        for (side, ring) in sum.iter_mut().zip(&self.ring) {
+            for (i, sample) in side[..frames].iter_mut().enumerate() {
+                *sample += ring[(start + i) & (len - 1)];
+            }
+        }
+    }
+}
+
+/// Main input to a track's insert chain.
+pub(super) enum Input {
+    Instrument,
+    External(Arc<PcmRing>),
+    Group([Vec<f32>; 2]),
+}
+
+impl Input {
+    pub fn clear(&mut self, frames: usize) {
+        if let Self::Group(sum) = self {
+            for side in sum {
+                side[..frames].fill(0.);
+            }
+        }
+    }
+
+    pub fn read<'a>(&'a self, mono: &'a mut [f32]) -> Option<[&'a [f32]; 2]> {
+        match self {
+            Self::Instrument => None,
+            Self::External(ring) => {
+                ring.read_into(mono);
+                Some([mono, mono])
+            }
+            Self::Group([l, r]) => Some([&l[..mono.len()], &r[..mono.len()]]),
+        }
+    }
+}
+
+pub(super) struct GroupSend {
+    pub group: usize,
+    pub delay: usize,
 }
 
 /// A track: its instrument and inserts, its fader, its sends.
@@ -110,8 +158,8 @@ pub struct Strip {
     pub delay: Delay,
     /// Where to keep what it sounds like after its fader.
     pub listen: Option<Arc<ListenRing>>,
-    /// Sound from outside the plugins, into its first insert or fader.
-    pub pcm: Option<Arc<PcmRing>>,
+    pub(super) input: Input,
+    pub(super) parent: Option<GroupSend>,
     /// Where to keep what it adds to the master (delay-compensated).
     pub stem: Option<Arc<ListenRing>>,
     /// Its level after its fader.
@@ -238,6 +286,8 @@ pub struct MixPlan {
     pub(super) lifetime: Arc<()>,
     pub(super) positions: automation::Positions,
     pub strips: Vec<Strip>,
+    /// Each layer can run in parallel once the preceding layers have finished.
+    pub(super) layers: Vec<Vec<usize>>,
     pub buses: Vec<BusStrip>,
     pub master: MasterStrip,
     /// Frames between a note going in and its sound leaving the mix.
@@ -254,6 +304,7 @@ impl Default for MixPlan {
             lifetime: Arc::default(),
             positions: Default::default(),
             strips: Vec::new(),
+            layers: Vec::new(),
             buses: Vec::new(),
             master: MasterStrip {
                 chain: None,

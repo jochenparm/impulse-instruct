@@ -23,6 +23,7 @@ pub mod params;
 pub mod pcm;
 pub mod preview;
 pub mod registry;
+mod routing;
 pub mod supervisor;
 
 pub use mix::{BusStrip, ChainPlan, Delay, MasterStrip, MixPlan, Stage, Strip};
@@ -491,6 +492,7 @@ impl Engine {
             positions,
             epoch,
             strips,
+            layers,
             buses,
             master,
             ..
@@ -504,98 +506,108 @@ impl Engine {
         }
         let pcm = &mut self.pcm;
         let parallel = self.parallel;
-        if parallel {
-            for strip in strips.iter() {
-                if let Some(chain) = &strip.chain {
-                    if let Some(ring) = &strip.pcm {
-                        ring.read_into(&mut pcm[..frames]);
-                    }
-                    let input = strip.pcm.as_ref().map(|_| [&pcm[..frames], &pcm[..frames]]);
-                    chain.start(Some(strip.track), input, &cycle, &mut self.scratch);
-                }
-            }
-        }
         for strip in strips.iter_mut() {
-            // Sound from outside the plugins goes into the first insert,
-            // or with none straight to the fader, on both sides.
-            let started = parallel && strip.chain.is_some();
-            if let Some(ring) = strip.pcm.as_ref().filter(|_| !started) {
-                ring.read_into(&mut pcm[..frames]);
-            }
-            let input = strip.pcm.as_ref().map(|_| [&pcm[..frames], &pcm[..frames]]);
-            let ran = strip.chain.as_ref().map(|chain| match parallel {
-                true => (chain, chain.finish(&cycle)),
-                false => {
-                    let track = Some(strip.track);
-                    (chain, chain.run(track, input, &cycle, &mut self.scratch))
+            strip.input.clear(frames);
+        }
+        for layer in layers.iter() {
+            if parallel {
+                for &index in layer {
+                    let strip = &strips[index];
+                    if let Some(chain) = &strip.chain {
+                        let input = strip.input.read(&mut pcm[..frames]);
+                        chain.start(Some(strip.track), input, &cycle, &mut self.scratch);
+                    }
                 }
-            });
-            if let Some((chain, None)) = ran
-                && !chain.stages.is_empty()
-            {
-                self.missed += 1;
             }
-            let silence = [&[0.0; MAX_FRAMES][..frames]; 2];
-            let source = match ran {
-                Some((chain, Some(index))) => {
-                    // SAFETY: the chain just finished and is idle.
-                    let output = unsafe { chain.output(index) };
-                    [&output[0][..frames], &output[1][..frames]]
+            for &index in layer {
+                let (parents, rest) = strips.split_at_mut(index);
+                let strip = &mut rest[0];
+                let started = parallel && strip.chain.is_some();
+                let input = if started {
+                    None
+                } else {
+                    strip.input.read(&mut pcm[..frames])
+                };
+                let ran = strip.chain.as_ref().map(|chain| match parallel {
+                    true => (chain, chain.finish(&cycle)),
+                    false => {
+                        let track = Some(strip.track);
+                        (chain, chain.run(track, input, &cycle, &mut self.scratch))
+                    }
+                });
+                if let Some((chain, None)) = ran
+                    && !chain.stages.is_empty()
+                {
+                    self.missed += 1;
                 }
-                Some((_, None)) => silence,
-                None => input.unwrap_or(silence),
-            };
-            let lanes = lines.track(strip.track);
-            let source = if strip.audible { source } else { silence };
-            if let Some(delay) = &mut strip.pre_delay {
-                let [l, r] = near;
-                let [a, b] = far;
-                delay.run(
-                    source,
-                    [&mut l[..frames], &mut r[..frames]],
-                    [&mut a[..frames], &mut b[..frames]],
+                let silence = [&[0.0; MAX_FRAMES][..frames]; 2];
+                let source = match ran {
+                    Some((chain, Some(index))) => {
+                        // SAFETY: the chain just finished and is idle.
+                        let output = unsafe { chain.output(index) };
+                        [&output[0][..frames], &output[1][..frames]]
+                    }
+                    Some((_, None)) => silence,
+                    None => input.unwrap_or(silence),
+                };
+                let lanes = lines.track(strip.track);
+                let source = if strip.audible { source } else { silence };
+                if let Some(delay) = &mut strip.pre_delay {
+                    let [l, r] = near;
+                    let [a, b] = far;
+                    delay.run(
+                        source,
+                        [&mut l[..frames], &mut r[..frames]],
+                        [&mut a[..frames], &mut b[..frames]],
+                    );
+                    BusStrip::feed(
+                        buses,
+                        &strip.pre_sends,
+                        &mut strip.levels,
+                        [&l[..frames], &r[..frames]],
+                        lanes,
+                    );
+                } else {
+                    BusStrip::feed(buses, &strip.pre_sends, &mut strip.levels, source, lanes);
+                }
+                strip
+                    .fader
+                    .apply_gain(strip.mix, strip.gains, source, post, lanes);
+                if share && let Some(ring) = &strip.listen {
+                    ring.write(&post[0][..frames], &post[1][..frames]);
+                }
+                if let Some(meter) = &strip.meter {
+                    meter.write(&post[0][..frames], &post[1][..frames], fall);
+                }
+                let [near_l, near_r] = near;
+                let [far_l, far_r] = far;
+                strip.delay.run(
+                    [&post[0][..frames], &post[1][..frames]],
+                    [&mut near_l[..frames], &mut near_r[..frames]],
+                    [&mut far_l[..frames], &mut far_r[..frames]],
                 );
+                if share && let Some(ring) = &strip.stem {
+                    ring.write(&far[0][..frames], &far[1][..frames]);
+                }
                 BusStrip::feed(
                     buses,
-                    &strip.pre_sends,
+                    &strip.post_sends,
                     &mut strip.levels,
-                    [&l[..frames], &r[..frames]],
+                    [&near[0][..frames], &near[1][..frames]],
                     lanes,
                 );
-            } else {
-                BusStrip::feed(buses, &strip.pre_sends, &mut strip.levels, source, lanes);
-            }
-            strip
-                .fader
-                .apply_gain(strip.mix, strip.gains, source, post, lanes);
-            if share && let Some(ring) = &strip.listen {
-                ring.write(&post[0][..frames], &post[1][..frames]);
-            }
-            if let Some(meter) = &strip.meter {
-                meter.write(&post[0][..frames], &post[1][..frames], fall);
-            }
-            let [near_l, near_r] = near;
-            let [far_l, far_r] = far;
-            strip.delay.run(
-                [&post[0][..frames], &post[1][..frames]],
-                [&mut near_l[..frames], &mut near_r[..frames]],
-                [&mut far_l[..frames], &mut far_r[..frames]],
-            );
-            if share && let Some(ring) = &strip.stem {
-                ring.write(&far[0][..frames], &far[1][..frames]);
-            }
-            BusStrip::feed(
-                buses,
-                &strip.post_sends,
-                &mut strip.levels,
-                [&near[0][..frames], &near[1][..frames]],
-                lanes,
-            );
-            for (m, f) in left[..frames].iter_mut().zip(&far[0][..frames]) {
-                *m += f;
-            }
-            for (m, f) in right[..frames].iter_mut().zip(&far[1][..frames]) {
-                *m += f;
+                if let Some(dest) = &strip.parent {
+                    strip
+                        .delay
+                        .sum_into(&mut parents[dest.group].input, dest.delay, frames);
+                    continue;
+                }
+                for (m, f) in left[..frames].iter_mut().zip(&far[0][..frames]) {
+                    *m += f;
+                }
+                for (m, f) in right[..frames].iter_mut().zip(&far[1][..frames]) {
+                    *m += f;
+                }
             }
         }
         if parallel {

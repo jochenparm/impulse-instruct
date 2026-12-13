@@ -276,6 +276,84 @@ fn a_pre_send_follows_inserts_and_mute_when_the_fader_is_down() {
 }
 
 #[test]
+fn nested_group_faders_and_sends_reach_the_mix_once_in_either_engine_mode() {
+    use crate::model::SendTap;
+    for parallel in [false, true] {
+        let Some(mut rig) = Rig::start(128, 50.0, a4_on_the_second_sixteenth()) else {
+            return;
+        };
+        rig.engine = rig.engine.with_parallel_chains(parallel);
+        let group = |track| Command::GroupTracks {
+            tracks: vec![track],
+            name: "Band".into(),
+        };
+        let Created::Track(inner) = rig.submit(vec![group(TRACK)]).created[0] else {
+            panic!()
+        };
+        let done = rig.submit(vec![
+            group(inner),
+            Command::AddBus {
+                name: "Room".into(),
+            },
+        ]);
+        let [Created::Track(outer), Created::Bus(bus)] = done.created[..] else {
+            panic!()
+        };
+        let gain = |track| Command::SetMix {
+            track,
+            gain: Some(0.5),
+            pan: None,
+            mute: None,
+            solo: None,
+        };
+        let tap = |tap| Command::SetSendTap {
+            track: inner,
+            bus,
+            tap,
+        };
+        rig.submit(vec![
+            gain(inner),
+            gain(outer),
+            Command::SetSend {
+                track: inner,
+                bus,
+                level: Some(0.25),
+            },
+        ]);
+        rig.sync();
+        // 0.5 * 0.5 * 0.5 dry and 0.5 * 0.5 * 0.25 through the return.
+        assert_cosine(&rig.play(HALF), NOTE, 0.1875);
+        rig.submit(vec![Command::Stop]);
+        rig.sync();
+        let insert = rig.add_delay(StripRef::Track { track: inner });
+        rig.add_delay(StripRef::Track { track: outer });
+        rig.add_delay(StripRef::Bus { bus });
+        rig.submit(vec![
+            Command::SetInsertParam {
+                insert,
+                id: 1,
+                value: 0.5,
+            },
+            tap(SendTap::Pre),
+        ]);
+        rig.sync();
+        let bar = rig.play(HALF);
+        let at = NOTE + 3 * LATENCY;
+        assert_eq!(first_sound(&bar), Some(at));
+        assert_cosine(&bar, at, 0.125);
+        rig.submit(vec![Command::SetMix {
+            track: outer,
+            gain: None,
+            pan: None,
+            mute: Some(true),
+            solo: None,
+        }]);
+        rig.sync();
+        assert_eq!(first_sound(&rig.bar(1)), None);
+    }
+}
+
+#[test]
 fn send_delays_keep_the_mute_state_of_each_input_sample() {
     use crate::engine::supervisor::ListenPoint;
     use crate::model::SendTap::{Post, Pre};

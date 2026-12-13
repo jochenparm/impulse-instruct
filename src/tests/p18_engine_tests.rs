@@ -448,6 +448,103 @@ fn surge_xt_bounces_through_fresh_helpers() {
 }
 
 #[test]
+fn group_stems_align_siblings_before_their_shared_inserts_and_returns() {
+    use crate::model::{BusId, LanePoint, LaneTarget};
+    let session = song(2, a4_all_bar(), Some(1));
+    let group = TrackId(session.project.next_id);
+    let bus = BusId(group.0 + 1);
+    let pan = |track, pan| Command::SetMix {
+        track,
+        gain: None,
+        pan: Some(pan),
+        mute: None,
+        solo: None,
+    };
+    let mut cmds = vec![
+        Command::GroupTracks {
+            tracks: vec![TRACK, TrackId(1)],
+            name: "Pair".into(),
+        },
+        Command::AddBus {
+            name: "Monitor".into(),
+        },
+        Command::AddInsert {
+            strip: StripRef::Track { track: group },
+            plugin: DELAY.into(),
+            at: None,
+        },
+        Command::SetSend {
+            track: group,
+            bus,
+            level: Some(0.5),
+        },
+        pan(TRACK, -1.),
+        pan(TrackId(1), 1.),
+        Command::SetTimelineAutomation {
+            track: group,
+            target: LaneTarget::Volume,
+            points: Some(vec![
+                LanePoint {
+                    tick: 0,
+                    value: 0.25,
+                    curve: 0.,
+                },
+                LanePoint {
+                    tick: 60,
+                    value: 0.75,
+                    curve: 0.,
+                },
+            ]),
+            enabled: None,
+            mode: None,
+        },
+    ];
+    for track in &session.project.tracks {
+        cmds.push(Command::PlaceClip {
+            clip: track.clips[0].id,
+            start: 0,
+            len: 960,
+            offset: None,
+        });
+    }
+    cmds.push(Command::PlayTimeline);
+    let tx = Transaction {
+        author: Author::User,
+        label: "Route".into(),
+        at: At::Now,
+        cmds,
+    };
+    let mut job = job(apply_tx(session, &tx, 0).unwrap().session, 0, 60, 0.);
+    let pair = ListenPoint::Track(group);
+    let member = ListenPoint::Track(TRACK);
+    job.stems = vec![member, pair, ListenPoint::Bus(bus)];
+    let Some(rendered) = bounce(&job) else { return };
+    assert_eq!(rendered.stems.len(), 3);
+    assert_eq!(rendered.master.len(), 60 * SAMPLES_PER_TICK);
+    for (i, mix) in rendered.master.iter().enumerate() {
+        let signal = 0.5 * (std::f64::consts::TAU * 440.0 * i as f64 / f64::from(RATE)).cos();
+        let sum = signal * (0.25 + 0.5 * i as f64 / rendered.master.len() as f64);
+        let check = |frame: [f32; 2], l: f64, r: f64| {
+            for (got, want) in frame.into_iter().zip([l, r]) {
+                assert!(
+                    (f64::from(got) - want).abs() < 1e-4,
+                    "frame {i}: {got} vs {want}"
+                );
+            }
+        };
+        check(*mix, 1.5 * sum, 1.5 * sum);
+        for (tap, samples) in &rendered.stems {
+            if *tap == member {
+                check(samples[i], signal, 0.);
+            } else {
+                let level = if *tap == pair { sum } else { sum * 0.5 };
+                check(samples[i], level, level);
+            }
+        }
+    }
+}
+
+#[test]
 fn timeline_mixer_automation_meets_the_same_samples_in_the_mix_and_stems() {
     use crate::model::{BusId, LanePoint, LaneTarget, SendTap};
     for (delayed, tap) in [(0, SendTap::Post), (1, SendTap::Pre)] {
