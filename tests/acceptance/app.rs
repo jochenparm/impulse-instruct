@@ -884,7 +884,9 @@ impl App {
     ) {
         let (left, top) = win.origin;
         self.until("the plugin's window to be painted", 30.0, |a| {
-            (a.display.colours(left + x, top + y, width, height) > 1).then_some(())
+            a.display
+                .painted(left + x, top + y, width, height)
+                .then_some(())
         });
     }
 
@@ -907,6 +909,8 @@ impl App {
         self.until("the plugin's panel to be visible", 30.0, |a| {
             (a.pixel_of(win, at) == colour).then_some(())
         });
+        // A cleared canvas already has the panel colour during a repaint.
+        self.until_painted(win, (0, 0), win.size);
     }
 
     /// Drags in a plugin's window from `from` by `by`, in its pixels, in
