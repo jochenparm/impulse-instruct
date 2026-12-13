@@ -1374,6 +1374,15 @@ fn ci_timeline_automation() {
     });
     app.key("ctrl+z");
     wait("a gesture is one Undo", &|| lines() == moved);
+    app.drag_then(&at(0.001, 0.5), 0.71 * width(), -9., || {
+        let tooltip = app.by_id(&graph).value.unwrap();
+        assert!(tooltip.starts_with("23040 · "), "{tooltip}");
+    });
+    wait("the first point crosses the other one", &|| {
+        lines()[0]["points"][1]["tick"] == 23040
+    });
+    app.key("ctrl+z");
+    wait("restore the order before crossing", &|| lines() == moved);
     click("lane.volume.mode");
     click("lane.volume.mode.Touch");
     wait("arm Touch on the lane", &|| lines()[0]["mode"] == "touch");

@@ -421,7 +421,7 @@ impl Graph {
         line: &TimelineLane,
         frame: &LaneFrame<'_>,
         owner: &Owner,
-    ) -> Option<Vec<LanePoint>> {
+    ) -> Option<(Vec<LanePoint>, Option<usize>)> {
         let button = PointerButton::Primary;
         let secondary = PointerButton::Secondary;
         let ctx = &response.ctx;
@@ -441,7 +441,7 @@ impl Graph {
             let at = self.hit(line, pos)?;
             let mut points = line.points.clone();
             points.remove(at);
-            return Some(points);
+            return Some((points, None));
         }
         if !allowed
             || !(response.dragged_by(button)
@@ -464,7 +464,7 @@ impl Graph {
         let mut points = line.points.clone();
         let mut curve = 0.;
         let area = self.area();
-        if bend {
+        let focus = if bend {
             let tick = self.axis.at(start.x);
             let next = points.partition_point(|p| f64::from(p.tick) <= tick);
             let prev = next.checked_sub(1)?;
@@ -476,6 +476,7 @@ impl Graph {
             points[prev].curve = (points[prev].curve
                 + 4. * dy * (self.range.1 - self.range.0) / delta)
                 .clamp(-1., 1.);
+            Some(prev)
         } else {
             if let Some(i) = self.hit(line, start) {
                 if response.clicked_by(button) {
@@ -490,12 +491,18 @@ impl Graph {
             let t = f64::from(((area.bottom() - pos.y) / area.height()).clamp(0., 1.));
             let value = self.range.0 + (self.range.1 - self.range.0) * t;
             let point = LanePoint { tick, value, curve };
-            match points.binary_search_by_key(&tick, |p| p.tick) {
-                Ok(i) => points[i] = point,
-                Err(i) => points.insert(i, point),
-            }
-        }
-        (points != line.points).then_some(points)
+            Some(match points.binary_search_by_key(&tick, |p| p.tick) {
+                Ok(i) => {
+                    points[i] = point;
+                    i
+                }
+                Err(i) => {
+                    points.insert(i, point);
+                    i
+                }
+            })
+        };
+        (points != line.points).then_some((points, focus))
     }
 
     fn edit(
@@ -511,14 +518,14 @@ impl Graph {
         let response = ui.interact(rect, ui.make_persistent_id(base), Sense::click_and_drag());
         probe::identify(&response, &format!("{base}.graph"));
         response.widget_info(|| WidgetInfo::labeled(Role::Label, true, "Timeline automation"));
-        let preview = self
-            .gesture(&response, line, frame, owner)
-            .map(|points| TimelineLane {
-                points,
-                target: line.target,
-                enabled: line.enabled,
-                mode: line.mode,
-            });
+        let gesture = self.gesture(&response, line, frame, owner);
+        let focus = gesture.as_ref().and_then(|(_, i)| *i);
+        let preview = gesture.map(|(points, _)| TimelineLane {
+            points,
+            target: line.target,
+            enabled: line.enabled,
+            mode: line.mode,
+        });
         let shown = preview.as_ref().unwrap_or(line);
         let paint = ui.painter_at(rect);
         let ink = if line.enabled {
@@ -567,14 +574,7 @@ impl Graph {
             .interact_pointer_pos()
             .or_else(|| response.hover_pos())
         {
-            let nearest = self.hit(shown, pos).or_else(|| {
-                preview.as_ref()?;
-                shown
-                    .points
-                    .iter()
-                    .enumerate()
-                    .find_map(|(i, p)| (line.points.get(i) != Some(p)).then_some(i))
-            });
+            let nearest = focus.or_else(|| self.hit(shown, pos));
             if let Some(i) = nearest {
                 let p = shown.points[i];
                 let text = format!("{} · {:.3}", p.tick, p.value);
@@ -591,7 +591,10 @@ impl Graph {
                         center.y - SPACE_XL
                     },
                 );
-                paint.rect_filled(rect.translate(at - center), RADIUS_SMALL, CONTROL);
+                let tooltip = rect.translate(at - center);
+                ui.ctx()
+                    .accesskit_node_builder(response.id, |node| node.set_value(text.clone()));
+                paint.rect_filled(tooltip, RADIUS_SMALL, CONTROL);
                 paint.text(
                     at,
                     Align2::CENTER_CENTER,
