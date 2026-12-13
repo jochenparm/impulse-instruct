@@ -904,12 +904,14 @@ impl App {
     }
 
     /// The project can show through a new editor until the plugin draws.
-    pub fn show_panel(&self, win: &PluginWindow, (at, colour): x11::PanelPixel) {
+    pub fn show_panel(&self, win: &PluginWindow, panel: x11::Panel) {
         self.raise(win);
-        self.until("the plugin's panel to be visible", 30.0, |a| {
-            (a.pixel_of(win, at) == colour).then_some(())
+        self.until("the plugin's panel and controls to be visible", 30.0, |a| {
+            panel
+                .iter()
+                .all(|&(at, colour)| a.pixel_of(win, at) == colour)
+                .then_some(())
         });
-        // A cleared canvas already has the panel colour during a repaint.
         self.until_painted(win, (0, 0), win.size);
     }
 
@@ -935,14 +937,9 @@ impl App {
 
     /// A plugin's window, in front and painted, as `<name>.png` in the
     /// scenario's folder.
-    pub fn shot_of(
-        &self,
-        win: &PluginWindow,
-        name: &str,
-        panel: Option<x11::PanelPixel>,
-    ) -> PathBuf {
-        if let Some(pixel) = panel {
-            self.show_panel(win, pixel);
+    pub fn shot_of(&self, win: &PluginWindow, name: &str, panel: Option<x11::Panel>) -> PathBuf {
+        if let Some(markers) = panel {
+            self.show_panel(win, markers);
         } else {
             self.raise(win);
             self.until_painted(win, (0, 0), win.size);

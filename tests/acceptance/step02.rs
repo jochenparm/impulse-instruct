@@ -15,9 +15,10 @@ use crate::step01_surge::{a4_clip, heard};
 /// three formats, and the Global Volume slider's handle in it.
 pub const SURGE_SIZE: (u16, u16) = (1141, 711);
 pub const GLOBAL_VOLUME: (i32, i32) = (1104, 50);
-/// A point of Surge XT's panel left of that slider, and its colour there:
-/// a tinted grey, which the app's own greys never are.
-pub const SURGE_PANEL: crate::x11::PanelPixel = ((1000, 62), [205, 206, 212]);
+/// The panel grey distinguishes the editor from the project. During repaint
+/// the meter can appear alone, so also look for the Global Volume rail well
+/// to the left of both positions of the thumb.
+pub const SURGE_PANEL: crate::x11::Panel = [((1000, 62), [205, 206, 212]), ((1020, 50), [0, 0, 0])];
 
 /// The log's newest revision.
 pub fn newest(app: &App) -> u64 {
