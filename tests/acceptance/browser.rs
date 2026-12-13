@@ -143,13 +143,16 @@ fn ci_next_library_targets() {
     search(&app, "test sine");
     app.click(&app.by_id(&format!("browser.instruments.{SINE}")));
     app.click(&app.by_id("browser.save.form"));
-    app.click(&app.by_id("browser.save.name"));
-    app.type_text("Old bass");
-    let keep = app.until("Keep sound enabled", 5., |a| {
-        let t = a.tree();
-        let save = t.by_id("browser.save")?;
-        (!save.disabled).then(|| save.clone())
-    });
+    let name_sound = |name| {
+        app.click(&app.by_id("browser.save.name"));
+        app.type_text(name);
+        app.until("Keep sound enabled", 5., |a| {
+            let t = a.tree();
+            let save = t.by_id("browser.save")?;
+            (!save.disabled).then(|| save.clone())
+        })
+    };
+    let keep = name_sound("Old bass");
     app.drag_with(
         &keep,
         0.,
@@ -173,6 +176,23 @@ fn ci_next_library_targets() {
     assert!(app.tree().by_id("browser.save.name").is_none());
     app.click(&app.by_id("browser.save.form"));
     assert!(app.by_id("browser.save").disabled);
+    // Keep sound must include edits even when no audio block drives the instrument.
+    submit(
+        &app,
+        json!([{"cmd":"bypass_instrument","track":0,"plugin":SINE,"bypass":true}]),
+    );
+    submit(
+        &app,
+        json!([{"cmd":"set_param","track":0,"plugin":SINE,"id":1,"value":0.75}]),
+    );
+    app.click(&name_sound("New bass"));
+    let sound = app.dir.join("data/sounds/new-bass.json");
+    app.until("the bypassed sound is published", 5., |_| {
+        sound.exists().then_some(())
+    });
+    let state = std::fs::read(sound.with_extension("state")).unwrap();
+    assert_eq!(&state[..8], &0.75_f64.to_le_bytes());
+    assert_eq!(project(&app)["tracks"][0]["instrument"]["bypass"], true);
     app.click(&app.by_id("browser.save.form"));
     submit(&app, json!([{"cmd":"set_owner","track":0,"owner":"Nina"}]));
     search(&app, "classic acid");
