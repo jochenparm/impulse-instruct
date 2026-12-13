@@ -27,6 +27,7 @@ mod time_axis;
 mod timeline;
 pub mod tokens;
 mod top;
+mod track_drop;
 mod transport;
 
 use super::{CONSOLE_POLL, PLAYING_FRAME, projects::Projects};
@@ -60,22 +61,6 @@ struct Workspace {
     browser: browser::Browser,
     devices: detail::Devices,
     band: band::Band,
-}
-
-fn receive_track_plugin(
-    header: &egui::Response,
-    project: &crate::model::Project,
-    track: TrackId,
-    engine: &EngineApi,
-    handle: &conductor::Handle,
-) {
-    if let Some(payload) = header.dnd_hover_payload::<state::DragPayload>()
-        && let state::DragPayload::Plugin(plugin) = &*payload
-        && header.dnd_release_payload::<state::DragPayload>().is_some()
-        && let Some(edit) = devices::drop_on_track(project, &engine.registry, track, plugin)
-    {
-        drop(handle.submit(edit.transaction()));
-    }
 }
 
 pub struct Shell {

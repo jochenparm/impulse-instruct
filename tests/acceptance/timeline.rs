@@ -5,6 +5,81 @@ use crate::{
 use serde_json::json;
 
 #[test]
+#[ignore = "Timeline controls and Browser drops in a real window"]
+fn ci_timeline_track_handles() {
+    use crate::{
+        app::SINE,
+        producer::{project, submit},
+    };
+    let app = App::start(Opts::default());
+    let click = |id: &str| app.click(&app.by_id(id));
+    let add = |name| submit(&app, json!([{"cmd":"add_track","name":name}]));
+    add("Bass");
+    click("view.timeline");
+    app.by_id("timeline.append");
+    app.expand_rail("browser");
+    let drop = |id: &str, held: &dyn Fn()| {
+        let row = app.by_id(&format!("browser.instruments.{SINE}"));
+        let (x, y) = row.center().unwrap();
+        let (tx, ty) = app.by_id(id).center().unwrap();
+        app.drag_then(&row, tx - x, ty - y, held);
+    };
+    drop("track.0.select", &|| {
+        assert_eq!(app.post("/api/undo", json!({})).0, 200);
+        add("Reed");
+        app.until("the track number is reused during the drag", 5., |a| {
+            (a.tree().by_id("track.0.select")?.name()? == "Reed").then_some(())
+        });
+    });
+    app.by_id("timeline.track.drop.error");
+    let before = project(&app);
+    assert!(before["tracks"][0]["instrument"].is_null());
+    drop("timeline.append", &|| {});
+    app.until("the new track opens with its instrument", 5., |a| {
+        (project(a)["tracks"][1]["instrument"]["plugin"] == SINE
+            && a.tree().by_id("track.1.select")?.toggled == Some(true))
+        .then_some(())
+    });
+    app.by_id("device.1.card");
+    app.key("ctrl+z");
+    app.until("one Undo removes both track and plugin", 5., |a| {
+        (project(a) == before && a.tree().by_id("track.1.select").is_none()).then_some(())
+    });
+    click("layout.panel.browser");
+    app.until("the library folds", 5., |a| {
+        a.tree()
+            .by_id("panel.browser.resize")
+            .is_none()
+            .then_some(())
+    });
+    if app.tree().by_id("panel.detail.resize").is_some() {
+        click("layout.panel.detail");
+    }
+    for field in ["mute", "solo", "arm", "lock"] {
+        let id = format!("timeline.track.0.{field}");
+        click(&id);
+        app.until(&format!("the track applies {field}"), 5., |a| {
+            let p = a.get("/api/project").1;
+            let applied = match field {
+                "arm" => p["performance"]["record"] == 0,
+                "lock" => p["project"]["locks"] == json!([{"kind":"track","id":0}]),
+                _ => p["project"]["tracks"][0]["mix"][field] == true,
+            };
+            (applied && a.tree().by_id(&id)?.toggled == Some(true)).then_some(())
+        });
+    }
+    app.shot("timeline-track-controls");
+    app.resize(800, 500);
+    let button = app.by_id("timeline.track.0.lock");
+    assert!(button.bounds.unwrap()[2] <= app.by_id("timeline.track.0.lane").bounds.unwrap()[0]);
+    app.shot("timeline-track-minimum");
+    app.click(&button);
+    app.until("the minimum window can unlock the track", 5., |a| {
+        (a.tree().by_id("timeline.track.0.lock")?.toggled == Some(false)).then_some(())
+    });
+}
+
+#[test]
 #[ignore = "edits the Timeline tempo and meter maps in the real window"]
 fn ci_next_timeline_tempo_and_meter() {
     let app = App::start(Opts::default());
@@ -140,11 +215,13 @@ fn ci_next_timeline_drag() {
         let tree = app.tree();
         let button = tree.by_id("track.add")?;
         (tree.by_id("view.timeline")?.toggled == Some(true)
-            && button.name() == Some("+ Track")
+            && button.name() == Some("Add track")
             && button.bounds.is_some())
         .then(|| button.clone())
     });
-    app.click(&add_track);
+    let append = app.by_id("timeline.append");
+    assert!(add_track.center().unwrap().0 < append.bounds.unwrap()[0]);
+    app.double_click(&append);
     let bass = app.until(
         "the timeline creates Track 1 in an empty project",
         10.0,

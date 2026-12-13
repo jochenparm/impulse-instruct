@@ -170,6 +170,7 @@ pub(super) fn show(
         panel
     };
     panel.show(root, |ui| {
+        let tick = workspace.handle.clock().1.max(0.0);
         ui.horizontal_wrapped(|ui| {
             for (view, label, id) in [
                 (View::Scenes, "Scenes", "view.scenes"),
@@ -196,6 +197,22 @@ pub(super) fn show(
             }
             if active == View::Scenes {
                 scenes::launch_picker(ui, frame_view.epoch());
+            }
+            if active == View::Timeline {
+                if ui.available_size_before_wrap().x < tokens::TIMELINE_TOOLS_WIDTH {
+                    ui.end_row();
+                }
+                let space = ui.available_size_before_wrap().x - tokens::TIMELINE_TOOLS_WIDTH;
+                if space > 0. {
+                    ui.add_space(space);
+                }
+                workspace.timeline.toolbar(
+                    ui,
+                    &workspace.handle,
+                    frame_view.project_at(tick),
+                    frame_view,
+                    &mut workspace.selection,
+                );
             }
             if active == View::Studio {
                 studio::header(ui, workspace, frame_view);
@@ -227,7 +244,7 @@ pub(super) fn show(
         // A view change takes effect with its panels on the next frame.
         match active {
             View::Scenes => scenes::show(ui, state, workspace, frame_view),
-            View::Timeline => timeline::show(ui, state, workspace, frame_view),
+            View::Timeline => timeline::show(ui, state, workspace, frame_view, tick),
             View::Stage => stage::show(ui, workspace, frame_view),
             View::Studio => studio::show(ui, workspace, frame_view),
         }

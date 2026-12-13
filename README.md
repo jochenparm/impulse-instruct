@@ -28,7 +28,9 @@ The Producer can list projects and set a checkpoint, open, start or duplicate on
 
 ## Editing and playback
 
-In **Scenes**, drag an instrument or effect from the Browser onto a track header to load it there. Drop it on the line between columns to create a track with that device. One Undo removes both.
+Drag an instrument or effect from the Browser onto a track header to load it there. To create a track with that device, drop it between columns in **Scenes** or in the empty row below the tracks in **Timeline**. One Undo removes both.
+
+In **Timeline**, double-click the empty row or click its **+** to add an empty track. The switches under a track’s name mute it, solo it, arm recording or lock it against agent edits. In a narrow header, open **…** for the same switches.
 
 Press Ctrl+Alt+B to fold or open the Browser. Use Ctrl+F to search, the play button to preview a sound and a double-click to load it on the selected track. Plugin rows show the tracks and buses using them or the maker if unused. Choose **Keep sound** beside the destination track to save the current instrument patch with a name and tags. If the instrument changes, start a new draft.
 

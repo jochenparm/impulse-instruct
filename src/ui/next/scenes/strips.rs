@@ -309,7 +309,8 @@ impl Mixer<'_> {
                     let gain = gain * 2.0;
                     match channel {
                         Channel::Track(tr) => {
-                            self.track_mix(tr, "Adjust gain", Some(gain), None, None, None)
+                            self.controls(tr)
+                                .mix("Adjust gain", Some(gain), None, None, None)
                         }
                         Channel::Bus(b) => {
                             self.workspace.handle.submit_bus_mix(
@@ -342,7 +343,8 @@ impl Mixer<'_> {
                 {
                     match channel {
                         Channel::Track(tr) => {
-                            self.track_mix(tr, "Adjust pan", None, Some(pan), None, None)
+                            self.controls(tr)
+                                .mix("Adjust pan", None, Some(pan), None, None)
                         }
                         Channel::Bus(b) => {
                             self.workspace.handle.submit_bus_mix(
@@ -358,56 +360,22 @@ impl Mixer<'_> {
                 let mut switches = child(ui, "switches", buttons, buttons);
                 switches.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = t::SPACE_XS;
-                    let toggle = |ui: &mut Ui, id: &str, name: &str, icon: Icon, state: bool| {
-                        let response = kit::icon_button(ui, id, name, icon, state);
-                        kit::clicked_target(&response, self.view.epoch(), (owner.clone(), state))
-                            .map(|(_, on)| !on)
-                    };
                     match channel {
-                        Channel::Track(tr) => {
-                            if let Some(mute) = toggle(
-                                ui,
-                                &format!("{base}.mute"),
-                                &format!("Mute {name}"),
-                                Icon::Mute,
-                                tr.mix.mute,
-                            ) {
-                                self.track_mix(tr, "Mute track", None, None, Some(mute), None);
-                            }
-                            if let Some(solo) = toggle(
-                                ui,
-                                &format!("{base}.solo"),
-                                &format!("Solo {name}"),
-                                Icon::Solo,
-                                tr.mix.solo,
-                            ) {
-                                self.track_mix(tr, "Solo track", None, None, None, Some(solo));
-                            }
-                            let armed = self.view.session.perf.record == Some(tr.id);
-                            if let Some(arm) = toggle(
-                                ui,
-                                &format!("{base}.arm"),
-                                &format!("Arm {name}"),
-                                Icon::Arm,
-                                armed,
-                            ) {
-                                self.track_cmd(
-                                    tr,
-                                    "Arm recording",
-                                    Command::Record {
-                                        track: arm.then_some(tr.id),
-                                    },
-                                );
-                            }
-                        }
+                        Channel::Track(tr) => self.controls(tr).switches(ui, &base, None),
                         Channel::Bus(b) => {
-                            if let Some(mute) = toggle(
+                            let button = kit::icon_button(
                                 ui,
                                 &format!("{base}.mute"),
                                 &format!("Mute {name}"),
                                 Icon::Mute,
                                 b.mix.mute,
+                            );
+                            if let Some((_, on)) = kit::clicked_target(
+                                &button,
+                                self.view.epoch(),
+                                (owner.clone(), b.mix.mute),
                             ) {
+                                let mute = !on;
                                 self.workspace.handle.submit_bus_mix(
                                     self.view.epoch(),
                                     (*b).clone(),
@@ -484,36 +452,12 @@ impl Mixer<'_> {
         .inner
     }
 
-    fn track_cmd(&self, tr: &Arc<Track>, label: &str, cmd: Command) {
-        let tr = tr.clone();
-        self.workspace.handle.submit_checked(
-            self.view.epoch(),
-            user_tx(label, cmd),
-            "The track owning this control changed",
-            move |p| p.track(tr.id).is_some_and(|live| Arc::ptr_eq(live, &tr)),
-        );
-    }
-
-    fn track_mix(
-        &self,
-        tr: &Arc<Track>,
-        label: &str,
-        gain: Option<f32>,
-        pan: Option<f32>,
-        mute: Option<bool>,
-        solo: Option<bool>,
-    ) {
-        self.track_cmd(
-            tr,
-            label,
-            Command::SetMix {
-                track: tr.id,
-                gain,
-                pan,
-                mute,
-                solo,
-            },
-        );
+    fn controls<'a>(&'a self, track: &'a Arc<Track>) -> TrackControls<'a> {
+        TrackControls {
+            track,
+            view: self.view,
+            handle: &self.workspace.handle,
+        }
     }
 
     fn sends(&mut self, ui: &mut Ui, tr: &Arc<Track>, accent: Color32) {
@@ -587,6 +531,86 @@ impl Mixer<'_> {
                         && p.send(tr.id, bus.id).is_none()
                 },
             );
+        }
+    }
+}
+
+pub(in crate::ui::next) struct TrackControls<'a> {
+    pub track: &'a Arc<Track>,
+    pub view: &'a View,
+    pub handle: &'a Handle,
+}
+
+impl TrackControls<'_> {
+    fn submit(&self, label: &str, cmd: Command) {
+        let tr = self.track.clone();
+        self.handle.submit_checked(
+            self.view.epoch(),
+            user_tx(label, cmd),
+            "The track owning this control changed",
+            move |p| p.track(tr.id).is_some_and(|live| Arc::ptr_eq(live, &tr)),
+        );
+    }
+
+    fn mix(
+        &self,
+        label: &str,
+        gain: Option<f32>,
+        pan: Option<f32>,
+        mute: Option<bool>,
+        solo: Option<bool>,
+    ) {
+        self.submit(
+            label,
+            Command::SetMix {
+                track: self.track.id,
+                gain,
+                pan,
+                mute,
+                solo,
+            },
+        );
+    }
+
+    pub fn switches(&self, ui: &mut Ui, base: &str, locked: Option<bool>) {
+        let tr = self.track;
+        let mut toggle = |suffix: &str, verb: &str, icon: Icon, state: bool| {
+            let response = kit::icon_button(
+                ui,
+                &format!("{base}.{suffix}"),
+                &format!("{verb} {}", tr.name),
+                icon,
+                state,
+            );
+            kit::clicked_on(
+                &response,
+                (self.view.epoch(), Owner::Track(tr.clone()), state),
+            )
+        };
+        if toggle("mute", "Mute", Icon::Mute, tr.mix.mute) {
+            self.mix("Mute track", None, None, Some(!tr.mix.mute), None);
+        }
+        if toggle("solo", "Solo", Icon::Solo, tr.mix.solo) {
+            self.mix("Solo track", None, None, None, Some(!tr.mix.solo));
+        }
+        let armed = self.view.session.perf.record == Some(tr.id);
+        if toggle("arm", "Arm", Icon::Arm, armed) {
+            self.submit(
+                "Arm recording",
+                Command::Record {
+                    track: (!armed).then_some(tr.id),
+                },
+            );
+        }
+        if let Some(locked) = locked
+            && toggle("lock", "Lock for agents", Icon::Lock, locked)
+        {
+            let target = crate::model::LockTarget::Track(tr.id);
+            if locked {
+                self.submit("Unlock", Command::Unlock { target });
+            } else {
+                self.submit("Lock", Command::Lock { target });
+            }
         }
     }
 }

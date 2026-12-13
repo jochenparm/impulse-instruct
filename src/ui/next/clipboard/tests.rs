@@ -980,8 +980,16 @@ fn a_delayed_timeline_track_add_respects_later_panel_choices() {
         Add,
         Mixer,
         CloseDetail,
+        Reselect,
+        Replace,
     }
-    for choice in [Choice::Add, Choice::Mixer, Choice::CloseDetail] {
+    for choice in [
+        Choice::Add,
+        Choice::Mixer,
+        Choice::CloseDetail,
+        Choice::Reselect,
+        Choice::Replace,
+    ] {
         let ctx = egui::Context::default();
         ctx.enable_accesskit();
         let mut shell = test_window(source(), ctx.clone(), "timeline-add-panel");
@@ -1048,7 +1056,8 @@ fn a_delayed_timeline_track_add_respects_later_panel_choices() {
                 draw_frame(&ctx, &mut shell, vec![click("layout.panel.detail")]);
                 assert!(!shell.window.detail);
             }
-            Choice::Add => {}
+            Choice::Reselect => shell.workspace.selection.track(TRACK),
+            Choice::Add | Choice::Replace => {}
         }
         release.send(()).unwrap();
         assert!(complete.recv_timeout(wait).unwrap().is_err());
@@ -1056,13 +1065,36 @@ fn a_delayed_timeline_track_add_respects_later_panel_choices() {
         assert_eq!(view.session.project.tracks.len(), before + 1);
         let added = view.session.project.tracks.last().unwrap().id;
         assert_ne!(added, TRACK);
+        if choice == Choice::Replace {
+            assert!(handle.undo().recv_timeout(wait).unwrap().is_some());
+            handle.user(
+                "Replacement",
+                Command::AddTrack {
+                    name: "Replacement".into(),
+                    role: None,
+                },
+            );
+            assert!(
+                handle
+                    .submit_checked(handle.view().epoch(), fence(), "Read order", |_| false)
+                    .recv_timeout(wait)
+                    .unwrap()
+                    .is_err()
+            );
+            assert_eq!(
+                handle.view().session.project.track(added).unwrap().name,
+                "Replacement"
+            );
+        }
         draw_frame(&ctx, &mut shell, vec![]);
         draw_frame(&ctx, &mut shell, vec![]);
         assert_eq!(shell.window.mixer, choice == Choice::Mixer);
-        assert_eq!(shell.window.detail, choice == Choice::Add);
-        if choice == Choice::Add {
-            assert_eq!(shell.workspace.selection.focus, Selection::Track(added));
-        }
+        assert_eq!(
+            shell.window.detail,
+            matches!(choice, Choice::Add | Choice::Replace | Choice::Reselect)
+        );
+        let expected = if choice == Choice::Add { added } else { TRACK };
+        assert_eq!(shell.workspace.selection.focus, Selection::Track(expected));
     }
 }
 

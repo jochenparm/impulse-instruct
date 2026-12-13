@@ -14,6 +14,7 @@ use super::{
     selection::{Cursor, EditSelection, Items, band::Band},
     state::{DragPayload, WindowState},
     tokens::*,
+    track_drop,
 };
 use crate::model::Meter;
 use crate::{
@@ -50,11 +51,13 @@ pub(super) struct Timeline {
     placement_edits: Vec<PlacementEdit>,
     arrangement: Option<arrange::Pending>,
     added_track: Option<TrackAddition>,
+    plugins: track_drop::PluginDrag,
 }
 
 /// Only the latest Add Track may move focus when its row becomes visible.
 struct TrackAddition {
     panels: (bool, bool),
+    selection: EditSelection,
     reply: crossbeam_channel::Receiver<Result<Done, crate::command::Refusal>>,
     committed: Option<Done>,
 }
@@ -81,6 +84,7 @@ impl Default for Timeline {
             placement_edits: Vec::new(),
             arrangement: None,
             added_track: None,
+            plugins: Default::default(),
         }
     }
 }
@@ -147,6 +151,7 @@ pub(super) fn show(
     state: &mut WindowState,
     workspace: &mut Workspace,
     view: &std::sync::Arc<View>,
+    tick: f64,
 ) {
     let Workspace {
         engine,
@@ -155,7 +160,7 @@ pub(super) fn show(
         timeline,
         ..
     } = workspace;
-    let tick = handle.clock().1.max(0.0);
+    state.detail |= timeline.plugins.poll(handle, view.epoch(), selection);
     let playhead = view.timeline_position(tick as u64);
     let project = view.project_at(tick);
     timeline.retain_drag(project, ui.ctx());
@@ -163,7 +168,9 @@ pub(super) fn show(
     egui::ScrollArea::vertical()
         .id_salt("timeline.content")
         .show(ui, |ui| {
-            timeline.toolbar(ui, state, handle, project, view, selection);
+            if let Some(error) = &timeline.plugins.error {
+                probe::identify(&ui.colored_label(METER_CLIP, error), "timeline.track.drop.error");
+            }
             if !timeline.message.is_empty() {
                 ui.colored_label(METER_HOT, &timeline.message);
             }
@@ -222,17 +229,16 @@ pub(super) fn show(
             let mut rows = Vec::with_capacity(project.tracks.len());
             let mut headers = Vec::with_capacity(project.tracks.len());
             for track in &project.tracks {
-                let (head, lane) = row(ui, labels, "", CLIP_HEIGHT);
+                let (head, lane) = row(ui, labels, "", TIMELINE_TRACK_HEIGHT);
                 rows.push((track.as_ref(), lane));
                 let name = ui.interact(
-                    head,
+                    head.with_max_y(head.bottom() - BUTTON_HEIGHT - SPACE_XS),
                     ui.scope_id().with(("timeline.track", track.id)),
                     Sense::click(),
                 );
                 probe::identify(&name, &format!("track.{}.select", track.id.0));
                 super::context::show(&name,project,|_|Some(super::context::Target::Track(track.id)),|_,_|{});
-                super::receive_track_plugin(&name, project, track.id, engine, handle);
-                if name.clicked() {
+                if kit::clicked_on(&name, (view.epoch(), crate::library::Destination::new(track))) {
                     state.detail = true;
                     selection.track(track.id);
                 }
@@ -277,9 +283,9 @@ pub(super) fn show(
             timeline.finish_band(ui, axis, &rows, &frame, selection);
             // A later track or lane can change focus. Paint and announce every
             // header from the selection that won this frame.
-            for ((track, _), name) in rows.iter().zip(headers) {
+            for (track, name) in project.tracks.iter().zip(&headers) {
                 let selected = matches!(selection.focus, Selection::Track(id) | Selection::Clip(id, _) if id == track.id);
-                lanes::track_header(ui, name.rect, track, selected, &name);
+                lanes::track_header(ui, track, selected, name, &frame);
             }
             if let Some(upcoming) = upcoming {
                 for track in upcoming
@@ -291,7 +297,67 @@ pub(super) fn show(
                     lanes::preview(ui, axis, labels, track, None, frame.preview_color(track));
                 }
             }
+            let append = timeline.append_lane(ui, labels, &frame, state, selection);
+            let frame = track_drop::Frame {
+                project,
+                epoch: view.epoch(),
+                handle,
+                registry: &engine.registry,
+                selection,
+            };
+            timeline.plugins.show(ui, frame, track_drop::Area::Timeline { headers: &headers, append });
         });
+}
+
+impl Timeline {
+    fn append_lane(
+        &mut self,
+        ui: &mut Ui,
+        labels: f32,
+        frame: &LaneFrame<'_>,
+        state: &WindowState,
+        selection: &EditSelection,
+    ) -> Rect {
+        let (head, lane) = row(ui, labels, "", CLIP_HEIGHT);
+        let plus = ui
+            .scope_builder(egui::UiBuilder::new().max_rect(head), |ui| {
+                ui.horizontal_centered(|ui| {
+                    kit::icon_action(ui, "track.add", "Add track", kit::icon::Icon::Add)
+                })
+                .inner
+            })
+            .inner;
+        let hint = "Drop an instrument here or double-click to add a track";
+        let target = ui.interact(
+            lane,
+            ui.make_persistent_id("timeline.append"),
+            Sense::click(),
+        );
+        target.widget_info(|| WidgetInfo::labeled(Role::Button, true, hint));
+        probe::identify(&target, "timeline.append");
+        let caption = if lane.width() < BROWSER_WIDTH {
+            "Double-click to add"
+        } else {
+            hint
+        };
+        ui.painter_at(lane).text(
+            lane.center(),
+            Align2::CENTER_CENTER,
+            caption,
+            FontId::proportional(CAPTION),
+            TEXT_MUTED,
+        );
+        let epoch = frame.view.epoch();
+        let create = super::selection::create::double_click(&target, epoch, frame.project, None);
+        let activated = target.clicked() && !target.clicked_by(egui::PointerButton::Primary);
+        if kit::clicked_on(&plus, (epoch, frame.project.tracks.len()))
+            || create.is_some()
+            || activated
+        {
+            self.add_track(frame, state, selection);
+        }
+        lane
+    }
 }
 
 fn row(ui: &mut Ui, labels: f32, name: &str, height: f32) -> (Rect, Rect) {
