@@ -34,7 +34,9 @@ In **Scenes** or **Timeline**, select a track to open its **Device chain** in De
 
 Undo, Redo and Go To keep a native editor open while the same plugin instance occupies its slot. Removing or replacing that instance closes its window. A project switch or app close shuts the editors to capture their sounds. If the operation is abandoned, each editor reopens if its original instance still owns the slot in the same project.
 
-In **Scenes**, use **+** below the scene names to add an empty scene. Use **+** below a track to add a scene with a new clip on that track. Double-click an empty slot to create a clip in an existing scene.
+Open **Create** in the menu bar or right-click the background in **Scenes**. Add a MIDI track with **Ctrl+Shift+T**, a return track with **Ctrl+Alt+T** or a scene with **Ctrl+I**. The same menu lets you hire a player and add a scene to the song chain.
+
+Use **+** below the scene names for an empty scene or **+** below a track for a scene with a new clip on that track. Double-click an empty slot in an existing scene or select it and press **Ctrl+Shift+M**. In the view header, **Launch on** chooses between immediate launch and the next bar.
 
 In **Timeline**, double-click a free bar to fill it with a new clip in that bar’s time signature. In either view, the clip opens for editing without starting playback. One Undo removes the clip and any scene created with it.
 

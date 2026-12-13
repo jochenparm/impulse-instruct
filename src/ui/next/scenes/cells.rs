@@ -483,7 +483,14 @@ pub(super) fn draw(
         scene: Some(scene.id),
         clip: c.id,
     });
-    let selected = cell.is_some_and(|target| selection.has_cell(target));
+    let selected = match cell {
+        Some(target) => selection.has_cell(target),
+        None => {
+            !future
+                && selection.cursor
+                    == Some(super::super::selection::Cursor::Scene(track.id, scene.id))
+        }
+    };
     let locked = frame.project.is_locked(LockTarget::Track(track.id))
         || id_clip.is_some_and(|c| frame.project.is_locked(LockTarget::Clip(c)));
     let ink = color(track);
@@ -658,7 +665,22 @@ pub(super) fn draw(
             |ui, target| assign_menu(ui, frame, scene, track, Some(target)),
         );
     } else {
-        egui::Popup::menu(&r).show(|ui| assign_menu(ui, frame, scene, track, None));
+        egui::Popup::menu(&r).show(|ui| {
+            // A single click both selects an empty slot and opens its assignment
+            // menu. While that menu owns the keyboard the shell ignores shortcuts.
+            use kit::shortcuts::{Action, Create};
+            let add = Action::Create(Create::Clip).entry();
+            if selected
+                && add
+                    .key
+                    .is_some_and(|key| ui.input_mut(|i| i.consume_shortcut(&key)))
+            {
+                frame.create_clip(track, create::Destination::Slot(scene.id), None);
+                ui.close();
+            } else {
+                assign_menu(ui, frame, scene, track, None);
+            }
+        });
     }
     Some((r, cell))
 }
