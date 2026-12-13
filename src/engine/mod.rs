@@ -12,6 +12,7 @@
 //! deadline plays silence and is not restarted until it is idle again; the
 //! supervisor kills a helper that stays late.
 
+mod automation;
 pub mod bounce;
 pub mod device;
 pub mod listen;
@@ -487,11 +488,14 @@ impl Engine {
         };
 
         let MixPlan {
+            positions,
+            epoch,
             strips,
             buses,
             master,
             ..
         } = &mut *self.plan;
+        let lines = positions.block(*epoch, &self.state, frames, cur, switched.zip(next));
         let (post, near, far) = (&mut self.post, &mut self.near, &mut self.far);
         let [left, right] = &mut self.master;
         for bus in buses.iter_mut() {
@@ -541,6 +545,7 @@ impl Engine {
                 Some((_, None)) => silence,
                 None => input.unwrap_or(silence),
             };
+            let lanes = lines.track(strip.track);
             let source = if strip.audible { source } else { silence };
             if let Some(delay) = &mut strip.pre_delay {
                 let [l, r] = near;
@@ -550,15 +555,11 @@ impl Engine {
                     [&mut l[..frames], &mut r[..frames]],
                     [&mut a[..frames], &mut b[..frames]],
                 );
-                BusStrip::feed(buses, &strip.pre_sends, [&l[..frames], &r[..frames]]);
+                BusStrip::feed(buses, &strip.pre_sends, [&l[..frames], &r[..frames]], lanes);
             } else {
-                BusStrip::feed(buses, &strip.pre_sends, source);
+                BusStrip::feed(buses, &strip.pre_sends, source, lanes);
             }
-            for c in 0..2 {
-                for (p, s) in post[c][..frames].iter_mut().zip(source[c]) {
-                    *p = s * strip.gains[c];
-                }
-            }
+            strip.apply_gain(source, post, lanes);
             if share && let Some(ring) = &strip.listen {
                 ring.write(&post[0][..frames], &post[1][..frames]);
             }
@@ -579,6 +580,7 @@ impl Engine {
                 buses,
                 &strip.post_sends,
                 [&near[0][..frames], &near[1][..frames]],
+                lanes,
             );
             for (m, f) in left[..frames].iter_mut().zip(&far[0][..frames]) {
                 *m += f;

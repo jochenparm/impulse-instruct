@@ -616,3 +616,54 @@ fn listening_keeps_the_master_as_heard_and_a_track_from_its_first_listen() {
     assert_eq!(first_sound(&bar), Some(NOTE), "the master as before");
     assert!(rig.supervisor.listen(track, f32::NAN).is_err());
 }
+
+#[test]
+fn live_volume_automation_stays_with_a_delayed_note_across_loop_seams() {
+    use crate::model::{LanePoint, LaneTarget, LoopRegion};
+    let Some(mut rig) = Rig::start(128, 50.0, a4_all_bar()) else {
+        return;
+    };
+    rig.add_delay(StripRef::Track { track: TRACK });
+    let clip = rig.handle.view().session.project.tracks[0].clips[0].id;
+    rig.submit(vec![
+        Command::PlaceClip {
+            clip,
+            start: 0,
+            len: 60,
+            offset: None,
+        },
+        Command::SetTimelineAutomation {
+            track: TRACK,
+            target: LaneTarget::Volume,
+            points: Some(vec![
+                LanePoint {
+                    tick: 0,
+                    value: 0.,
+                    curve: 1.,
+                },
+                LanePoint {
+                    tick: 60,
+                    value: 1.,
+                    curve: 0.,
+                },
+            ]),
+            enabled: None,
+            mode: None,
+        },
+        Command::SetLoopRegion {
+            region: Some(LoopRegion { start: 0, end: 60 }),
+        },
+    ]);
+    rig.sync();
+    let heard = rig.play_with(Command::PlayTimeline, 50);
+    let pass = 60 * SAMPLES_PER_TICK;
+    for (frame, &got) in heard[LATENCY + LIMITER_DELAY..].iter().enumerate() {
+        let n = (frame % pass) as f64;
+        let t = n / pass as f64;
+        let want = 0.5 * t * (2. - t) * (std::f64::consts::TAU * 440. * n / f64::from(RATE)).cos();
+        assert!(
+            (f64::from(got) - want).abs() < 1e-4,
+            "{frame}: {got} vs {want}"
+        );
+    }
+}

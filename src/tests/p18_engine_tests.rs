@@ -446,3 +446,92 @@ fn surge_xt_bounces_through_fresh_helpers() {
         );
     }
 }
+
+#[test]
+fn timeline_mixer_automation_meets_the_same_samples_in_the_mix_and_stems() {
+    use crate::model::{BusId, LanePoint, LaneTarget, SendTap};
+    for (delayed, tap) in [(0, SendTap::Post), (1, SendTap::Pre)] {
+        let session = song(2, a4_all_bar(), Some(delayed));
+        let clip = session.project.tracks[0].clips[0].id;
+        let bus = BusId(session.project.next_id);
+        let lane = |target, start, end| Command::SetTimelineAutomation {
+            track: TRACK,
+            target,
+            enabled: None,
+            mode: None,
+            points: Some(vec![
+                LanePoint {
+                    tick: 0,
+                    value: start,
+                    curve: 0.,
+                },
+                LanePoint {
+                    tick: 60,
+                    value: end,
+                    curve: 0.,
+                },
+            ]),
+        };
+        let tx = Transaction {
+            author: Author::User,
+            label: "Ride".into(),
+            at: At::Now,
+            cmds: vec![
+                Command::PlaceClip {
+                    clip,
+                    start: 0,
+                    len: 960,
+                    offset: None,
+                },
+                Command::AddBus { name: "Cue".into() },
+                Command::SetSend {
+                    track: TRACK,
+                    bus,
+                    level: Some(0.),
+                },
+                Command::SetSendTap {
+                    track: TRACK,
+                    bus,
+                    tap,
+                },
+                Command::SetMix {
+                    track: TRACK,
+                    gain: Some(0.),
+                    pan: None,
+                    mute: None,
+                    solo: None,
+                },
+                lane(LaneTarget::Volume, 0., 0.6),
+                lane(LaneTarget::Pan, -1., 1.),
+                lane(LaneTarget::Send { bus }, 0.5, 0.),
+                Command::PlayTimeline,
+            ],
+        };
+        let mut job = job(apply_tx(session, &tx, 0).unwrap().session, 0, 60, 0.);
+        let dry = ListenPoint::Track(TRACK);
+        job.stems = vec![dry, ListenPoint::Bus(bus)];
+        let Some(rendered) = bounce(&job) else { return };
+        assert_eq!(rendered.master.len(), 60 * SAMPLES_PER_TICK);
+        for (frame, mix) in rendered.master.iter().enumerate() {
+            let at = frame as f64 / (60 * SAMPLES_PER_TICK) as f64;
+            let source =
+                0.5 * (std::f64::consts::TAU * 440.0 * frame as f64 / f64::from(RATE)).cos();
+            let gain = 0.6 * at;
+            let pan = 2. * at - 1.;
+            for (ch, balance) in [1. - pan.max(0.), 1. + pan.min(0.)].into_iter().enumerate() {
+                let track = source * gain * balance;
+                let send = if tap == SendTap::Pre { source } else { track } * 0.5 * (1. - at);
+                let check = |got: f32, want: f64| {
+                    assert!(
+                        (f64::from(got) - want).abs() < 1e-4,
+                        "{tap:?} at {frame} channel {ch}: {got} vs {want}"
+                    )
+                };
+                check(mix[ch], track + send);
+                for (point, stem) in &rendered.stems {
+                    check(stem[frame][ch], if *point == dry { track } else { send });
+                }
+            }
+        }
+    }
+}
