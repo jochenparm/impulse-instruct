@@ -53,6 +53,48 @@ fn bass() -> Session {
 }
 
 #[test]
+fn recording_is_controlled_by_the_musician_while_other_tracks_remain_editable() {
+    let arm = Command::Record {
+        track: Some(TrackId(0)),
+    };
+    let s = bass();
+    let armed = run(s.clone(), Author::User, vec![arm.clone()])
+        .unwrap()
+        .session;
+    for author in [Author::Agent("Producer".into()), Author::Mcp] {
+        assert!(run(s.clone(), author.clone(), vec![arm.clone()]).is_err());
+        for cmd in [
+            Command::Record { track: None },
+            Command::Play,
+            Command::PlayTimeline,
+            Command::RemoveTrack { track: TrackId(0) },
+        ] {
+            assert!(run(armed.clone(), author.clone(), vec![cmd]).is_err());
+        }
+        let playing = run(armed.clone(), Author::User, vec![Command::Play])
+            .unwrap()
+            .session;
+        assert!(run(playing.clone(), author.clone(), vec![Command::Stop]).is_err());
+        run(
+            playing,
+            author,
+            vec![Command::AddTrack {
+                name: "Chords".into(),
+                role: None,
+            }],
+        )
+        .unwrap();
+    }
+    let removed = run(
+        armed,
+        Author::User,
+        vec![Command::RemoveTrack { track: TrackId(0) }],
+    )
+    .unwrap();
+    assert_eq!(removed.session.perf.record, None);
+}
+
+#[test]
 fn a_transaction_creates_ids_and_bumps_the_revision_once() {
     let applied = run(
         Session::default(),

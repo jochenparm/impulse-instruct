@@ -34,8 +34,8 @@ pub use replay::replay;
 use sound::{SOUND_TOOLS, sound, sound_tools};
 
 /// Commands an agent is never offered: only the user may lock and unlock,
-/// route MIDI and bind controllers.
-const USER_ONLY: [&str; 7] = [
+/// route MIDI, bind controllers and arm tracks.
+const USER_ONLY: [&str; 8] = [
     "lock",
     "unlock",
     "add_route",
@@ -43,6 +43,7 @@ const USER_ONLY: [&str; 7] = [
     "remove_route",
     "bind",
     "unbind",
+    "record",
 ];
 /// The commands a player is offered: its own clips and notes, its cell in a
 /// scene, and its own sound.  Everything else is the Producer's or the user's.
@@ -728,7 +729,7 @@ fn write(
     args: Map<String, Value>,
 ) -> Result<Value, String> {
     if USER_ONLY.contains(&name) {
-        return Err("only the user may lock, unlock, route MIDI and bind controllers".into());
+        return Err(format!("only the user may use {name}"));
     }
     let replaces = |e: &Effect| {
         matches!(
