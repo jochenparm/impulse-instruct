@@ -361,6 +361,56 @@ fn a_refused_transaction_changes_nothing_and_says_why() {
 }
 
 #[test]
+fn an_audio_input_change_invalidates_an_older_channel_edit_on_the_same_track() {
+    use crate::model::{AudioInput, InputMonitor};
+    let (handle, _ports) = started();
+    let track = TrackId(2);
+    let source = |device: &str, channel| AudioInput {
+        device: device.into(),
+        channel,
+        stereo: false,
+        monitor: InputMonitor::Auto,
+    };
+    let choose = |input| Command::SetAudioInput {
+        track,
+        input: Some(input),
+    };
+    let send = |cmd| {
+        handle
+            .submit(tx(Author::User, At::Now, vec![cmd]))
+            .recv_timeout(WAIT)
+            .unwrap()
+            .unwrap()
+    };
+    send(Command::AddAudioTrack {
+        name: "Vocals".into(),
+        role: None,
+    });
+    send(choose(source("A", 1)));
+    let before = handle.view();
+    let original = before.session.perf.arming.audio[&track].clone();
+    send(choose(source("B", 1)));
+    assert_eq!(
+        handle.view().session.project.rev,
+        before.session.project.rev
+    );
+    let result = handle
+        .submit_session_checked(
+            before.epoch(),
+            tx(Author::User, At::Now, vec![choose(source("A", 3))]),
+            "Audio input changed",
+            move |s| s.perf.arming.audio.get(&track) == Some(&original),
+        )
+        .recv_timeout(WAIT)
+        .unwrap();
+    assert!(matches!(result, Err(Refusal::Invalid(_))));
+    assert_eq!(
+        handle.view().session.perf.arming.audio[&track],
+        source("B", 1)
+    );
+}
+
+#[test]
 fn input_choices_follow_track_identity_across_undo_but_not_number_reuse() {
     use crate::model::RecordInput;
     let (handle, _ports) = started();

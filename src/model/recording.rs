@@ -22,7 +22,7 @@ pub enum RecordInput {
 }
 
 /// Auto follows the arm switch. Off still allows a silent recording.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum InputMonitor {
     In,
@@ -31,7 +31,7 @@ pub enum InputMonitor {
     Off,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 pub struct AudioInput {
     pub device: String,
     /// First channel, numbered from one like the device's sockets.

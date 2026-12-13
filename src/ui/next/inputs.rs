@@ -79,19 +79,19 @@ pub(super) fn button(
         egui::TextStyle::Body,
     );
     p.galley(
-        rect.left_center() - vec2(0., glyph.size().y * 0.5),
+        rect.left_center() - egui::Vec2::Y * glyph.size().y * 0.5,
         glyph,
         ink,
     );
     p.text(
-        rect.left_center() + vec2(t::SPACE_LG, 0.),
+        rect.left_center() + egui::Vec2::X * t::SPACE_LG,
         Align2::LEFT_CENTER,
         &text,
         FontId::proportional(t::CAPTION),
         ink,
     );
     let meter = Rect::from_center_size(
-        rect.right_center() - vec2(t::SPACE_LG, 0.),
+        rect.right_center() - egui::Vec2::X * t::SPACE_LG,
         vec2(t::SPACE_XL, t::SPACE_XS),
     );
     if status.is_some() {
@@ -165,17 +165,32 @@ pub(super) fn button(
             ui.label(&s.device);
             ui.horizontal(|ui| {
                 ui.label("Channel");
-                let upper = if s.stereo { u16::MAX - 1 } else { u16::MAX };
-                let channel = ui.add(
-                    egui::DragValue::new(&mut s.channel)
-                        .range(1..=upper)
-                        .update_while_editing(false),
-                );
-                probe::identify(&channel, &format!("{key}.channel"));
+                // Keep both a text edit and a held drag with the input that began it.
+                ui.push_id((owner, current), |ui| {
+                    let draft = ui.scope_id().with("channel");
+                    let mut value = ui
+                        .data_mut(|d| d.remove_temp::<u16>(draft))
+                        .unwrap_or(s.channel);
+                    let upper = if s.stereo { u16::MAX - 1 } else { u16::MAX };
+                    let channel = ui.add(
+                        egui::DragValue::new(&mut value)
+                            .range(1..=upper)
+                            .update_while_editing(false),
+                    );
+                    probe::identify(&channel, &format!("{key}.channel"));
+                    if channel.dragged() {
+                        ui.data_mut(|d| d.insert_temp(draft, value));
+                    } else if channel.changed() || channel.drag_stopped() {
+                        s.channel = value;
+                    }
+                });
                 for stereo in [false, true] {
                     let label = if stereo { "Stereo" } else { "Mono" };
                     if kit::clicked_on(
-                        &kit::pill(ui, &format!("{key}.{label}"), label, s.stereo == stereo),
+                        &ui.add_enabled_ui(!stereo || s.channel < u16::MAX, |ui| {
+                            kit::pill(ui, &format!("{key}.{label}"), label, s.stereo == stereo)
+                        })
+                        .inner,
                         target.clone(),
                     ) {
                         s.stereo = stereo;
@@ -262,8 +277,10 @@ pub(super) fn button(
                 input: next,
             }],
         };
-        handle.submit_checked(view.epoch(), tx, "Audio track changed", move |p| {
-            destination.matches(p)
+        let observed = current.cloned();
+        handle.submit_session_checked(view.epoch(), tx, "Audio input changed", move |session| {
+            destination.matches(&session.project)
+                && session.perf.arming.audio.get(&id) == observed.as_ref()
         });
     }
 }
