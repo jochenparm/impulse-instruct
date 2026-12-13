@@ -124,6 +124,26 @@ fn ci_timeline_comp() {
     wait("the interrupted gesture left no edit", &|| {
         part() == assembled
     });
+    // Same visible span and placement, different bar line under the pointer.
+    drag(1, 0.02, 0.25, &|| {
+        command(
+            &app,
+            json!({"cmds":[
+                {"cmd":"set_meter_change","bar":2,"num":3,"den":4},
+                {"cmd":"set_meter_change","bar":3,"num":5,"den":4},
+                {"cmd":"set_meter_change","bar":4,"num":4,"den":4}
+            ]}),
+        );
+        painted();
+    });
+    assert_eq!(part()["comp"]["picks"], assembled["comp"]["picks"]);
+    app.key("ctrl+z");
+    wait("one Undo removes the meter changes", &|| {
+        project()["project"]["meter_changes"]
+            .as_array()
+            .is_none_or(Vec::is_empty)
+    });
+    assert_eq!(part(), assembled);
     app.resize(800, 500);
     app.by_id(&format!("{base}.flatten"));
     app.shot("comp-minimum");
