@@ -80,6 +80,8 @@ impl Status {
 struct Meter {
     peak: AtomicU32,
     latency: AtomicU32,
+    period: AtomicU32,
+    overrun: AtomicBool,
     missing: AtomicBool,
     fault: AtomicBool,
 }
@@ -131,6 +133,7 @@ struct Sink {
 
 struct Feed {
     route: Route,
+    meter: Arc<Meter>,
     samples: Consumer<[f32; 2]>,
 }
 
@@ -138,6 +141,29 @@ pub(super) struct Player {
     active: Vec<Feed>,
     next: Consumer<Vec<Feed>>,
     retire: Producer<Vec<Feed>>,
+}
+
+fn fresh<'a>(
+    samples: &'a mut Consumer<[f32; 2]>,
+    meter: &Meter,
+    frames: usize,
+) -> Option<rtrb::chunks::ReadChunk<'a, [f32; 2]>> {
+    // Bridge one period of skew between device clocks. A full ring has
+    // missed input, so start over at the next callback instead of replaying it.
+    let available = samples.slots();
+    let keep = if meter.overrun.swap(false, Ordering::Acquire) {
+        0
+    } else {
+        frames.saturating_add(meter.period.load(Ordering::Relaxed) as usize)
+    };
+    if available > keep {
+        samples.read_chunk(available - keep).ok()?.commit_all();
+    }
+    let n = available.min(keep).min(frames);
+    if n == 0 {
+        return None;
+    }
+    samples.read_chunk(n).ok()
 }
 
 impl Player {
@@ -152,8 +178,7 @@ impl Player {
             if feed.samples.is_abandoned() {
                 continue;
             }
-            let n = feed.samples.slots().min(frames);
-            let Ok(block) = feed.samples.read_chunk(n) else {
+            let Some(block) = fresh(&mut feed.samples, &feed.meter, frames) else {
                 continue;
             };
             if epoch == plan.epoch
@@ -187,6 +212,10 @@ impl Callback {
         let data = data.as_slice::<T>().expect("configured input format");
         for send in &mut self.outputs {
             let mut peak = 0f32;
+            let mut missed = false;
+            send.meter
+                .period
+                .store((data.len() / self.channels) as u32, Ordering::Relaxed);
             for frame in data.chunks_exact(self.channels) {
                 let pair = send.channel.map(|i| {
                     let s = f32::from_sample(frame[i]);
@@ -194,8 +223,11 @@ impl Callback {
                 });
                 peak = peak.max(pair[0].abs()).max(pair[1].abs());
                 if let Some(tx) = &mut send.samples {
-                    let _ = tx.push(pair);
+                    missed |= tx.push(pair).is_err();
                 }
+            }
+            if missed {
+                send.meter.overrun.store(true, Ordering::Release);
             }
             send.meter.peak.store(peak.to_bits(), Ordering::Relaxed);
             send.meter.latency.store(
@@ -312,6 +344,7 @@ fn connect(
             let (send, samples) = RingBuffer::new(rate as usize / 4);
             feeds.push(Feed {
                 route: route.clone(),
+                meter: meter.clone(),
                 samples,
             });
             send
@@ -396,4 +429,27 @@ pub(super) fn start(handle: Handle, rate: u32) -> Player {
         next,
         retire,
     }
+}
+
+#[test]
+fn the_monitor_discards_a_backlog_after_drift_or_an_output_pause() {
+    let (mut send, mut receive) = RingBuffer::new(32);
+    let meter = Meter::default();
+    meter.period.store(4, Ordering::Relaxed);
+    for i in 0..28 {
+        send.push([i as f32; 2]).unwrap();
+    }
+    let block = fresh(&mut receive, &meter, 4).unwrap();
+    assert_eq!(block.as_slices().0[0], [20.; 2]);
+    block.commit_all();
+    assert_eq!(receive.slots(), 4);
+    for _ in 0..28 {
+        send.push([0.; 2]).unwrap();
+    }
+    assert!(send.push([1.; 2]).is_err());
+    meter.overrun.store(true, Ordering::Release);
+    assert!(fresh(&mut receive, &meter, 4).is_none());
+    send.push([0.75; 2]).unwrap();
+    let block = fresh(&mut receive, &meter, 4).unwrap();
+    assert_eq!(block.as_slices().0, &[[0.75; 2]]);
 }
