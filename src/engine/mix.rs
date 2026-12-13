@@ -404,7 +404,7 @@ impl MixPlan {
             if !Arc::ptr_eq(&strip.owner, &before.owner) {
                 continue;
             }
-            if let (Input::Audio(new), Input::Audio(old)) = (&mut strip.input, &before.input) {
+            if let (Input::Audio(new), Input::Audio(old)) = (&mut strip.input, &mut before.input) {
                 new.adopt(old);
             }
             if let Some(new) = &mut strip.chain {
