@@ -260,10 +260,8 @@ fn play_and_record(opts: Opts, instrument: &str) {
     assert!(note_events(&app, TRACK_CLIENT, armed as i32, "out", 72).is_empty());
 }
 
-#[test]
-#[ignore = "drives two armed scene cells from a keyboard on the private display"]
-fn ci_record_scene_slots() {
-    let app = App::start(Opts::default());
+fn armed_scene(opts: Opts) -> App {
+    let app = App::start(opts);
     app.fullscreen();
     cmd(
         &app,
@@ -273,7 +271,6 @@ fn ci_record_scene_slots() {
             {"cmd":"add_scene","name":"Build"}
         ]}),
     );
-    let keyboard = Keyboard::open();
     let click = |id: &str| app.click(&app.by_id(id));
     let selected = |id: &str| {
         app.until(id, 5., |a| {
@@ -291,6 +288,58 @@ fn ci_record_scene_slots() {
     selected("mixer.track.1.arm");
     click("mixer.track.0.arm");
     selected("mixer.track.0.arm");
+    app
+}
+
+#[test]
+#[ignore = "requires a virtual display and private audio"]
+fn ci_scene_record_controls() {
+    let app = armed_scene(Opts {
+        private_midi: true,
+        ..Opts::default()
+    });
+    app.key("shift+F9");
+    app.until("both empty slots recording", 5., |a| {
+        let tree = a.tree();
+        for track in 0..2 {
+            if tree
+                .by_id(&format!("scenes.cell.2.{track}.recording"))?
+                .name()?
+                != "Recording"
+            {
+                return None;
+            }
+        }
+        Some(())
+    });
+    app.key("shift+F9");
+    app.until(
+        "empty take ends without stopping playback or making clips",
+        5.,
+        |a| {
+            let s = get(a, "/api/project");
+            let p = &s["performance"];
+            (p["playing"] == true
+                && p["scene_pass"].is_null()
+                && p["arming"]["tracks"] == json!([0, 1])
+                && s["project"]["scenes"][0]["clips"].as_object()?.is_empty())
+            .then_some(())
+        },
+    );
+    app.click(&app.by_id("transport.stop"));
+}
+
+#[test]
+#[ignore = "requires a virtual display, private audio and the ALSA sequencer"]
+fn ci_record_scene_slots() {
+    let app = armed_scene(Opts::default());
+    let keyboard = Keyboard::open();
+    let click = |id: &str| app.click(&app.by_id(id));
+    let selected = |id: &str| {
+        app.until(id, 5., |a| {
+            (a.tree().by_id(id)?.toggled == Some(true)).then_some(())
+        })
+    };
     let receiver =
         i32::try_from(get(&app, "/api/midi/routes")["client"].as_i64().unwrap()).unwrap();
     let source = app.until("keyboard input ready", 5., |app| {
