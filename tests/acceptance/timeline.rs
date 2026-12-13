@@ -1702,6 +1702,144 @@ fn ci_timeline_write_controls() {
 }
 
 #[test]
+#[ignore = "pin, move and retune an imported loop on a private display"]
+fn ci_edit_audio_warp() {
+    use crate::producer::project;
+    use kapellmeister::audio::capture::{Recording, wav};
+    let app = App::start(Opts {
+        no_audio: true,
+        private_midi: true,
+        ..Default::default()
+    });
+    app.fullscreen();
+    let samples = (0..240000)
+        .map(|i| {
+            let t = (i % 30000) as f32 / 48000.;
+            (std::f32::consts::TAU * 110. * t).cos() * 0.8 * (-12. * t).exp()
+        })
+        .collect();
+    std::fs::write(
+        app.dir.join("home/Break.wav"),
+        wav(&Recording {
+            sample_rate: 48000,
+            samples,
+        }),
+    )
+    .unwrap();
+    let click = |id: &str| app.click(&app.by_id(id));
+    click("view.timeline");
+    app.expand_rail("browser");
+    click("browser.group.files");
+    let file = app.by_id("audio.file.Break.wav");
+    let (x, y) = file.center().unwrap();
+    let (tx, ty) = app.by_id("timeline.append").center().unwrap();
+    app.drag(&file, tx - x, ty - y);
+    let clip = |a: &App| project(a)["tracks"][0]["clips"][0].clone();
+    let warp = |a: &App| clip(a)["audio"]["warp"].clone();
+    let start = app.until("eight detected beats", 10., |a| {
+        let track = &project(a)["tracks"][0];
+        let place = &track["timeline"][0];
+        (place["len"] == 7680)
+            .then(|| place["start"].as_u64())
+            .flatten()
+    });
+    click(&format!("timeline.placement.0.{start}"));
+    let painted = || {
+        let sent = app.tree().frame;
+        app.until("paint warp change", 5., |a| {
+            (a.tree().frame > sent).then_some(())
+        });
+    };
+    let pins = "clip.1.audio.pins";
+    let pin = "clip.1.audio.pin.120000";
+    let at = |id: &str| app.by_id(id).center().unwrap().0;
+    let original = warp(&app);
+    assert_eq!(original["bpm"], 96.);
+    assert_eq!(original["mode"], "beats");
+    app.double_click(&app.by_id(pins));
+    let before = at(pin);
+    let beat = (at("clip.1.audio.brace.end") - at("clip.1.audio.brace.start")) / 8.;
+    assert_eq!(warp(&app)["markers"][0]["tick"], 3840);
+    app.drag_then(&app.by_id(pin), -beat, 0., || {
+        app.shot("warp-drag");
+    });
+    app.until("the marker maps beat five to beat four", 5., |a| {
+        (warp(a)["markers"][0] == json!({"frame":120000,"tick":2880})
+            && (a.tree().by_id(pin)?.center()?.0 - before + beat).abs() < 2.)
+            .then_some(())
+    });
+    painted();
+    app.shot("warp-marker");
+    app.key("ctrl+z");
+    app.until("undo whole marker drag", 5., |a| {
+        (warp(a)["markers"][0]["tick"] == 3840
+            && (a.tree().by_id(pin)?.center()?.0 - before).abs() < 1.)
+            .then_some(())
+    });
+    painted();
+    app.drag_then(&app.by_id(pin), beat, 0., || {
+        command(
+            &app,
+            json!({"cmd":"edit_audio_clip","clip":1,"reverse":true}),
+        );
+        app.until("replacement while dragging", 5., |a| {
+            (a.tree().by_id("clip.1.audio.brace.start")?.center()?.0 > before).then_some(())
+        });
+    });
+    app.key("ctrl+z");
+    app.until("no stale move committed after reversal", 5., |a| {
+        (clip(a)["audio"]["reverse"] == false && warp(a)["markers"][0]["tick"] == 3840)
+            .then_some(())
+    });
+    painted();
+    app.right_click(&app.by_id(pin));
+    app.until("remove a pin", 5., |a| {
+        (warp(a) == original && a.tree().by_id(pin).is_none()).then_some(())
+    });
+    painted();
+    click("clip.1.audio.half");
+    app.until("half source tempo", 5., |a| {
+        (warp(a)["bpm"] == 48.).then_some(())
+    });
+    painted();
+    click("clip.1.audio.double");
+    app.until("double source tempo", 5., |a| {
+        (warp(a)["bpm"] == 96.).then_some(())
+    });
+    painted();
+    for mode in ["tones", "texture", "re-pitch", "beats"] {
+        click("clip.1.audio.mode");
+        click(&format!("clip.1.audio.mode.{mode}"));
+        app.until("retune controls follow mode", 5., |a| {
+            (warp(a)["mode"] == mode.replace('-', "")
+                && a.tree().by_id("clip.1.audio.transpose").is_some() == (mode != "re-pitch"))
+                .then_some(())
+        });
+        painted();
+    }
+    app.drag(&app.by_id("clip.1.audio.transpose"), 0., -16.);
+    app.until("raise pitch", 5., |a| {
+        (warp(a)["transpose"].as_i64()? > 0).then_some(())
+    });
+    painted();
+    app.drag(&app.by_id("clip.1.audio.detune"), 0., 12.);
+    app.until("lower fine tuning", 5., |a| {
+        (warp(a)["detune"].as_i64()? < 0).then_some(())
+    });
+    painted();
+    click("clip.1.audio.warp");
+    app.until("native playback hides pins", 5., |a| {
+        (warp(a)["enabled"] == false && a.tree().by_id(pins).is_none()).then_some(())
+    });
+    painted();
+    click("clip.1.audio.warp");
+    app.by_id(pins);
+    app.resize(800, 500);
+    app.by_id(pins);
+    app.shot("warp-minimum");
+}
+
+#[test]
 #[ignore = "edit a stereo recording on the Timeline and in Detail on a private display"]
 fn ci_edit_audio_clip() {
     use crate::producer::project;

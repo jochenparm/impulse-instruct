@@ -46,15 +46,22 @@ impl Target {
             return None;
         }
         let id = clip.id;
-        let cmd = Command::EditAudioClip {
-            clip: id,
-            start: (old.start != next.start).then_some(next.start),
-            end: (old.end != next.end).then_some(next.end),
-            reverse: (old.reverse != next.reverse).then_some(next.reverse),
-            gain: (old.gain != next.gain).then_some(next.gain),
-            looped: (old.looped != next.looped).then_some(next.looped),
-            fade_in: (old.fade_in != next.fade_in).then_some(next.fade_in),
-            fade_out: (old.fade_out != next.fade_out).then_some(next.fade_out),
+        let cmd = if old.warp != next.warp {
+            Command::SetAudioWarp {
+                clip: id,
+                warp: next.warp.clone()?,
+            }
+        } else {
+            Command::EditAudioClip {
+                clip: id,
+                start: (old.start != next.start).then_some(next.start),
+                end: (old.end != next.end).then_some(next.end),
+                reverse: (old.reverse != next.reverse).then_some(next.reverse),
+                gain: (old.gain != next.gain).then_some(next.gain),
+                looped: (old.looped != next.looped).then_some(next.looped),
+                fade_in: (old.fade_in != next.fade_in).then_some(next.fade_in),
+                fade_out: (old.fade_out != next.fade_out).then_some(next.fade_out),
+            }
         };
         let expected = self.clone();
         let placement = placement.map(|(track, at, project)| {
