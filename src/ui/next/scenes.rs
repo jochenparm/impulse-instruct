@@ -245,7 +245,7 @@ pub(super) fn show(
 ) {
     let id = state_id();
     let mut state: State = ui.data_mut(|d| d.remove_temp(id)).unwrap_or_default();
-    let (playing, tick) = workspace.handle.clock();
+    let (playing, tick) = super::transport::position(&workspace.handle, frame_view);
     let project = frame_view.project_at(tick);
     if state.epoch != frame_view.epoch() {
         state = State {

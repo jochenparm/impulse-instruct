@@ -36,6 +36,20 @@ fn committed<T: Copy + PartialEq>(
     pending.take().filter(|value| *value != current)
 }
 
+/// While recording, show the pass an incoming note will join. The render
+/// head can be in the next loop while the current one is still audible.
+pub(super) fn position(handle: &Handle, view: &View) -> (bool, f64) {
+    if view.session.perf.recording()
+        && let Some(tick) = handle
+            .shared()
+            .clock
+            .recording_tick(std::time::Instant::now())
+    {
+        return (true, tick);
+    }
+    handle.clock()
+}
+
 /// A following clock owns the tempo; otherwise the audio callback reports
 /// the rate of the song or timeline it is actually playing.
 pub(super) fn tempo_source(handle: &Handle, view: &View) -> Option<(&'static str, f64)> {
@@ -205,7 +219,7 @@ impl Transport {
         if let Some(progress) = count {
             metronome::progress(ui, progress);
         } else {
-            let (_, tick) = handle.clock();
+            let (_, tick) = position(handle, view);
             let at = match view.timeline_position(tick as u64) {
                 Some(position) => view.project_at(tick).meter().position(position),
                 None => view.bars(tick).position(tick as u64),

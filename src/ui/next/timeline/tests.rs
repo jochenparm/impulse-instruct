@@ -79,6 +79,71 @@ fn external_edit(handle: &Handle, cmds: serde_json::Value) {
 }
 
 #[test]
+fn the_take_label_changes_when_input_will_reach_the_next_pass() {
+    use crate::{
+        conductor::Anchor,
+        ui::next::{
+            layout,
+            screen_tests::{Screen, test_window},
+            state::View,
+        },
+    };
+    use std::time::{Duration, Instant};
+    let mut shell = test_window(
+        Default::default(),
+        egui::Context::default(),
+        "recording-position",
+    );
+    shell.window = WindowState {
+        view: View::Timeline,
+        ..Default::default()
+    };
+    let handle = shell.workspace.handle.clone();
+    external_edit(
+        &handle,
+        serde_json::json!([
+            {"cmd":"add_track","name":"Keys"},
+            {"cmd":"arm_track","track":0,"armed":true},
+            {"cmd":"set_loop_region","region":{"start":3840,"end":7680}},
+            {"cmd":"record_timeline","start":{"punch_in":true,"punch_out":true}}
+        ]),
+    );
+    let view = handle.view();
+    let clock = &handle.shared().clock;
+    let screen = Screen::new(vec2(1200., 800.));
+    let mut draw = |at| {
+        // The device has already rendered the beginning of the third pass.
+        clock.set_anchor(Anchor {
+            at,
+            tick: 11520.,
+            rate: 960.,
+            end: None,
+        });
+        clock.set(true, 11540.);
+        screen.frame(vec![], |ui| {
+            layout::show(
+                ui,
+                &mut shell.window,
+                &mut shell.workspace,
+                &mut shell.projects,
+                &view,
+            )
+        })
+    };
+    let before = draw(Instant::now() + Duration::from_secs(2));
+    assert!(!before.contains_key("timeline.record.0.3"));
+    assert_eq!(
+        before["timeline.record.0.2"].label.as_deref(),
+        Some("Take 2 · Recording")
+    );
+    let after = draw(Instant::now());
+    assert_eq!(
+        after["timeline.record.0.3"].label.as_deref(),
+        Some("Take 3 · Recording")
+    );
+}
+
+#[test]
 fn remove_during_a_drag_then_undo_cannot_revive_the_gesture() {
     let source = Placement {
         clip: ClipId(6),
