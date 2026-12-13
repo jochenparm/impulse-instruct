@@ -119,7 +119,7 @@ jobs:
           # Keep disposable project writes off the runner disk. The fixtures execute Git scripts.
           fixtures=$(mktemp -d /tmp/km-unit.XXXXXXXX)
           sudo mount -t tmpfs -o "size=512M,mode=0700,uid=$(id -u),nodev,nosuid,exec" tmpfs "$fixtures"
-          trap 'sudo umount "$fixtures" && rmdir "$fixtures"' EXIT
+          trap 'sudo umount --lazy "$fixtures" && rmdir "$fixtures"' EXIT
           export TMPDIR="$fixtures"
           # Native editor tests in the workspace need a managed X11 display.
           tar -xf "$RUNNER_TEMP/bundles/workspace.tar"
