@@ -69,15 +69,19 @@ pub enum Kind {
     SongPosition,
 }
 
+pub(crate) fn is_pedal(controller: u8) -> bool {
+    matches!(controller, 64 | 66 | 67 | 69)
+}
+
 impl Msg {
     /// Sustain, sostenuto, soft and Hold 2 switch at 64; keep the exact live value.
     pub(crate) fn pedal(self) -> Option<(u8, u8, u8)> {
         match self {
             Msg::Control {
                 channel,
-                controller: controller @ (64 | 66 | 67 | 69),
+                controller,
                 value,
-            } => Some((channel, controller, value)),
+            } if is_pedal(controller) => Some((channel, controller, value)),
             _ => None,
         }
     }

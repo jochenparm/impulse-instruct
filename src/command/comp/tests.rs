@@ -336,3 +336,46 @@ fn unknown_takes_and_empty_or_overlapping_ranges_are_refused() {
     picks.push(picks[0]);
     assert!(check::check(&project).unwrap_err().contains("overlapping"));
 }
+
+#[test]
+fn a_cut_releases_only_the_previous_pass_pedals_and_bend_unless_the_next_takes_over() {
+    let sustain = MidiLane::Control { controller: 64 };
+    let event = |lane, tick, value| MidiEvent {
+        lane,
+        point: MidiPoint::new(tick, value, MidiShape::Step),
+    };
+    let mut held = take(60, 1000);
+    held.midi.extend([
+        event(sustain, 10, 127),
+        event(sustain, 80, 0),
+        event(MidiLane::PitchBend, 80, 0),
+    ]);
+    let mut plain = take(62, 0);
+    plain.midi.clear();
+    let mut pedal = plain.clone();
+    pedal.midi.push(event(sustain, 0, 100));
+    let s = apply(track(), &record(vec![held, pedal, plain]), &Author::User, 0)
+        .unwrap()
+        .0;
+    let s = edit(s, pick(1, 0, 20));
+    let clip = s.project.clip(CLIP).unwrap().1;
+    assert!(
+        clip.midi.contains(&event(sustain, 20, 0)),
+        "sustain stuck past the cut"
+    );
+    assert!(clip.midi.contains(&event(MidiLane::PitchBend, 20, 0)));
+    let s = edit(s, pick(2, 20, 50));
+    let clip = s.project.clip(CLIP).unwrap().1;
+    assert!(clip.midi.contains(&event(sustain, 20, 100)));
+    assert!(!clip.midi.contains(&event(sustain, 20, 0)));
+    assert!(clip.midi.contains(&event(sustain, 50, 0)));
+    let s = edit(s, pick(2, 90, 100));
+    assert!(
+        s.project
+            .clip(CLIP)
+            .unwrap()
+            .1
+            .midi
+            .contains(&event(sustain, 0, 0))
+    );
+}
