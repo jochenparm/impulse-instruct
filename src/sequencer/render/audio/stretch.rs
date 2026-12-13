@@ -168,12 +168,15 @@ impl Input<'_> {
 // resolution for frequency resolution in sustained layers.
 const SHORT: usize = 2048;
 const LONG: usize = 4096;
-const HOP: usize = 256;
+// Leave room between the priming block and the next analysis.
+const TONE_STEP: usize = SHORT / 4 + 64;
+const TEXTURE_STEP: usize = LONG / 4 + 64;
 
 pub(super) struct Player {
     tones: Stretch,
     texture: Stretch,
     next: i64,
+    until_analysis: usize,
     input: Vec<[f32; 2]>,
     output: Vec<[f32; 2]>,
 }
@@ -181,10 +184,10 @@ pub(super) struct Player {
 impl Player {
     pub fn new() -> Self {
         Self {
-            // Leave room between the priming block and the next analysis.
-            tones: Stretch::new(2, SHORT, SHORT / 4 + 64),
-            texture: Stretch::new(2, LONG, LONG / 4 + 64),
+            tones: Stretch::new(2, SHORT, TONE_STEP),
+            texture: Stretch::new(2, LONG, TEXTURE_STEP),
             next: 0,
+            until_analysis: 0,
             input: vec![[0.; 2]; LONG * 2],
             output: vec![[0.; 2]; LONG],
         }
@@ -194,10 +197,10 @@ impl Player {
         let w = src.map.warp;
         let tape = w.mode == WarpMode::Repitch;
         let pitch = 2f64.powf(f64::from(w.semitones()) / 12.);
-        let fx = if w.mode == WarpMode::Texture {
-            &mut self.texture
+        let (fx, step) = if w.mode == WarpMode::Texture {
+            (&mut self.texture, TEXTURE_STEP)
         } else {
-            &mut self.tones
+            (&mut self.tones, TONE_STEP)
         };
         let span = src.piece.span;
         let tick = |i: usize| span.tick_of((start + i) as u32);
@@ -238,16 +241,25 @@ impl Player {
                 self.input[..n].as_flattened(),
                 self.output[..post].as_flattened_mut(),
             );
+            self.until_analysis = step - post % step;
         }
-        for base in (0..l.len()).step_by(HOP) {
-            let count = HOP.min(l.len() - base);
+        let mut base = 0;
+        while base < l.len() {
+            let mut count = l.len() - base;
             if spectral {
+                // End at each analysis boundary. Interpolating a rounded input
+                // count across it would change phase when a ramp is split.
+                count = count.min(self.until_analysis);
                 let target = src.ahead(tick(base + count), post).round() as i64;
                 let n = feed(target.saturating_add(pre), &mut self.next, &mut self.input);
                 fx.process(
                     self.input[..n].as_flattened(),
                     self.output[..count].as_flattened_mut(),
                 );
+                self.until_analysis -= count;
+                if self.until_analysis == 0 {
+                    self.until_analysis = step;
+                }
             }
             for j in 0..count {
                 let i = base + j;
@@ -276,6 +288,7 @@ impl Player {
                 l[i] = a * gain;
                 r[i] = b * gain;
             }
+            base += count;
         }
     }
 }

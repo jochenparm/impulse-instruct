@@ -1,4 +1,4 @@
-//! Native audio in the window engine, the sequencer and offline stems.
+//! Native and warped audio in the window engine, the sequencer and offline stems.
 use super::*;
 use std::sync::Arc;
 
@@ -80,8 +80,11 @@ fn rendered_audio(session: &Session, from: f64, frames: usize, block: usize) -> 
 }
 
 fn warped_song(mode: crate::model::audio::WarpMode) -> Session {
+    with_warp(audio_song(false), mode)
+}
+
+fn with_warp(mut session: Session, mode: crate::model::audio::WarpMode) -> Session {
     use crate::model::audio::{Pcm, Warp, WarpMarker};
-    let mut session = audio_song(false);
     let track = Arc::make_mut(&mut session.project.tracks[0]);
     let clip = Arc::make_mut(&mut track.clips[0]);
     let a = Arc::make_mut(clip.audio.as_mut().unwrap());
@@ -123,6 +126,25 @@ fn warp_pins_a_late_hit_to_beat_two_and_repeats_in_musical_time() {
             assert_eq!(frames[33000], 0.);
             let seek = rendered_audio(&session, 959., 1200, block);
             assert_eq!(seek, &frames[23975..25175]);
+        }
+    }
+}
+
+#[test]
+fn warped_repeats_reach_the_mix_and_stem_at_the_same_time_through_a_delayed_insert() {
+    use crate::model::audio::WarpMode;
+    for mode in [WarpMode::Beats, WarpMode::Repitch] {
+        let mut session = with_warp(audio_song(true), mode);
+        let t = Arc::make_mut(&mut session.project.tracks[0]);
+        let c = Arc::make_mut(&mut t.clips[0]);
+        Arc::make_mut(c.audio.as_mut().unwrap()).gain = 0.5;
+        let mut job = job(session, 0, 2900, 0.);
+        job.stems.push(ListenPoint::Track(TRACK));
+        let Some(rendered) = bounce(&job) else { return };
+        for at in [0, 24000, 48000, 72000] {
+            let expected = [0.375, -0.375];
+            assert_eq!(rendered.master[at], expected, "{mode:?} at {at}");
+            assert_eq!(rendered.stems[0].1[at], expected, "stem {mode:?} at {at}");
         }
     }
 }
@@ -324,36 +346,48 @@ fn sustained_warp(mode: crate::model::audio::WarpMode) -> Session {
 
 #[test]
 fn splitting_a_sustained_warp_preserves_phase_at_the_seam_and_after_it() {
-    use crate::model::audio::WarpMode;
+    use crate::model::{TempoChange, audio::WarpMode, tempo::seconds_between};
     for mode in [WarpMode::Tones, WarpMode::Texture] {
-        let session = sustained_warp(mode);
-        let at = 557;
-        let split = Transaction {
-            author: Author::User,
-            label: "Split".into(),
-            at: At::Now,
-            cmds: vec![Command::SplitPlacement {
-                track: TRACK,
-                start: 0,
-                at,
-            }],
-        };
-        let sliced = apply_tx(session.clone(), &split, 0).unwrap().session;
-        for block in [127, 512] {
-            let original = rendered_audio(&session, 0., 32768, block);
-            let edited = rendered_audio(&sliced, 0., 32768, block);
-            let seam = at as usize * SAMPLES_PER_TICK;
-            let peak = |range: std::ops::Range<usize>| {
-                range
-                    .map(|i| (original[i] - edited[i]).abs())
-                    .fold(0., f32::max)
+        for ramp in [false, true] {
+            let mut session = sustained_warp(mode);
+            if ramp {
+                session.project.tempo_changes = vec![TempoChange {
+                    tick: 1200,
+                    bpm: 153.25,
+                    ramp: true,
+                }];
+            }
+            let at = 557;
+            let split = Transaction {
+                author: Author::User,
+                label: "Split".into(),
+                at: At::Now,
+                cmds: vec![Command::SplitPlacement {
+                    track: TRACK,
+                    start: 0,
+                    at,
+                }],
             };
-            let boundary = peak(seam - 2..seam + 2);
-            let all = peak(0..original.len());
-            assert!(
-                boundary < 0.0001 && all < 0.0001,
-                "{mode:?} at {seam} / {block}: seam {boundary} peak {all}"
-            );
+            let sliced = apply_tx(session.clone(), &split, 0).unwrap().session;
+            for block in [127, 512] {
+                let original = rendered_audio(&session, 0., 32768, block);
+                let edited = rendered_audio(&sliced, 0., 32768, block);
+                let seam =
+                    (seconds_between(&session.project.tempo_changes, 120., 0., f64::from(at))
+                        * f64::from(RATE))
+                    .ceil() as usize;
+                let peak = |range: std::ops::Range<usize>| {
+                    range
+                        .map(|i| (original[i] - edited[i]).abs())
+                        .fold(0., f32::max)
+                };
+                let boundary = peak(seam - 2..seam + 2);
+                let all = peak(0..original.len());
+                assert!(
+                    boundary < 0.0001 && all < 0.0001,
+                    "{mode:?} ramp={ramp} at {seam} / {block}: seam {boundary} peak {all}"
+                );
+            }
         }
     }
 }
