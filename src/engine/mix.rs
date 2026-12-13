@@ -6,7 +6,9 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use km_ipc::handover::{chain_idle, finish_cycle, start_cycle, write_events, write_transport};
+use km_ipc::handover::{
+    chain_idle, finish_cycle, resume_cycle, start_cycle, write_events, write_transport,
+};
 use km_ipc::shm::{
     Chain, EV_CC, EV_CHANNEL_PRESSURE, EV_NOTE_OFF, EV_NOTE_ON, EV_PARAM, EV_PITCH_BEND,
     EV_POLY_PRESSURE, EV_PROGRAM_CHANGE, Event, MAX_FRAMES, TAIL, Transport, release_channel,
@@ -16,10 +18,22 @@ use super::listen::ListenRing;
 use super::meter::Meter;
 use super::params::Parameters;
 use super::pcm::PcmRing;
+use super::routing::{Key, Node};
 use super::{StripStatus, automation};
 use crate::model::routing::Msg;
 use crate::model::{BusId, InsertId, TrackId};
 use crate::sequencer::render::{EventKind, OutEvent};
+
+fn align_input(
+    delay: &mut automation::Lag<[f32; 2]>,
+    buffer: &mut [[f32; MAX_FRAMES]; 2],
+    frames: usize,
+) {
+    let [l, r] = buffer;
+    for (a, b) in l[..frames].iter_mut().zip(&mut r[..frames]) {
+        [*a, *b] = delay.next(Some([*a, *b])).unwrap_or_default();
+    }
+}
 
 /// One plugin of a chain, as the callback runs it.
 pub struct Stage {
@@ -30,6 +44,8 @@ pub struct Stage {
     pub parameters: Arc<Parameters>,
     /// Which insert it is; `None` for an instrument.
     pub insert: Option<InsertId>,
+    pub(super) before: usize,
+    pub(super) key: Option<usize>,
 }
 
 /// Plugins in helper processes that run one after another through one
@@ -40,6 +56,8 @@ pub struct ChainPlan {
     /// are left out.
     pub stages: Vec<Stage>,
     pub status: Arc<StripStatus>,
+    /// Additional delay before the first audio effect if a key arrives later.
+    pub(super) hold: Option<automation::Lag<[f32; 2]>>,
 }
 
 /// A stereo delay line for delay compensation, read at two points.
@@ -160,6 +178,7 @@ pub struct Strip {
     pub listen: Option<Arc<ListenRing>>,
     pub(super) input: Input,
     pub(super) parent: Option<GroupSend>,
+    pub(super) keys: Vec<usize>,
     /// Where to keep what it adds to the master (delay-compensated).
     pub stem: Option<Arc<ListenRing>>,
     /// Its level after its fader.
@@ -222,6 +241,9 @@ pub struct BusStrip {
     pub meter: Option<Arc<Meter>>,
     /// What the tracks send it this block.
     pub(super) input: [Vec<f32>; 2],
+    pub(super) keys: Vec<usize>,
+    /// Buses feeding another strip may run before the last track.
+    pub(super) advance: usize,
 }
 
 impl BusStrip {
@@ -230,6 +252,7 @@ impl BusStrip {
         sends: &[(usize, f32)],
         levels: &mut automation::Sends,
         source: [&[f32]; 2],
+        history: Option<&Delay>,
         lanes: automation::Track<'_>,
     ) {
         for &(at, level) in sends {
@@ -237,7 +260,20 @@ impl BusStrip {
                 continue;
             };
             let amount = lanes.line(crate::model::LaneTarget::Send { bus: bus.bus });
-            if let Some(lag) = levels.get_mut(&bus.bus)
+            if bus.advance > 0 {
+                // All senders are scheduled before this bus. Their history
+                // reaches as far as the regular (latest track) send tap.
+                let line = history.expect("advanced return has an earlier sender");
+                let len = line.ring[0].len();
+                let start = line.write + len - source[0].len() - (line.near - bus.advance);
+                let lag = levels.get_mut(&bus.bus).unwrap();
+                for i in 0..source[0].len() {
+                    let level = lag.next(amount.value(i)).unwrap_or(level);
+                    for c in 0..2 {
+                        bus.input[c][i] += line.ring[c][(start + i) & (len - 1)] * level;
+                    }
+                }
+            } else if let Some(lag) = levels.get_mut(&bus.bus)
                 && (amount.active() || lag.pending())
             {
                 for (i, (&left, &right)) in source[0].iter().zip(source[1]).enumerate() {
@@ -261,6 +297,8 @@ impl BusStrip {
             chain,
             gains,
             delay,
+            keys: Vec::new(),
+            advance: 0,
             listen: None,
             stem: None,
             meter: None,
@@ -287,7 +325,8 @@ pub struct MixPlan {
     pub(super) positions: automation::Positions,
     pub strips: Vec<Strip>,
     /// Each layer can run in parallel once the preceding layers have finished.
-    pub(super) layers: Vec<Vec<usize>>,
+    pub(super) layers: Vec<Vec<Node>>,
+    pub(super) keys: Vec<Key>,
     pub buses: Vec<BusStrip>,
     pub master: MasterStrip,
     /// Frames between a note going in and its sound leaving the mix.
@@ -305,6 +344,7 @@ impl Default for MixPlan {
             positions: Default::default(),
             strips: Vec::new(),
             layers: Vec::new(),
+            keys: Vec::new(),
             buses: Vec::new(),
             master: MasterStrip {
                 chain: None,
@@ -338,11 +378,15 @@ impl MixPlan {
         if self.epoch != old.epoch {
             return;
         }
+        for key in &mut self.keys {
+            key.adopt(&mut old.keys);
+        }
         for strip in &mut self.strips {
             let Some(before) = old.strips.iter_mut().find(|o| o.track == strip.track) else {
                 continue;
             };
-            if let Some(new) = &strip.chain {
+            if let Some(new) = &mut strip.chain {
+                new.adopt(before.chain.as_mut());
                 // A release through a changed MIDI path may reach a different
                 // key. Also keep a pending reset through a plan rebuild.
                 let old = before.chain.as_ref();
@@ -378,7 +422,10 @@ impl MixPlan {
             }
         }
         for bus in &mut self.buses {
-            let before = old.buses.iter_mut().find(|o| o.bus == bus.bus);
+            let mut before = old.buses.iter_mut().find(|o| o.bus == bus.bus);
+            if let Some(new) = &mut bus.chain {
+                new.adopt(before.as_deref_mut().and_then(|b| b.chain.as_mut()));
+            }
             if let Some(before) = before.filter(|o| o.delay.same(&bus.delay)) {
                 std::mem::swap(&mut bus.delay, &mut before.delay);
             }
@@ -396,6 +443,19 @@ pub(super) struct Cycle<'a> {
 }
 
 impl ChainPlan {
+    fn adopt(&mut self, old: Option<&mut Self>) {
+        if let (Some(delay), Some(old)) = (&mut self.hold, old)
+            && self
+                .stages
+                .iter()
+                .map(|s| s.helper_instance)
+                .eq(old.stages.iter().map(|s| s.helper_instance))
+            && let Some(previous) = &mut old.hold
+        {
+            delay.adopt(previous);
+        }
+    }
+
     /// The MIDI effects and the instrument. A bus or audio feed has neither.
     fn midi_path(&self) -> &[Stage] {
         self.stages
@@ -409,13 +469,14 @@ impl ChainPlan {
     /// first stage.  The stereo buffer holding the output, or `None` when
     /// the chain is still busy, late, or out of time.
     pub(super) fn run(
-        &self,
+        &mut self,
         track: Option<TrackId>,
         input: Option<[&[f32]; 2]>,
         cycle: &Cycle<'_>,
+        keys: &[Key],
         scratch: &mut Vec<Event>,
     ) -> Option<usize> {
-        self.start(track, input, cycle, scratch);
+        self.start(track, input, cycle, keys, scratch);
         self.finish(cycle)
     }
 
@@ -423,10 +484,11 @@ impl ChainPlan {
     /// return at once, so that chains on other cores run side by side.
     /// Whether it started.
     pub(super) fn start(
-        &self,
+        &mut self,
         track: Option<TrackId>,
         input: Option<[&[f32]; 2]>,
         cycle: &Cycle<'_>,
+        keys: &[Key],
         scratch: &mut Vec<Event>,
     ) -> bool {
         let last = self.status.started.load(Ordering::Relaxed);
@@ -446,6 +508,14 @@ impl ChainPlan {
         let reset = midi_len != 0 && self.status.reset_notes.swap(false, Ordering::Relaxed);
         for (k, stage) in self.stages.iter().enumerate() {
             let words = &self.chain.stages[stage.slot];
+            if let Some(key) = stage.key {
+                // SAFETY: the previous cycle is idle. No stage can wake
+                // until both input channels have been written.
+                let target = unsafe { &mut *words.key_ptr() };
+                for (out, signal) in target.iter_mut().zip(&keys[key].block) {
+                    out[..cycle.frames].copy_from_slice(&signal[..cycle.frames]);
+                }
+            }
             // Only the first stage hears the scheduled notes. Each later
             // stage gets its predecessor's output plus its own controls.
             let accepts_notes = k == 0 && midi_len != 0;
@@ -454,7 +524,11 @@ impl ChainPlan {
                 .store(u32::from(k + 1 < midi_len), Ordering::Relaxed);
             // The k-th stage reads buffer k % 2 and writes the other one.
             words.io.store((k % 2) as u32, Ordering::Relaxed);
-            let next = self.stages.get(k + 1).map_or(TAIL, |n| n.slot as u32);
+            let next = if k + 1 == midi_len && self.hold.is_some() {
+                TAIL
+            } else {
+                self.stages.get(k + 1).map_or(TAIL, |n| n.slot as u32)
+            };
             words.next.store(next, Ordering::Relaxed);
             scratch.clear();
             let retire = reset && k < midi_len;
@@ -585,6 +659,13 @@ impl ChainPlan {
                 }
             }
         }
+        if midi_len == 0
+            && let Some(delay) = &mut self.hold
+        {
+            // SAFETY: still idle, with the dry input in buffer zero.
+            let buffer = unsafe { &mut *self.chain.buffer_ptr(0) };
+            align_input(delay, buffer, cycle.frames);
+        }
         // SAFETY: as above.
         unsafe { write_transport(&self.chain, cycle.transport) };
         self.status.started.store(cycle.number, Ordering::Relaxed);
@@ -594,7 +675,7 @@ impl ChainPlan {
 
     /// The second half of [`run`](Self::run): wait for the block
     /// [`start`](Self::start) handed the chain, until the cycle's deadline.
-    pub(super) fn finish(&self, cycle: &Cycle<'_>) -> Option<usize> {
+    pub(super) fn finish(&mut self, cycle: &Cycle<'_>) -> Option<usize> {
         if self.status.started.load(Ordering::Relaxed) != cycle.number {
             return None;
         }
@@ -606,6 +687,26 @@ impl ChainPlan {
         ) {
             self.status.late();
             return None;
+        }
+        let midi_len = self.midi_path().len();
+        if midi_len != 0
+            && let Some(delay) = &mut self.hold
+        {
+            // SAFETY: the instrument was the tail. Only the callback owns
+            // this buffer until resume_cycle wakes the first audio effect.
+            let buffer = unsafe { &mut *self.chain.buffer_ptr(midi_len % 2) };
+            align_input(delay, buffer, cycle.frames);
+            if !resume_cycle(&self.chain, cycle.number, self.stages[midi_len].slot)
+                || !finish_cycle(
+                    &self.chain,
+                    cycle.number,
+                    Duration::ZERO,
+                    Some(cycle.deadline),
+                )
+            {
+                self.status.late();
+                return None;
+            }
         }
         for stage in &self.stages {
             stage.parameters.block_finished();
@@ -1087,13 +1188,16 @@ mod tests {
             .into_iter()
             .enumerate()
             .map(|(slot, insert)| Stage {
+                before: 0,
+                key: None,
                 helper_instance: slot as u64,
                 slot,
                 insert,
                 parameters: Arc::new(Parameters::new(String::new(), vec![])),
             })
             .collect();
-        let plan = ChainPlan {
+        let mut plan = ChainPlan {
+            hold: None,
             chain: Arc::new(chain),
             stages,
             status: Default::default(),
@@ -1108,7 +1212,7 @@ mod tests {
             frames: 64,
             events: &events,
         };
-        assert!(plan.start(Some(track), None, &cycle, &mut Vec::with_capacity(64)));
+        assert!(plan.start(Some(track), None, &cycle, &[], &mut Vec::with_capacity(64)));
         for slot in 0..2 {
             assert_eq!(
                 wait_go(&plan.chain, slot, 0, Duration::ZERO, Some(cycle.deadline)),
