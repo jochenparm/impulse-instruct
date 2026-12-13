@@ -728,6 +728,38 @@ fn closing_or_checkpointing_an_open_project_cannot_reuse_sound_from_a_previous_e
 }
 
 #[test]
+fn automation_arm_protects_the_project_without_arming_midi() {
+    let home = test_dir("folder-automation-arm");
+    let (conductor, projects) = start(&home);
+    projects.rename("Empty").unwrap();
+    projects.new_project(Author::User).unwrap();
+    let source = projects.status().name;
+    edit(
+        &conductor,
+        vec![Command::ArmAutomation {
+            armed: true,
+            punch_in: false,
+            punch_out: false,
+        }],
+    );
+    for author in [Author::Agent("Producer".into()), Author::Mcp] {
+        assert!(
+            projects
+                .open("Empty", author)
+                .unwrap_err()
+                .contains("armed")
+        );
+        assert_eq!(projects.status().name, source);
+        let view = conductor.view();
+        assert!(!view.session.perf.has_armed());
+        assert!(view.session.perf.automation_arm.is_some());
+    }
+    projects.open("Empty", Author::User).unwrap();
+    assert!(conductor.view().session.perf.automation_arm.is_none());
+    projects.close(WAIT).unwrap();
+}
+
+#[test]
 fn pending_midi_takes_and_active_recording_keep_the_outgoing_project_selected() {
     let home = test_dir("folder-pending-take");
     let (conductor, projects) = start(&home);
