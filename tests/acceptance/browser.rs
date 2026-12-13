@@ -112,6 +112,99 @@ fn ci_library_rows() {
             && p["tracks"][0] == before["tracks"][0])
             .then_some(())
     });
+    app.resize(800, 500);
+    app.expand_rail("browser");
+    search(&app, "");
+    app.click(&app.by_id("browser.group.effects"));
+    app.until("the MIDI effect shows where it is used", 5., |a| {
+        (a.tree().by_id(&format!("{effect}.usage"))?.name()? == "MIDI · on Lead").then_some(())
+    });
+    app.shot("library-minimum");
+    app.click(&app.by_id("browser.fold"));
+    app.by_id("browser.folded.files");
+    app.shot("library-folded-minimum");
+}
+
+#[test]
+#[ignore = "holds Library choices across track changes on a private display"]
+fn ci_next_library_targets() {
+    use crate::producer::{project, submit};
+    use serde_json::json;
+
+    let app = App::start(Opts::default());
+    app.fullscreen();
+    submit(
+        &app,
+        json!([
+            {"cmd":"add_track","name":"Bass"},
+            {"cmd":"set_instrument","track":0,"plugin":SINE}
+        ]),
+    );
+    search(&app, "test sine");
+    app.click(&app.by_id(&format!("browser.instruments.{SINE}")));
+    app.click(&app.by_id("browser.save.form"));
+    app.click(&app.by_id("browser.save.name"));
+    app.type_text("Old bass");
+    let keep = app.until("Keep sound enabled", 5., |a| {
+        let t = a.tree();
+        let save = t.by_id("browser.save")?;
+        (!save.disabled).then(|| save.clone())
+    });
+    app.drag_with(
+        &keep,
+        0.,
+        0.,
+        || {
+            submit(
+                &app,
+                json!([
+                    {"cmd":"set_instrument","track":0,"plugin":null},
+                    {"cmd":"set_instrument","track":0,"plugin":SINE},
+                    {"cmd":"rename_track","track":0,"name":"Lead"}
+                ]),
+            );
+        },
+        || {
+            app.until("replacement drawn before releasing Keep sound", 5., |a| {
+                (a.tree().by_id("browser.load")?.name()? == "Load on Lead").then_some(())
+            });
+        },
+    );
+    assert!(app.tree().by_id("browser.save.name").is_none());
+    app.click(&app.by_id("browser.save.form"));
+    assert!(app.by_id("browser.save").disabled);
+    app.click(&app.by_id("browser.save.form"));
+    submit(&app, json!([{"cmd":"set_owner","track":0,"owner":"Nina"}]));
+    search(&app, "classic acid");
+    app.click(&app.by_id("browser.styles.acid_classic"));
+    let style = |player: &str| {
+        app.until("style for the current player", 5., |a| {
+            let t = a.tree();
+            let button = t.by_id("browser.style.apply")?;
+            (button.name()? == format!("Set style for {player}")).then(|| button.clone())
+        })
+    };
+    let apply = style("Nina");
+    app.drag_with(
+        &apply,
+        0.,
+        0.,
+        || {
+            submit(&app, json!([{"cmd":"set_owner","track":0,"owner":"Lena"}]));
+        },
+        || {
+            let (x, y) = apply.center().unwrap();
+            let [l, t, r, b] = style("Lena").bounds.unwrap();
+            assert!(l < x && x < r && t < y && y < b && b < 1080.);
+        },
+    );
+    assert!(project(&app)["styles"]["Lena"].is_null());
+    app.click(&style("Lena"));
+    app.until("a fresh click sets the new player's style", 5., |a| {
+        (project(a)["styles"]["Lena"] == "acid_classic").then_some(())
+    });
+    assert!(project(&app)["styles"]["Nina"].is_null());
+    assert!(!app.dir.join("data/sounds/old-bass.json").exists());
 }
 
 #[test]
@@ -127,7 +220,7 @@ fn ci_next_browser_sound_library() {
     };
     let sine = format!("browser.instruments.{SINE}");
     search(&app, "test sine");
-    label(&format!("{sine}.usage"), "Not in use");
+    label(&format!("{sine}.usage"), "Kapellmeister");
     label(&format!("{sine}.format"), "CLAP");
     app.click(&app.by_id(&sine));
     label("browser.inspector.name", "KM Test Sine");

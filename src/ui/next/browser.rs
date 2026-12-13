@@ -2,6 +2,7 @@
 mod catalog;
 mod detail;
 mod header;
+mod keep;
 mod preview;
 mod rows;
 mod usage;
@@ -51,9 +52,7 @@ pub(super) struct Browser {
     // A queued Play remains ours to stop after the estimated end shown in the UI.
     preview_deadline: Option<Instant>,
     message: String,
-    save: bool,
-    name: String,
-    tags: String,
+    save: Option<keep::SoundDraft>,
 }
 
 impl Default for Browser {
@@ -80,9 +79,7 @@ impl Default for Browser {
             waveform: Vec::new(),
             preview_deadline: None,
             message: String::new(),
-            save: false,
-            name: String::new(),
-            tags: String::new(),
+            save: None,
         }
     }
 }
@@ -237,7 +234,8 @@ pub(super) fn show(
     // example, a just-created track gains its destination and Load buttons).
     // Only opening an editor deliberately gives the inspector more height.
     let available = (ui.available_height() - ui.spacing().item_spacing.y).max(0.0);
-    let editor = browser.save || matches!(browser.selected, Some((Group::Files, _)));
+    let editor = browser.save.as_ref().is_some_and(|draft| draft.open)
+        || matches!(browser.selected, Some((Group::Files, _)));
     let inspector = browser.selected.is_some()
         || editor
         || !browser.message.is_empty()
