@@ -1,34 +1,67 @@
-//! Positions follow the same delay as the signal at each fader and tap.
-//! Allocate one history per mix plan, irrespective of how many knobs move.
-use crate::model::{LaneTarget, TimelineLane, TrackId};
+//! Evaluate automation on the input clock. Delay the values alongside the
+//! audio so each sample keeps its own mix when a live clip takes over.
+use crate::model::{BusId, LaneTarget, TimelineLane, TrackId};
 use crate::sequencer::render::{PlaybackSnapshot, RenderState};
 use crate::sequencer::song::SongPlay;
 use km_ipc::shm::MAX_FRAMES;
 use std::sync::Arc;
 
-#[derive(Default)]
-pub(super) struct Positions {
-    ticks: Vec<f64>,
-    latency: usize,
-    write: usize,
-    valid: usize,
+/// Only automated samples travel through this queue. Manual controls
+/// stay immediate once the last automated sample has passed.
+pub(super) struct Lag<T> {
+    queue: Vec<Option<T>>,
+    cursor: usize,
+    left: usize,
 }
 
-impl Positions {
+impl<T: Copy> Lag<T> {
     pub(super) fn new(latency: usize) -> Self {
         Self {
-            ticks: vec![-1.; (latency + MAX_FRAMES).next_power_of_two()],
-            latency,
-            ..Self::default()
+            queue: vec![None; latency],
+            cursor: 0,
+            left: 0,
         }
     }
 
     pub(super) fn adopt(&mut self, old: &mut Self) {
-        if self.ticks.len() == old.ticks.len() && self.latency == old.latency {
+        if self.queue.len() == old.queue.len() {
             std::mem::swap(self, old);
         }
     }
 
+    pub(super) fn pending(&self) -> bool {
+        self.left > 0
+    }
+
+    pub(super) fn next(&mut self, value: Option<T>) -> Option<T> {
+        if self.queue.is_empty() {
+            return value;
+        }
+        self.left = if value.is_some() {
+            self.queue.len()
+        } else {
+            self.left.saturating_sub(1)
+        };
+        let out = std::mem::replace(&mut self.queue[self.cursor], value);
+        self.cursor += 1;
+        if self.cursor == self.queue.len() {
+            self.cursor = 0
+        }
+        out
+    }
+}
+
+pub(super) type Sends = std::collections::BTreeMap<BusId, Lag<f32>>;
+
+pub(super) struct Positions(Vec<f64>);
+
+impl Default for Positions {
+    fn default() -> Self {
+        Self(vec![-1.; MAX_FRAMES])
+    }
+}
+
+impl Positions {
     pub(super) fn block<'a>(
         &'a mut self,
         epoch: u64,
@@ -44,12 +77,7 @@ impl Positions {
         };
         let before = active(current);
         let (split, after) = change.map_or((frames, None), |(f, s)| (f as usize, active(s)));
-        let start = self.write;
-        let prior = self.valid;
-        if self.ticks.is_empty() || (before.is_none() && after.is_none()) {
-            self.valid = 0;
-        } else {
-            let mask = self.ticks.len() - 1;
+        if before.is_some() || after.is_some() {
             let mut turns = state.turns();
             for frame in 0..frames {
                 while turns.len() > 1 && turns[1].secs <= frame as f64 {
@@ -60,18 +88,14 @@ impl Positions {
                     let tick = k.tick + k.pace.ticks(frame as f64 - k.secs);
                     song?.place(tick).map(|p| p.0)
                 });
-                self.ticks[(start + frame) & mask] = tick.unwrap_or(-1.);
+                self.0[frame] = tick.unwrap_or(-1.);
             }
-            self.write = (start + frames) & mask;
-            self.valid = (prior + frames).min(self.latency);
         }
         Block {
             before,
             after,
             split,
-            start,
-            prior,
-            positions: self,
+            ticks: &self.0[..frames],
         }
     }
 }
@@ -80,9 +104,7 @@ pub(super) struct Block<'a> {
     before: Option<&'a SongPlay>,
     after: Option<&'a SongPlay>,
     split: usize,
-    start: usize,
-    prior: usize,
-    positions: &'a Positions,
+    ticks: &'a [f64],
 }
 
 impl<'a> Block<'a> {
@@ -107,7 +129,7 @@ pub(super) struct Track<'a> {
 }
 
 impl<'a> Track<'a> {
-    pub(super) fn fader(self, target: LaneTarget, latency: usize) -> Line<'a> {
+    pub(super) fn line(self, target: LaneTarget) -> Line<'a> {
         let get = |lines: &'a [Arc<TimelineLane>]| {
             lines
                 .binary_search_by_key(&target, |l| l.target)
@@ -116,20 +138,14 @@ impl<'a> Track<'a> {
         };
         Line {
             block: self.block,
-            latency,
             before: get(self.before),
             after: get(self.after),
         }
-    }
-
-    pub(super) fn send(self, bus: crate::model::BusId) -> Line<'a> {
-        self.fader(LaneTarget::Send { bus }, self.block.positions.latency)
     }
 }
 
 pub(super) struct Line<'a> {
     block: &'a Block<'a>,
-    latency: usize,
     before: Option<&'a TimelineLane>,
     after: Option<&'a TimelineLane>,
 }
@@ -139,22 +155,17 @@ impl Line<'_> {
         self.before.is_some() || self.after.is_some()
     }
 
-    pub(super) fn value(&self, frame: usize, fallback: f32) -> f32 {
+    pub(super) fn value(&self, frame: usize) -> Option<f32> {
         let b = self.block;
-        let line = if frame < b.split + self.latency {
+        let line = if frame < b.split {
             self.before
         } else {
             self.after
-        };
-        let Some(line) = line else { return fallback };
-        if frame + b.prior < self.latency {
-            return fallback;
-        }
-        let ticks = &b.positions.ticks;
-        let tick = ticks[(b.start + frame).wrapping_sub(self.latency) & (ticks.len() - 1)];
+        }?;
+        let tick = b.ticks[frame];
         if tick < 0. {
-            return fallback;
+            return None;
         }
-        line.value_at(tick).map_or(fallback, |v| v as f32)
+        line.value_at(tick).map(|v| v as f32)
     }
 }

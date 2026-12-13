@@ -555,11 +555,19 @@ impl Engine {
                     [&mut l[..frames], &mut r[..frames]],
                     [&mut a[..frames], &mut b[..frames]],
                 );
-                BusStrip::feed(buses, &strip.pre_sends, [&l[..frames], &r[..frames]], lanes);
+                BusStrip::feed(
+                    buses,
+                    &strip.pre_sends,
+                    &mut strip.levels,
+                    [&l[..frames], &r[..frames]],
+                    lanes,
+                );
             } else {
-                BusStrip::feed(buses, &strip.pre_sends, source, lanes);
+                BusStrip::feed(buses, &strip.pre_sends, &mut strip.levels, source, lanes);
             }
-            strip.apply_gain(source, post, lanes);
+            strip
+                .fader
+                .apply_gain(strip.mix, strip.gains, source, post, lanes);
             if share && let Some(ring) = &strip.listen {
                 ring.write(&post[0][..frames], &post[1][..frames]);
             }
@@ -579,6 +587,7 @@ impl Engine {
             BusStrip::feed(
                 buses,
                 &strip.post_sends,
+                &mut strip.levels,
                 [&near[0][..frames], &near[1][..frames]],
                 lanes,
             );
