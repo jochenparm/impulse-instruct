@@ -143,6 +143,11 @@ pub enum Command {
         name: String,
         role: Option<Role>,
     },
+    /// Add an empty track for audio clips and effects.
+    AddAudioTrack {
+        name: String,
+        role: Option<Role>,
+    },
     /// Add an empty track immediately before an existing track.
     InsertTrack {
         before: TrackId,
@@ -402,6 +407,26 @@ pub enum Command {
         bars: Option<u32>,
         notes: Option<Vec<NoteSpec>>,
         launch: Option<bool>,
+    },
+    // The file worker supplies these only after preparing and storing the source.
+    #[serde(skip_deserializing)]
+    #[schemars(skip)]
+    AddAudioClip {
+        track: TrackId,
+        name: String,
+        len: u32,
+        audio: Arc<crate::model::AudioClip>,
+    },
+    #[serde(skip_deserializing)]
+    #[schemars(skip)]
+    ReplaceAudio {
+        clip: ClipId,
+        media: crate::model::audio::MediaRef,
+    },
+    #[serde(skip_deserializing)]
+    #[schemars(skip)]
+    RecoverAudio {
+        media: crate::model::audio::MediaRef,
     },
     /// Record successive passes as one clip. Takes start at clip tick zero, oldest first.
     RecordTakes {
@@ -796,7 +821,8 @@ impl Command {
     pub fn edits_project(&self) -> bool {
         !matches!(
             self,
-            Command::LaunchClip { .. }
+            Command::RecoverAudio { .. }
+                | Command::LaunchClip { .. }
                 | Command::StopClip { .. }
                 | Command::LaunchScene { .. }
                 | Command::PlaySong
@@ -1085,6 +1111,21 @@ fn edit_content(
     })
 }
 
+fn empty_clip(id: ClipId, name: String, len: u32) -> Clip {
+    Clip {
+        allocation: Default::default(),
+        id,
+        name,
+        len,
+        notes: Arc::default(),
+        next_note: 1,
+        automation: Vec::new(),
+        midi: Arc::default(),
+        comp: None,
+        audio: None,
+    }
+}
+
 fn append_clip(mut project: Project, track: TrackId, clip: Clip) -> Result<Project, Refusal> {
     project.next_id += 1;
     edit_track(project, track, |mut t| {
@@ -1156,7 +1197,9 @@ pub fn apply(
     let timeline = perf.timeline_pass.clone();
     let mut created = None;
     match cmd {
-        Command::AddTrack { name, role } | Command::InsertTrack { name, role, .. } => {
+        Command::AddTrack { name, role }
+        | Command::AddAudioTrack { name, role }
+        | Command::InsertTrack { name, role, .. } => {
             let at = if let Command::InsertTrack { before, .. } = cmd {
                 project
                     .tracks
@@ -1173,6 +1216,11 @@ pub fn apply(
             let id = TrackId(project.next_id);
             project.next_id += 1;
             let track = Track {
+                kind: if matches!(cmd, Command::AddAudioTrack { .. }) {
+                    crate::model::TrackKind::Audio
+                } else {
+                    crate::model::TrackKind::Midi
+                },
                 parent,
                 color: TrackColors::of(&project.tracks).take(),
                 ..Track::new(id, name.clone(), role.unwrap_or_default())
@@ -1386,18 +1434,11 @@ pub fn apply(
                 return invalid(format!("a clip of {bars} bars is too short or too long"));
             }
             let id = ClipId(project.next_id);
-            let empty = Clip {
-                allocation: Default::default(),
+            let empty = empty_clip(
                 id,
-                name: name.clone().unwrap_or_else(|| format!("Clip {}", id.0)),
-                len: len as u32,
-                notes: Arc::new(Vec::new()),
-                next_note: 1,
-                audio: None,
-                comp: None,
-                automation: Vec::new(),
-                midi: Default::default(),
-            };
+                name.clone().unwrap_or_else(|| format!("Clip {}", id.0)),
+                len as u32,
+            );
             let clip = with_notes(&empty, Vec::new(), notes.as_deref().unwrap_or(&[]))?;
             project = append_clip(project, *track, clip)?;
             if launch.unwrap_or(false) {
@@ -1415,6 +1456,49 @@ pub fn apply(
         }
         Command::AuditionTake { clip, take } => {
             comp::audition(&project, &mut perf, author, *clip, *take, at_tick)?;
+        }
+        Command::AddAudioClip {
+            track,
+            name,
+            len,
+            audio,
+        } => {
+            writable_track(&project, author, *track)?;
+            if *len == 0 || audio.media.pcm().is_none() {
+                return invalid("an audio clip needs a length and a prepared source");
+            }
+            audio.check(*len).map_err(Refusal::Invalid)?;
+            let id = ClipId(project.next_id);
+            let mut clip = empty_clip(id, name.clone(), *len);
+            clip.audio = Some(audio.clone());
+            project = append_clip(project, *track, clip)?;
+            created = Some(Created::Clip(id));
+        }
+        Command::ReplaceAudio { clip, media } => {
+            project = edit_clip(project, author, *clip, |c| {
+                let Some(audio) = &c.audio else {
+                    return invalid("choose an audio clip");
+                };
+                if audio.media.pcm().is_some() || media.pcm().is_none() {
+                    return invalid("choose a missing source and a prepared replacement");
+                }
+                let replacement = crate::model::AudioClip {
+                    media: media.clone(),
+                    start: 0,
+                    end: media.frames,
+                    ..audio.as_ref().clone()
+                };
+                replacement.check(c.len).map_err(Refusal::Invalid)?;
+                Ok(Clip {
+                    audio: Some(Arc::new(replacement)),
+                    ..c.clone()
+                })
+            })?;
+        }
+        Command::RecoverAudio { media } => {
+            if media.pcm().is_none() || !project.recover_audio(media) {
+                return invalid("the missing source changed");
+            }
         }
         Command::RecordTakes {
             track,

@@ -75,6 +75,12 @@ pub fn describe(cmd: &Command, project: &Project) -> String {
         None => id.to_string(),
     };
     match cmd {
+        Command::AddAudioTrack { name, .. } => format!("added audio track {name:?}"),
+        Command::AddAudioClip { track, name, .. } => {
+            format!("added audio clip {name:?} to {}", track_name(*track))
+        }
+        Command::ReplaceAudio { clip, .. } => format!("replaced audio for {}", clip_name(*clip)),
+        Command::RecoverAudio { .. } => "located missing audio".into(),
         Command::AddTrack { name, .. } => format!("added track \"{name}\""),
         Command::InsertTrack { name, before, .. } => {
             format!("added track \"{name}\" before {}", track_name(*before))

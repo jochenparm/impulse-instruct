@@ -6,6 +6,29 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 impl super::Project {
+    /// Only fill missing buffers. Clip edits and file references stay unchanged.
+    pub(crate) fn recover_audio(&mut self, source: &MediaRef) -> bool {
+        let missing = |clip: &super::Clip| {
+            clip.audio
+                .as_ref()
+                .is_some_and(|a| a.media.pcm.is_none() && a.media == *source)
+        };
+        let mut found = false;
+        for track in &mut self.tracks {
+            if !track.clips.iter().any(|clip| missing(clip)) {
+                continue;
+            }
+            for clip in &mut Arc::make_mut(track).clips {
+                if missing(clip) {
+                    let audio = Arc::make_mut(clip).audio.as_mut().unwrap();
+                    Arc::make_mut(audio).media.pcm = source.pcm.clone();
+                    found = true;
+                }
+            }
+        }
+        found
+    }
+
     pub fn has_audio(&self) -> bool {
         self.tracks.iter().any(|t| t.is_audio())
     }

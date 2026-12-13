@@ -105,6 +105,12 @@ pub struct HistoryTree<T> {
 }
 
 impl<T> HistoryTree<T> {
+    pub(crate) fn snapshots_mut(&mut self) -> impl Iterator<Item = &mut T> {
+        self.nodes
+            .values_mut()
+            .filter_map(|step| step.state.as_mut())
+    }
+
     /// A tree with only its root, the cursor. `journaled`: the steps are kept
     /// elsewhere too, so [`HistoryTree::prune_unreachable`] keeps every record.
     pub fn new(label: impl Into<String>, rev: u64, state: T, journaled: bool) -> Self {

@@ -23,7 +23,7 @@ fn extension(bytes: &[u8]) -> Result<&'static str, String> {
     }
 }
 
-fn decode(data: Vec<u8>) -> anyhow::Result<(u8, Pcm)> {
+fn decode(data: impl AsRef<[u8]> + Send + Sync + 'static) -> anyhow::Result<(u8, Pcm)> {
     let input = MediaSourceStream::new(Box::new(Cursor::new(data)), Default::default());
     let mut format = symphonia::default::get_probe().probe(
         &Hint::new(),
@@ -120,9 +120,12 @@ fn converted(source: &MediaRef, pcm: &Arc<Pcm>, rate: u32) -> Result<Arc<Pcm>, S
     Ok(Arc::new(prepared))
 }
 
-pub(crate) fn prepare(data: Vec<u8>, rate: u32) -> Result<MediaRef, String> {
-    let ext = extension(&data)?.into();
-    let sha256 = super::digest(&data);
+pub(crate) fn prepare(
+    data: impl AsRef<[u8]> + Send + Sync + 'static,
+    rate: u32,
+) -> Result<MediaRef, String> {
+    let ext = extension(data.as_ref())?.into();
+    let sha256 = super::digest(data.as_ref());
     let (channels, pcm) = decode(data).map_err(|e| e.to_string())?;
     let mut source = MediaRef {
         sha256,

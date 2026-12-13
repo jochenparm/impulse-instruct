@@ -2928,6 +2928,146 @@ fn a_cold_redo_restores_its_chosen_edit_when_a_capture_adds_a_sibling() {
     assert_eq!(h.view().history_sounds.seeds(), patch(7));
 }
 
+const VOICE_WAVE: &[u8] = b"RIFF\x28\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x80\xbb\0\0\0\x77\x01\0\x02\0\x10\0data\x04\0\0\0\0\x40\0\xc0";
+
+#[test]
+fn an_audio_drop_is_one_edit_bound_to_the_project_and_destination() {
+    use crate::projects::media::{Destination, Prepared};
+    let home = test_dir("audio-drop");
+    let (h, projects) = start(&home);
+    let epoch = h.view().epoch();
+    let prepared = Prepared::from_bytes(VOICE_WAVE.to_vec(), projects.sample_rate()).unwrap();
+    let import =
+        |target| projects.import_audio(epoch, target, "Track".into(), prepared.clone(), false);
+    let new = || Destination::Timeline {
+        track: None,
+        start: 960,
+    };
+    let first = import(new()).unwrap();
+    let view = h.view();
+    let t = &view.session.project.tracks[0];
+    assert!(t.is_audio());
+    assert_eq!(
+        (
+            t.id,
+            t.timeline[0].clip,
+            t.timeline[0].start,
+            t.timeline[0].len
+        ),
+        (first.track, first.clip, 960, 1)
+    );
+    let drop = |start| Destination::Timeline {
+        track: Some(t.clone()),
+        start,
+    };
+    assert!(import(drop(960)).is_err());
+    assert_eq!(h.view().session.project.tracks[0].clips.len(), 1);
+    h.undo().recv_timeout(WAIT).unwrap().unwrap();
+    assert!(h.view().session.project.tracks.is_empty());
+    let second = import(new()).unwrap();
+    assert_eq!(second.track, first.track);
+    assert!(import(drop(1920)).is_err());
+    edit(
+        &h,
+        vec![Command::AddScene {
+            name: "Bridge".into(),
+        }],
+    );
+    let view = h.view();
+    let t = &view.session.project.tracks[0];
+    let cell = Destination::Cell {
+        track: t.clone(),
+        scene: view.session.project.scenes[0].clone(),
+    };
+    let added = import(cell.clone()).unwrap();
+    assert!(import(cell).is_err());
+    assert_eq!(h.view().session.project.scenes[0].clips[&t.id], added.clip);
+    projects.new_project(Author::User).unwrap();
+    assert!(import(new()).is_err());
+    assert!(
+        !home
+            .join("projects")
+            .join(projects.status().name)
+            .join("media")
+            .exists()
+    );
+    projects.close(WAIT).unwrap();
+}
+
+#[test]
+fn locating_audio_distinguishes_recovery_from_an_undoable_replacement() {
+    use crate::projects::media::{Destination, Prepared, digest};
+    let home = test_dir("audio-locate");
+    let (h, projects) = start(&home);
+    let source = Prepared::from_bytes(VOICE_WAVE.to_vec(), projects.sample_rate()).unwrap();
+    let added = projects
+        .import_audio(
+            h.view().epoch(),
+            Destination::Timeline {
+                track: None,
+                start: 0,
+            },
+            "Voice".into(),
+            source.clone(),
+            false,
+        )
+        .unwrap();
+    let file = home
+        .join("projects")
+        .join(projects.status().name)
+        .join("media")
+        .join(format!("{}.wav", digest(VOICE_WAVE)));
+    projects.close(WAIT).unwrap();
+    std::fs::remove_file(&file).unwrap();
+    let (h, projects) = start(&home);
+    let epoch = h.view().epoch();
+    let clip = || h.view().session.project.tracks[0].clips[0].clone();
+    assert!(clip().audio.as_ref().unwrap().media.pcm().is_none());
+    let locate = |source, replace| {
+        projects.import_audio(
+            epoch,
+            Destination::Locate(clip()),
+            "Voice".into(),
+            source,
+            replace,
+        )
+    };
+    let mut other = VOICE_WAVE.to_vec();
+    *other.last_mut().unwrap() = 0x40;
+    let other = Prepared::from_bytes(other, projects.sample_rate()).unwrap();
+    let rev = h.view().session.project.rev;
+    assert!(locate(other.clone(), false).is_err());
+    assert!(!file.exists());
+    assert_eq!(h.view().session.project.rev, rev);
+    locate(other, true).unwrap();
+    assert_eq!(
+        clip().audio.as_ref().unwrap().media.pcm().unwrap().samples,
+        [[0.5; 2]; 2]
+    );
+    h.undo().recv_timeout(WAIT).unwrap().unwrap();
+    assert!(clip().audio.as_ref().unwrap().media.pcm().is_none());
+    edit(&h, vec![Command::DuplicateClip { clip: added.clip }]);
+    let step = h.view().current_step;
+    locate(source, false).unwrap();
+    assert_eq!(h.view().current_step, step);
+    assert_eq!(std::fs::read(&file).unwrap(), VOICE_WAVE);
+    assert!(
+        h.view().session.project.tracks[0].clips.iter().all(|c| c
+            .audio
+            .as_ref()
+            .unwrap()
+            .media
+            .pcm()
+            .is_some())
+    );
+    h.undo().recv_timeout(WAIT).unwrap().unwrap();
+    assert_eq!(
+        clip().audio.as_ref().unwrap().media.pcm().unwrap().samples,
+        [[0.5; 2], [-0.5; 2]]
+    );
+    projects.close(WAIT).unwrap();
+}
+
 #[test]
 fn original_media_stays_out_of_git_and_follows_history_copies_and_exports() {
     use super::journal_tests::{git_ok, git_out};
@@ -2942,7 +3082,7 @@ fn original_media_stays_out_of_git_and_follows_history_copies_and_exports() {
     }
     let home = test_dir("audio-project");
     let (conductor, projects) = start(&home);
-    let wave = b"RIFF\x28\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x80\xbb\0\0\0\x77\x01\0\x02\0\x10\0data\x04\0\0\0\0\x40\0\xc0";
+    let wave = VOICE_WAVE;
     let digest = media::digest(wave);
     let file = format!("{digest}.wav");
     let path = format!("media/{file}");
