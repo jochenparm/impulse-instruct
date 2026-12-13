@@ -54,7 +54,7 @@ To transpose notes or add an arpeggiator, select a track and choose a plugin mar
 
 Open **Studio → Mixer routing** to add up to seven inserts to a track, bus or the master. MIDI and audio effects share the seven slots on a track. Buses and the master take audio effects only. Track sends feed buses after the fader. The mixer compensates for plugin latency across each path. Choose **Reload** on a crashed instrument’s Device chain card to restore its last sound.
 
-The mixer shows stereo peaks after each track and bus fader, and the master after its limiter. Hover over a meter for its current and held peaks in dBFS. Use **Reset peaks** on the mixer’s master strip to clear the held marks on every strip. The **Engine** section in **Studio → Mixer routing** shows audio load, late blocks and limiter gain. Hover over **Helpers without RT** to see which running plugins lack real-time priority.
+The mixer shows stereo peaks after each track and bus fader, and the master after its limiter. Hover over a meter for its current and held peaks in dBFS. Click **Master** at the bottom of the mixer and choose **Reset peaks** to clear the held marks on every strip. The **Engine** section in **Studio → Mixer routing** shows audio load, late blocks and limiter gain. Hover over **Helpers without RT** to see which running plugins lack real-time priority.
 
 Open **Studio → Routing** and select **Project routes** or **Studio routes**. Click a source and destination's cell to connect them, then use the route list below the matrix to edit the rules.
 
