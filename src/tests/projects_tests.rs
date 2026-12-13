@@ -2927,3 +2927,87 @@ fn a_cold_redo_restores_its_chosen_edit_when_a_capture_adds_a_sibling() {
         .unwrap();
     assert_eq!(h.view().history_sounds.seeds(), patch(7));
 }
+
+#[test]
+fn original_media_stays_out_of_git_and_follows_history_copies_and_exports() {
+    use super::journal_tests::{git_ok, git_out};
+    use crate::model::{AudioClip, ClipId, audio::MediaRef};
+    use crate::projects::media;
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use serde_json::{Value, json};
+    use std::fs;
+
+    if !have_git() {
+        return;
+    }
+    let home = test_dir("audio-project");
+    let (conductor, projects) = start(&home);
+    let wave = b"RIFF\x28\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x80\xbb\0\0\0\x77\x01\0\x02\0\x10\0data\x04\0\0\0\0\x40\0\xc0";
+    let digest = media::digest(wave);
+    let file = format!("{digest}.wav");
+    let path = format!("media/{file}");
+    let source = MediaRef {
+        sha256: digest,
+        ext: "wav".into(),
+        frames: 2,
+        sample_rate: 48000,
+        channels: 1,
+        pcm: None,
+    };
+    let content = super::project_folder_tests::with_audio(AudioClip::new(source.clone()));
+    let archive = home.join("Vocal.kmproj");
+    let mut doc = json!({
+        "format": 2, "project": content.project,
+        "media": {&file: STANDARD.encode(wave)},
+    });
+    let bad = home.join("Broken.kmproj");
+    for invalid in [
+        json!({}),
+        json!({&file: "AAAA"}),
+        json!({"../x": "AAAA", &file: STANDARD.encode(wave)}),
+    ] {
+        let mut copy = doc.clone();
+        copy["media"] = invalid;
+        fs::write(&bad, copy.to_string()).unwrap();
+        assert!(projects.import(&bad).is_err());
+        assert!(!home.join("projects/Broken").exists());
+    }
+    fs::write(&archive, doc.to_string()).unwrap();
+    projects.import(&archive).unwrap();
+    let original = home.join("projects/Vocal");
+    assert_eq!(fs::read(original.join(&path)).unwrap(), wave);
+    media::store(&original, &source, wave).unwrap();
+    let oid = git_out(&original, &["hash-object", &path]);
+    edit(&conductor, vec![Command::DuplicateClip { clip: ClipId(1) }]);
+    edit(&conductor, vec![Command::RemoveClip { clip: ClipId(1) }]);
+    conductor.undo().recv_timeout(WAIT).unwrap().unwrap();
+    projects.checkpoint("Verse", Author::User).unwrap();
+    assert!(git_ok(&original, &["check-ignore", &path]));
+    assert!(!git_ok(&original, &["cat-file", "-e", oid.trim()]));
+    assert_eq!(conductor.view().session.project.tracks[0].clips.len(), 2);
+
+    projects.duplicate("Copy", Author::User).unwrap();
+    let copy = home.join("projects/Copy");
+    fs::remove_file(original.join(&path)).unwrap();
+    assert_eq!(fs::read(copy.join(&path)).unwrap(), wave);
+    projects.rename("New name").unwrap();
+    projects.export(&archive, true).unwrap();
+    doc = serde_json::from_slice::<Value>(&fs::read(&archive).unwrap()).unwrap();
+    assert_eq!(doc["format"], 2);
+    assert_eq!(doc["media"], json!({&file: STANDARD.encode(wave)}));
+    let renamed = home.join("projects/New name");
+    fs::write(renamed.join(&path), b"changed outside the app").unwrap();
+    assert!(media::store(&renamed, &source, wave).is_err());
+    assert!(projects.export(&archive, true).is_err());
+    assert_eq!(
+        fs::read(renamed.join(&path)).unwrap(),
+        b"changed outside the app"
+    );
+    projects.import(&archive).unwrap();
+    let reopened = home.join("projects").join(projects.status().name);
+    assert_eq!(fs::read(reopened.join(&path)).unwrap(), wave);
+    projects.close(WAIT).unwrap();
+    let (conductor, projects) = start(&home);
+    assert_eq!(conductor.view().session.project.tracks[0].clips.len(), 2);
+    projects.close(WAIT).unwrap();
+}

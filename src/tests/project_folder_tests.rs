@@ -543,29 +543,12 @@ fn track_automation_round_trips_separately_from_clip_automation() {
     assert!(read(&map).unwrap_err().contains("curve"));
 }
 
-#[test]
-fn audio_folders_keep_source_frames_and_never_serialize_the_pcm() {
-    use crate::model::{
-        AudioClip, Clip, ClipId, Track, TrackKind,
-        audio::{MediaRef, Pcm},
-    };
+pub(super) fn with_audio(audio: crate::model::AudioClip) -> Content {
+    use crate::model::{Clip, ClipId, Track, TrackKind};
     use std::sync::Arc;
-
     let mut content = Content::default();
     let mut track = Track::new(TrackId(0), "Bass".into(), Default::default());
     track.kind = TrackKind::Audio;
-    let mut audio = AudioClip::new(MediaRef {
-        sha256: "ab".repeat(32),
-        ext: "flac".into(),
-        frames: 441,
-        sample_rate: 44100,
-        channels: 1,
-        pcm: Some(Arc::new(Pcm::new(48000, vec![[0.25; 2]; 480]))),
-    });
-    assert_eq!(audio.media.at_rate(audio.end, 48000), 480);
-    audio.start = 28;
-    audio.reverse = true;
-    audio.fade_in.ticks = 3;
     track.clips.push(Arc::new(Clip {
         id: ClipId(1),
         allocation: Arc::default(),
@@ -580,6 +563,29 @@ fn audio_folders_keep_source_frames_and_never_serialize_the_pcm() {
     }));
     content.project.tracks.push(Arc::new(track));
     content.project.next_id = 2;
+    content
+}
+
+#[test]
+fn audio_folders_keep_source_frames_and_never_serialize_the_pcm() {
+    use crate::model::{
+        AudioClip,
+        audio::{MediaRef, Pcm},
+    };
+    use std::sync::Arc;
+    let mut audio = AudioClip::new(MediaRef {
+        sha256: "ab".repeat(32),
+        ext: "flac".into(),
+        frames: 441,
+        sample_rate: 44100,
+        channels: 1,
+        pcm: Some(Arc::new(Pcm::new(48000, vec![[0.25; 2]; 480]))),
+    });
+    assert_eq!(audio.media.at_rate(audio.end, 48000), 480);
+    audio.start = 28;
+    audio.reverse = true;
+    audio.fade_in.ticks = 3;
+    let content = with_audio(audio);
     let map = files(&content).unwrap();
     let manifest: Value = serde_json::from_slice(&map["kapellmeister.json"]).unwrap();
     assert_eq!(manifest["format"], FORMAT);

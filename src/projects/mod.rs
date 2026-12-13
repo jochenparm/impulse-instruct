@@ -10,6 +10,7 @@ mod git_lock;
 pub(crate) mod history;
 pub mod journal;
 mod lifecycle;
+pub(crate) mod media;
 pub mod recovery;
 pub(crate) mod sound;
 mod transaction;
@@ -25,7 +26,7 @@ use serde::{Deserialize, Serialize};
 use crate::command::Author;
 use crate::conductor;
 use crate::engine::supervisor::{CaptureAt, Supervisor};
-use file::{Content, decode, encode, valid_name};
+use file::{Content, decode, valid_name};
 use lifecycle::{Directory, OpenFolder};
 
 pub use crate::conductor::{RECORDING, TAKE_PENDING};
@@ -264,9 +265,12 @@ impl Handle {
     pub fn new_project(&self, author: Author) -> Result<u64, String> {
         let _op = self.operation()?;
         self.switch(author, || {
-            self.0
-                .directory
-                .create("Untitled", Content::default(), "New project")
+            self.0.directory.create(
+                "Untitled",
+                Content::default(),
+                Default::default(),
+                "New project",
+            )
         })
     }
 
@@ -321,7 +325,7 @@ impl Handle {
             sound::SoundUpdate::captured(snapshot).apply(&view.session.project, &mut states);
         }
         let content = Content::of(&view.session.project, &view.session.perf, states.states);
-        let bytes = encode(&content, None, false)?;
+        let bytes = file::portable(&content, &self.active().journal.status().dir)?;
         crate::paths::write_file(path, &bytes, replace)
             .map_err(|why| format!("{} was not written: {why}", path.display()))
     }
@@ -329,16 +333,19 @@ impl Handle {
     pub fn import(&self, path: &Path) -> Result<u64, String> {
         let _op = self.operation()?;
         let bytes = std::fs::read(path).map_err(|why| format!("{}: {why}", path.display()))?;
-        let content = decode(&bytes)?.content;
+        let imported = decode(&bytes)?;
         let name = path
             .file_stem()
             .and_then(|n| n.to_str())
             .filter(|n| valid_name(n).is_ok())
             .unwrap_or("Imported");
         self.switch(Author::User, || {
-            self.0
-                .directory
-                .create(name, content, &format!("Import {name}"))
+            self.0.directory.create(
+                name,
+                imported.content,
+                imported.media,
+                &format!("Import {name}"),
+            )
         })
     }
 

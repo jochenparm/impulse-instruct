@@ -149,7 +149,14 @@ impl Directory {
         let autosave = self.home.join("autosave.kmproj");
         match super::recovery::read_regular(&autosave) {
             Ok(bytes) => match decode(&bytes) {
-                Ok(saved) => return self.create("Recovered", saved.content, "Recovered autosave"),
+                Ok(saved) => {
+                    return self.create(
+                        "Recovered",
+                        saved.content,
+                        saved.media,
+                        "Recovered autosave",
+                    );
+                }
                 Err(why) => log::warn!("{} could not be recovered: {why}", autosave.display()),
             },
             Err(e) if e.kind() == ErrorKind::NotFound => {}
@@ -159,7 +166,12 @@ impl Directory {
     }
 
     fn start_empty(&self, issue: Option<String>) -> Result<OpenFolder, String> {
-        let mut folder = self.create("Untitled", Content::default(), "New project")?;
+        let mut folder = self.create(
+            "Untitled",
+            Content::default(),
+            Default::default(),
+            "New project",
+        )?;
         folder.startup_notice =
             issue.map(|why| format!("{why} Started “{}” as an empty project.", folder.name));
         Ok(folder)
@@ -237,9 +249,11 @@ impl Directory {
             Err(e) if e.kind() == ErrorKind::NotFound => {
                 let old = self.root.join(format!("{name}.kmproj"));
                 let bytes = super::recovery::read_regular(&old).map_err(|e| reason(&old, e))?;
+                let saved = decode(&bytes)?;
                 self.create_named(
                     name,
-                    decode(&bytes)?.content,
+                    saved.content,
+                    saved.media,
                     &format!("Imported from {name}.kmproj"),
                 )
             }
@@ -298,6 +312,7 @@ impl Directory {
         &self,
         initial_name: &str,
         content: Content,
+        media: super::media::Sources,
         label: &str,
     ) -> Result<OpenFolder, String> {
         for number in 1.. {
@@ -318,7 +333,7 @@ impl Directory {
             if super::recovery::file_type(&self.root.join(&name))?.is_none()
                 && super::recovery::file_type(&self.root.join(format!("{name}.kmproj")))?.is_none()
             {
-                return self.create_named(&name, content, label);
+                return self.create_named(&name, content, media, label);
             }
         }
         unreachable!()
@@ -328,6 +343,7 @@ impl Directory {
         &self,
         name: &str,
         initial: Content,
+        media: super::media::Sources,
         label: &str,
     ) -> Result<OpenFolder, String> {
         valid_name(name)?;
@@ -339,6 +355,11 @@ impl Directory {
                 return Err(why);
             }
         };
+        // The journal claims an empty stage. Finish its media before publishing it.
+        if let Err(why) = media.install(&stage, &initial.project) {
+            Self::discard_stage(&journal, &stage)?;
+            return Err(why);
+        }
         Ok(OpenFolder {
             name: name.to_owned(),
             journal,
