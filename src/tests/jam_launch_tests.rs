@@ -216,6 +216,47 @@ fn a_section_that_turns_to_two_four_after_its_first_bar_lasts_thirty_seconds() {
 }
 
 #[test]
+fn a_jam_deadline_uses_the_meter_heard_at_the_line() {
+    let conductor = spawn(Session::default(), Box::new(|_| true)).0;
+    conductor
+        .submit(band())
+        .recv_timeout(WAIT)
+        .unwrap()
+        .unwrap();
+    let clock = &conductor.shared().clock;
+    clock.set(true, BAR - 100.0);
+    let change = Transaction {
+        author: Author::User,
+        label: "Shorten bars".into(),
+        at: At::NextBar,
+        cmds: vec![crate::command::Command::SetMeter { num: 1, den: 4 }],
+    };
+    let done = conductor
+        .submit(change)
+        .recv_timeout(WAIT)
+        .unwrap()
+        .unwrap();
+    assert_eq!(done.landing_bar, Some(BAR as u64));
+
+    // At 120 BPM six bars end at 12 seconds in 4/4, but at 3 seconds in 1/4.
+    let due = crate::agent::Due {
+        switch: Arc::new(6.into()),
+        before: 0,
+    };
+    let near = |tick| {
+        clock.set_anchor(crate::conductor::Anchor {
+            at: Instant::now(),
+            tick,
+            rate: 1920.0,
+            end: None,
+        });
+        due.too_near(&conductor)
+    };
+    assert!(!near(0.0));
+    assert!(near(BAR));
+}
+
+#[test]
 fn a_held_section_has_no_line_for_a_part_or_a_touch_to_meet() {
     // A one-bar loop at 120 BPM ramping to 90 BPM by tick 1920, playing.
     let mut session = Session::default();
