@@ -61,23 +61,47 @@ pub(super) enum Cursor {
     Lane(ClipId, ParamTarget, u32),
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default)]
 pub(super) struct EditSelection {
     pub focus: Selection,
     pub items: Items,
     pub cursor: Option<Cursor>,
+    choice: u64,
 }
 
+// Two selections can describe the same objects even after another gesture.
+impl PartialEq for EditSelection {
+    fn eq(&self, other: &Self) -> bool {
+        self.focus == other.focus && self.items == other.items && self.cursor == other.cursor
+    }
+}
+
+impl Eq for EditSelection {}
+
 impl EditSelection {
+    /// A delayed reply may follow the selection only if the user left it alone.
+    pub fn unchanged_since(&self, issued: &Self) -> bool {
+        self.choice == issued.choice && self == issued
+    }
+
+    fn new_choice(&mut self) {
+        self.choice = self.choice.wrapping_add(1);
+    }
+
     pub fn clear(&mut self) {
-        *self = Self::default();
+        self.new_choice();
+        self.focus = Selection::None;
+        self.items = Items::None;
+        self.cursor = None;
     }
 
     /// A frame refresh or delayed command reply may change the selected items.
     /// Only a new user gesture may replace an explicitly chosen insertion point.
     pub fn reconcile(&mut self, update: impl FnOnce(&mut Self)) {
         let cursor = self.cursor;
+        let choice = self.choice;
         update(self);
+        self.choice = choice;
         if matches!(cursor, Some(Cursor::TimelineInsert(..))) {
             self.cursor = cursor;
         }
@@ -148,10 +172,8 @@ impl EditSelection {
     }
 
     pub fn track(&mut self, track: TrackId) {
-        *self = Self {
-            focus: Selection::Track(track),
-            ..Default::default()
-        };
+        self.clear();
+        self.focus = Selection::Track(track);
     }
 
     pub fn scene_cursor(&mut self, track: TrackId, scene: SceneId) {
@@ -165,6 +187,7 @@ impl EditSelection {
     }
 
     pub fn choose_insertion(&mut self, project: &Project, tick: u32) {
+        self.new_choice();
         let track = self
             .focused_track()
             .or_else(|| project.tracks.first().map(|t| t.id));
@@ -210,6 +233,7 @@ impl EditSelection {
             }
         }
         if let Some(cell) = start.or_else(|| selected.first().copied()) {
+            self.new_choice();
             self.focus = Selection::Clip(cell.track, cell.clip);
             self.cursor = cell.cursor();
             self.items = Items::Clips(selected);
@@ -273,6 +297,7 @@ impl EditSelection {
             }
         }
         if let Some((track, p)) = start.or_else(|| selected.first().copied()) {
+            self.new_choice();
             self.focus = Selection::Clip(track, p.clip);
             self.cursor = Some(Cursor::Timeline(track, u64::from(p.start)));
             self.items = Items::Placements(selected);
@@ -308,6 +333,7 @@ impl EditSelection {
     }
 
     pub fn notes(&mut self, track: TrackId, clip: ClipId, tick: u32, ids: BTreeSet<u32>) {
+        self.new_choice();
         self.focus = Selection::Clip(track, clip);
         self.cursor = Some(Cursor::Editor(clip, tick));
         self.items = Items::Notes { clip, ids };
@@ -332,6 +358,7 @@ impl EditSelection {
         tick: u32,
         ticks: BTreeSet<u32>,
     ) {
+        self.new_choice();
         self.focus = Selection::Clip(track, clip);
         self.cursor = Some(Cursor::Lane(clip, target, tick));
         self.items = Items::Points {

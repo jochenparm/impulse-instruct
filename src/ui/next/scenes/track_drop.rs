@@ -208,7 +208,7 @@ impl PluginDrag {
         // allocation can also have reused this ID before we poll.
         let current = handle.view();
         if let Some(Created::Track(id)) = done.created.first()
-            && *selection == selected
+            && selection.unchanged_since(&selected)
             && let Some(installed) = done.committed_tracks.iter().find(|t| t.id == *id)
             && current.epoch() == epoch
             && let Some(track) = current.session.project.track(*id)
@@ -283,26 +283,44 @@ mod tests {
             .recv_timeout(WAIT)
             .unwrap()
             .unwrap();
-        let poll = |selection: &mut EditSelection| {
+        let poll = |issued: &EditSelection, selection: &mut EditSelection| {
             let (send, reply) = crossbeam_channel::bounded(1);
             send.send(Ok(done.clone())).unwrap();
             let mut drop = PluginDrag {
-                pending: Some((EditSelection::default(), reply)),
+                pending: Some((issued.clone(), reply)),
                 ..Default::default()
             };
             drop.poll(&handle, epoch, selection)
         };
-        let mut selection = EditSelection::default();
-        assert!(poll(&mut selection));
+        let initial = EditSelection::default();
+        let mut selection = initial.clone();
+        assert!(poll(&initial, &mut selection));
         assert_eq!(selection.focus, super::super::Selection::Track(TrackId(1)));
         selection.track(TrackId(0));
-        assert!(!poll(&mut selection));
+        assert!(!poll(&initial, &mut selection));
         assert_eq!(selection.focus, super::super::Selection::Track(TrackId(0)));
+
+        // A later click still owns focus when it returns to the same header.
+        for revisit in [false, true] {
+            let issued = selection.clone();
+            if revisit {
+                selection.track(TrackId(1));
+            }
+            selection.track(TrackId(0));
+            assert!(!poll(&issued, &mut selection));
+            assert_eq!(selection.focus, super::super::Selection::Track(TrackId(0)));
+        }
+        let issued = selection.clone();
+        selection.reconcile(|s| s.track(TrackId(0)));
+        assert!(poll(&issued, &mut selection));
+        assert_eq!(selection.focus, super::super::Selection::Track(TrackId(1)));
+
         assert!(handle.undo().recv_timeout(WAIT).unwrap().is_some());
         handle.submit(create()).recv_timeout(WAIT).unwrap().unwrap();
         assert!(handle.view().session.project.track(TrackId(1)).is_some());
         selection.clear();
-        assert!(!poll(&mut selection));
+        let issued = selection.clone();
+        assert!(!poll(&issued, &mut selection));
         assert_eq!(selection, EditSelection::default());
     }
 }
