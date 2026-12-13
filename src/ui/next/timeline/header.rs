@@ -6,6 +6,7 @@ pub(super) struct Source<'a> {
     pub project: &'a Project,
     pub handle: &'a Handle,
     pub epoch: u64,
+    pub recording: crate::model::TimelineRecord,
 }
 
 impl Timeline {

@@ -206,6 +206,7 @@ impl Timeline {
             project,
             handle,
             epoch,
+            recording,
         } = *source;
         let grid = self.grid.snap(project.meter());
         let brace = Rect::from_min_max(
@@ -241,7 +242,7 @@ impl Timeline {
         }
         let draft = self.ruler_drag.as_ref().and_then(|d| d.region(tick?, grid));
         if let Some(region) = draft.or(project.loop_region) {
-            self.paint_brace(ui, axis, brace, region, project.loop_disabled);
+            paint_brace(ui, axis, brace, region, project.loop_disabled, recording);
         }
         if (lp.drag_stopped() || flag_stopped)
             && let Some(d) = self.ruler_drag.take()
@@ -410,41 +411,44 @@ impl Part {
     }
 }
 
-impl Timeline {
-    fn paint_brace(&self, ui: &Ui, axis: Axis, brace: Rect, region: LoopRegion, disabled: bool) {
-        if let Some(rect) = interval(axis, brace, f64::from(region.start), f64::from(region.end)) {
-            let paint = ui.painter_at(brace);
-            let color = if self.punch_in || self.punch_out {
-                METER_CLIP.gamma_multiply(0.55)
-            } else if disabled {
-                LINE
-            } else {
-                LINE_STRONG
-            };
-            paint.rect_filled(rect, RADIUS_MARKER, color);
-            marker(ui, "timeline.loop.region", "Move loop", rect);
-            for (id, x, name) in [
-                ("start", axis.x(region.start), "Loop start"),
-                ("end", axis.x(region.end), "Loop end"),
-            ] {
-                if brace.x_range().contains(x) {
-                    let punch = if id == "start" {
-                        self.punch_in
-                    } else {
-                        self.punch_out
-                    };
-                    paint.vline(
-                        x,
-                        rect.y_range(),
-                        Stroke::new(STROKE_WIDTH, if punch { METER_CLIP } else { TEXT }),
-                    );
-                    let hit = Rect::from_center_size(
-                        pos2(x, rect.center().y),
-                        vec2(SPACE_SM, rect.height()),
-                    )
-                    .intersect(brace);
-                    marker(ui, &format!("timeline.loop.brace.{id}"), name, hit);
-                }
+fn paint_brace(
+    ui: &Ui,
+    axis: Axis,
+    brace: Rect,
+    region: LoopRegion,
+    disabled: bool,
+    options: crate::model::TimelineRecord,
+) {
+    if let Some(rect) = interval(axis, brace, f64::from(region.start), f64::from(region.end)) {
+        let paint = ui.painter_at(brace);
+        let color = if options.punch_in || options.punch_out {
+            METER_CLIP.gamma_multiply(0.55)
+        } else if disabled {
+            LINE
+        } else {
+            LINE_STRONG
+        };
+        paint.rect_filled(rect, RADIUS_MARKER, color);
+        marker(ui, "timeline.loop.region", "Move loop", rect);
+        for (id, x, name) in [
+            ("start", axis.x(region.start), "Loop start"),
+            ("end", axis.x(region.end), "Loop end"),
+        ] {
+            if brace.x_range().contains(x) {
+                let punch = if id == "start" {
+                    options.punch_in
+                } else {
+                    options.punch_out
+                };
+                paint.vline(
+                    x,
+                    rect.y_range(),
+                    Stroke::new(STROKE_WIDTH, if punch { METER_CLIP } else { TEXT }),
+                );
+                let hit =
+                    Rect::from_center_size(pos2(x, rect.center().y), vec2(SPACE_SM, rect.height()))
+                        .intersect(brace);
+                marker(ui, &format!("timeline.loop.brace.{id}"), name, hit);
             }
         }
     }
@@ -500,6 +504,7 @@ mod tests {
             project: &replacement.session.project,
             handle: &handle,
             epoch,
+            recording: Default::default(),
         };
         assert!(!stale_menu.applies_to(&source));
         // Even if replacement occurred *after* the popup's frame check, the conductor rejects it.

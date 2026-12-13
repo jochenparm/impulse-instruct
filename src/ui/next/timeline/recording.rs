@@ -4,11 +4,13 @@ use crate::{midi::record::DraftNote, model::TimelineRecord};
 use kit::icon::Icon;
 
 impl Timeline {
-    pub(in crate::ui::next) fn record_options(&self) -> TimelineRecord {
+    pub(in crate::ui::next) fn record_options(&self, view: &View) -> TimelineRecord {
+        let region = view.session.project.loop_region.is_some();
+        let pass = view.session.perf.timeline_pass.as_ref();
         TimelineRecord {
             cursor: self.cursor,
-            punch_in: self.punch_in,
-            punch_out: self.punch_out,
+            punch_in: pass.map_or(region && self.punch_in, |p| p.punch_in),
+            punch_out: pass.map_or(region && self.punch_out, |p| p.punch_out),
         }
     }
 
@@ -26,6 +28,7 @@ impl Timeline {
             self.punch_in = false;
             self.punch_out = false;
         }
+        let options = self.record_options(view);
         let target = (view.epoch(), region, disabled);
         ui.add_enabled_ui(region.is_some() && !perf.recording(), |ui| {
             let looped = kit::icon_button(
@@ -55,17 +58,17 @@ impl Timeline {
                     "Punch in",
                     Icon::PunchIn,
                     &mut self.punch_in,
-                    perf.timeline_pass.as_ref().map(|p| p.punch_in),
+                    options.punch_in,
                 ),
                 (
                     "timeline.punch.out",
                     "Punch out",
                     Icon::PunchOut,
                     &mut self.punch_out,
-                    perf.timeline_pass.as_ref().map(|p| p.punch_out),
+                    options.punch_out,
                 ),
             ] {
-                let button = kit::icon_button(ui, id, name, icon, active.unwrap_or(*flag));
+                let button = kit::icon_button(ui, id, name, icon, active);
                 if kit::clicked_on(&button, (target, *flag)) {
                     *flag = !*flag;
                 }

@@ -944,3 +944,42 @@ fn a_stationary_range_cannot_gain_the_track_below_its_endpoint() {
 }
 
 mod split_join;
+
+#[test]
+fn the_displayed_punch_tracks_the_active_pass_then_returns_to_local_settings() {
+    let (handle, _clock, _thread) =
+        crate::conductor::spawn(crate::command::Session::default(), Box::new(|_| true));
+    let timeline = Timeline {
+        punch_in: true,
+        punch_out: false,
+        ..Default::default()
+    };
+    let flags = || {
+        let view = handle.view();
+        let options = timeline.record_options(&view);
+        (options.punch_in, options.punch_out)
+    };
+    external_edit(
+        &handle,
+        serde_json::json!([
+            {"cmd":"add_track","name":"Keys"},
+            {"cmd":"arm_track","track":0,"armed":true},
+            {"cmd":"set_loop_region","region":{"start":960,"end":1920}}
+        ]),
+    );
+    assert_eq!(flags(), (true, false));
+    external_edit(
+        &handle,
+        serde_json::json!([
+            {"cmd":"record_timeline","start":{"punch_in":false,"punch_out":true}}
+        ]),
+    );
+    assert_eq!(flags(), (false, true));
+    external_edit(&handle, serde_json::json!([{"cmd":"stop"}]));
+    assert_eq!(flags(), (true, false));
+    external_edit(
+        &handle,
+        serde_json::json!([{"cmd":"set_loop_region","region":null}]),
+    );
+    assert_eq!(flags(), (false, false));
+}

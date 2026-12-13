@@ -240,7 +240,10 @@ impl Shell {
                 view,
                 split.tiles,
                 &self.workspace.selection,
-                (self.window.view, self.workspace.timeline.record_options()),
+                (
+                    self.window.view,
+                    self.workspace.timeline.record_options(view),
+                ),
             );
             (card.inner, spare, tiles)
         });
