@@ -14,7 +14,9 @@ pub use midi::{MidiEvent, MidiLane, MidiPoint, MidiShape};
 mod automation;
 pub use automation::{AutomationMode, LanePoint, LaneTarget, TimelineLane};
 mod comp;
+mod groups;
 pub use comp::{Audition, Comp, Pick, Take, TakeId};
+pub use groups::{TrackKind, TrackTree};
 pub mod mixer;
 pub mod modulation;
 pub use modulation::{ModTarget, Modulation, Modulator};
@@ -288,6 +290,10 @@ impl StripMix {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Track {
     pub id: TrackId,
+    #[serde(default, skip_serializing_if = "modulation::is_default")]
+    pub kind: TrackKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<TrackId>,
     /// Edits and undo snapshots retain the allocation; a new track receives
     /// its own, even under an id an undone track had. Its unit value keeps
     /// equality structural. See [`Project::track_by_allocation`].
@@ -353,6 +359,8 @@ impl Track {
     pub fn new(id: TrackId, name: String, role: Role) -> Self {
         Self {
             id,
+            kind: TrackKind::Midi,
+            parent: None,
             allocation: Arc::default(),
             name,
             color: 0,

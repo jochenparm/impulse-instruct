@@ -79,6 +79,20 @@ pub fn describe(cmd: &Command, project: &Project) -> String {
         Command::InsertTrack { name, before, .. } => {
             format!("added track \"{name}\" before {}", track_name(*before))
         }
+        Command::GroupTracks { name, tracks } => {
+            format!(
+                "grouped {} under {name}",
+                tracks
+                    .iter()
+                    .map(|&id| track_name(id))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        }
+        Command::SetTrackGroup { track, group } => {
+            let target = group.map(track_name).unwrap_or_else(|| "the master".into());
+            format!("routed {} to {target}", track_name(*track))
+        }
         Command::RemoveTrack { track } => format!("removed {}", track_name(*track)),
         Command::RenameTrack { track, name } => {
             format!("renamed {} to \"{name}\"", track_name(*track))
@@ -748,10 +762,15 @@ pub fn summarize(project: &Project, perf: &Performance, focus: Option<TrackId>) 
             }
         };
         out += &format!(
-            "{} \"{}\" ({:?}){}{}{}{}\n",
+            "{} \"{}\" ({:?}){}{}{}{}{}{}\n",
             track.id,
             track.name,
             track.role,
+            if track.is_group() { " [group]" } else { "" },
+            track
+                .parent
+                .map(|p| format!(", routed to {p}"))
+                .unwrap_or_default(),
             locked(LockTarget::Track(track.id)),
             track
                 .owner

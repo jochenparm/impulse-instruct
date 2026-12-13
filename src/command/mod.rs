@@ -9,6 +9,7 @@ mod comp;
 pub use comp::TakeSpec;
 pub mod digest;
 mod editing;
+mod groups;
 mod midi_lane;
 mod mixer;
 mod recording;
@@ -147,6 +148,17 @@ pub enum Command {
         name: String,
         role: Option<Role>,
     },
+    /// Put sibling tracks and their subgroups under a new summing strip.
+    GroupTracks {
+        tracks: Vec<TrackId>,
+        name: String,
+    },
+    /// Move a track and its children to a group, or to the top level with null.
+    SetTrackGroup {
+        track: TrackId,
+        group: Option<TrackId>,
+    },
+    /// Removing a group keeps its children at the next level up.
     RemoveTrack {
         track: TrackId,
     },
@@ -989,7 +1001,9 @@ fn edit_track(
         .position(|t| t.id == id)
         .ok_or(Refusal::NoTrack(id))?;
     let track = Track::clone(&project.tracks[at]);
-    project.tracks[at] = Arc::new(f(track)?);
+    let edited = f(track)?;
+    edited.check_kind().map_err(Refusal::Invalid)?;
+    project.tracks[at] = Arc::new(edited);
     Ok(project)
 }
 
@@ -1127,17 +1141,32 @@ pub fn apply(
             } else {
                 project.tracks.len()
             };
+            let parent = project.tracks.get(at).and_then(|t| t.parent);
+            if let Some(group) = parent {
+                writable_track(&project, author, group)?;
+            }
             let id = TrackId(project.next_id);
             project.next_id += 1;
             let track = Track {
+                parent,
                 color: TrackColors::of(&project.tracks).take(),
                 ..Track::new(id, name.clone(), role.unwrap_or_default())
             };
             project.tracks.insert(at, Arc::new(track));
             created = Some(Created::Track(id));
         }
+        Command::GroupTracks { tracks, name } => {
+            let group = groups::group(&mut project, &perf, author, tracks, name)?;
+            created = Some(Created::Track(group));
+        }
+        Command::SetTrackGroup { track, group } => {
+            groups::move_track(&mut project, &perf, author, *track, *group)?;
+        }
         Command::RemoveTrack { track } => {
             let t = writable_track(&project, author, *track)?;
+            if let Some(parent) = t.parent {
+                writable_track(&project, author, parent)?;
+            }
             if author.automated() && perf.armed(*track) {
                 return invalid("only the user may remove an armed track");
             }
@@ -1146,6 +1175,9 @@ pub fn apply(
                 writable(&project, author, t, Some(clip.id))?;
             }
             let clips: Vec<ClipId> = t.clips.iter().map(|c| c.id).collect();
+            if t.is_group() {
+                groups::promote(&mut project, &perf, author, *track)?;
+            }
             remove_param_locks(&mut project, author, *track)?;
             project.tracks.retain(|t| t.id != *track);
             project.modulators.retain(|m| m.track != *track);

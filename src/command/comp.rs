@@ -117,7 +117,7 @@ pub(super) fn audition(
     }
     let (track, c) = project.clip(clip).ok_or(Refusal::NoClip(clip))?;
     source(c, take)?;
-    if !track.mix.audible(project.tracks.iter().any(|t| t.mix.solo)) {
+    if !project.track_tree()[&track.id].audible {
         return invalid("unmute the track or clear the other solos to audition it");
     }
     perf.audition = Some(crate::model::Audition {

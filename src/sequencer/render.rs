@@ -104,12 +104,10 @@ pub fn compile_playback(
     perf: &Performance,
     switch_at: Option<u64>,
 ) -> PlaybackSnapshot {
-    let any_solo = project.tracks.iter().any(|t| t.mix.solo);
-    let muted: std::collections::BTreeSet<_> = project
-        .tracks
+    let tree = project.track_tree();
+    let muted: std::collections::BTreeSet<_> = tree
         .iter()
-        .filter(|t| !t.mix.audible(any_solo))
-        .map(|t| t.id)
+        .filter_map(|(&id, row)| (!row.audible).then_some(id))
         .collect();
     let part = |track: TrackId, id, launch, take| {
         let (owner, clip) = project.clip(id)?;
@@ -166,7 +164,7 @@ pub fn compile_playback(
             .song
             .as_ref()
             .filter(|_| perf.audition.is_none())
-            .and_then(|s| super::song::SongPlay::compile(project, s, any_solo))
+            .and_then(|s| super::song::SongPlay::compile(project, s, &tree))
             .map(Arc::new),
         muted,
         switch_at,

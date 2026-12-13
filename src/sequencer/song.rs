@@ -5,8 +5,10 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use super::render::TrackPlay;
-use crate::model::{Active, Cycle, Meter, Performance, Project, SongTransport, TrackId};
-use crate::model::{LaneTarget, TimelineLane};
+use crate::model::{
+    Active, Cycle, LaneTarget, Meter, Performance, Project, SongTransport, TimelineLane, TrackId,
+    TrackTree,
+};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct SongPlay {
@@ -80,9 +82,9 @@ pub fn bars<'a>(project: &'a Project, song: Option<&SongPlay>) -> Meter<'a> {
 }
 
 impl SongPlay {
-    pub fn compile(project: &Project, transport: &SongTransport, any_solo: bool) -> Option<Self> {
+    pub fn compile(project: &Project, transport: &SongTransport, tree: &TrackTree) -> Option<Self> {
         if transport.timeline {
-            return Some(Self::timeline(project, transport, any_solo));
+            return Some(Self::timeline(project, transport, tree));
         }
         let meter = project.meter();
         let mut bars = 0;
@@ -100,8 +102,7 @@ impl SongPlay {
                     if transport.overrides.contains(&track) {
                         continue;
                     }
-                    let Some(owner) = project.track(track).filter(|t| t.mix.audible(any_solo))
-                    else {
+                    let Some(owner) = project.track(track).filter(|t| tree[&t.id].audible) else {
                         continue;
                     };
                     if let Some(c) = owner.clips.iter().find(|c| c.id == clip) {
@@ -140,7 +141,7 @@ impl SongPlay {
         })
     }
 
-    fn timeline(project: &Project, transport: &SongTransport, any_solo: bool) -> Self {
+    fn timeline(project: &Project, transport: &SongTransport, tree: &TrackTree) -> Self {
         let region = project
             .loop_region
             .filter(|r| !project.loop_disabled && r.start < r.end);
@@ -149,7 +150,7 @@ impl SongPlay {
         let mut automation = BTreeMap::new();
         let mut midi = BTreeMap::new();
         for track in &project.tracks {
-            if transport.overrides.contains(&track.id) || !track.mix.audible(any_solo) {
+            if transport.overrides.contains(&track.id) || !tree[&track.id].audible {
                 continue;
             }
             let lines: Vec<_> = track

@@ -12,7 +12,9 @@ fn recording_inputs<'a>(
     author: &Author,
     track: TrackId,
 ) -> Result<&'a mut crate::model::Arming, Refusal> {
-    writable_track(project, author, track)?;
+    if writable_track(project, author, track)?.is_group() {
+        return invalid("arm a member track to record into a group");
+    }
     if let Some(id) = perf.record.take() {
         perf.arming.tracks.insert(id);
     }
@@ -48,8 +50,10 @@ pub(super) fn apply(
     }
     match cmd {
         Command::Record { track } => {
-            if let Some(track) = track {
-                writable_track(project, author, *track)?;
+            if let Some(track) = track
+                && writable_track(project, author, *track)?.is_group()
+            {
+                return invalid("arm a member track to record into a group");
             }
             perf.record = *track;
             perf.arming.tracks.clear();
@@ -97,10 +101,10 @@ pub(super) fn apply(
             if let Some(id) = perf.record.take() {
                 perf.arming.tracks.insert(id);
             }
-            let song = perf.song.as_ref().and_then(|transport| {
-                let solo = project.tracks.iter().any(|t| t.mix.solo);
-                SongPlay::compile(project, transport, solo)
-            });
+            let song = perf
+                .song
+                .as_ref()
+                .and_then(|transport| SongPlay::compile(project, transport, &project.track_tree()));
             let mut slots = std::collections::BTreeMap::new();
             for id in perf.arming.tracks.iter().copied() {
                 let track = writable_track(project, author, id)?;
@@ -214,7 +218,7 @@ fn timeline(
         u64::from(cursor)
     };
     let from = if perf.playing {
-        SongPlay::compile(project, &transport, false)
+        SongPlay::compile(project, &transport, &project.track_tree())
             .and_then(|song| song.position(start))
             .and_then(|tick| u32::try_from(tick).ok())
             .ok_or_else(|| Refusal::Invalid("playhead outside the Timeline".into()))?

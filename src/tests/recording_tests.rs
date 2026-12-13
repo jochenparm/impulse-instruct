@@ -882,7 +882,7 @@ mod timeline {
         let song = crate::sequencer::song::SongPlay::compile(
             &s.project,
             s.perf.song.as_ref().unwrap(),
-            false,
+            &s.project.track_tree(),
         )
         .unwrap();
         assert_eq!(song.position(650), Some(650));
