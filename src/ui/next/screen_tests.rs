@@ -7,6 +7,7 @@ use egui::{Context, Event, PointerButton, Pos2, RawInput, Rect, Ui, Vec2, pos2};
 pub(super) struct Shown {
     pub rect: Rect,
     pub label: Option<String>,
+    pub toggled: Option<egui::accesskit::Toggled>,
 }
 
 pub(super) struct Screen {
@@ -47,6 +48,7 @@ impl Screen {
                         pos2(b.x1 as f32, b.y1 as f32),
                     ),
                     label: node.label().or(node.value()).map(str::to_owned),
+                    toggled: node.toggled(),
                 };
                 Some((node.author_id()?.to_owned(), shown))
             })
