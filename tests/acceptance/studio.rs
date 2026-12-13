@@ -418,6 +418,82 @@ fn ci_next_studio_held_route() {
     app.until("fresh click removes the new route", 5., |_| {
         (routes().as_array()?.len() == 1).then_some(())
     });
+    graphical_rules(&app, routes()[0]["id"].as_u64().unwrap());
+}
+
+fn graphical_rules(app: &App, route: u64) {
+    let id = format!("route.{route}.rules");
+    let click = |suffix: &str| app.click(&app.by_id(&format!("{id}{suffix}")));
+    click("");
+    click(".add");
+    click(".0.kind");
+    click(".0.kind.0");
+    app.key("Escape");
+    click(".0.channel");
+    click(".0.channel.0");
+    app.key("Escape");
+    click(".0.when");
+    click(".0.when.Key");
+    // Inserting a condition moves the Add action button to the right.
+    app.by_id(&format!("{id}.0.match.Key"));
+    click(".0.then");
+    click(".0.then.Transpose");
+    app.by_id(&format!("{id}.0.action.0"));
+    click(".0.then");
+    click(".0.then.Velocity");
+    click(".0.action.1");
+    let curve = app.by_id(&format!("{id}.0.action.1.curve"));
+    app.drag(&curve, 0., -18.);
+    app.shot("studio-velocity");
+    app.key("Escape");
+    click(".add");
+    click(".1.then");
+    click(".1.then.Drop");
+    app.by_id(&format!("{id}.1.action.0"));
+    let grip = |i| app.by_id(&format!("{id}.{i}.grip"));
+    let (a, b) = (grip(0), grip(1));
+    app.drag(&b, 0., a.center().unwrap().1 - b.center().unwrap().1);
+    app.until("reordered the draft", 5., |app| {
+        (app.tree().by_id(&format!("{id}.0.action.0"))?.name()? == "Drop").then_some(())
+    });
+    let saved = || app.get("/api/project").1["project"]["routes"][0]["rules"].clone();
+    assert_eq!(saved(), json!([]));
+    click(".apply");
+    let rules = app.until("both rules applied", 5., |_| {
+        let rules = saved();
+        (rules.as_array()?.len() == 2).then_some(rules)
+    });
+    assert_eq!(rules[0]["then"][0]["action"], "drop");
+    assert_eq!(rules[1]["when"]["kinds"], json!(["note"]));
+    assert_eq!(rules[1]["when"]["channels"], json!([0]));
+    assert_eq!(rules[1]["when"]["keys"], json!({"lo":0,"hi":127}));
+    assert_eq!(rules[1]["then"][0]["semitones"], 12);
+    assert!(rules[1]["then"][1]["gamma"].as_f64().unwrap() < 1.);
+    app.until("route row shows the applied rules", 5., |app| {
+        (app.tree().by_id(&id)?.name()? == "Rules (2)").then_some(())
+    });
+    app.key("ctrl+z");
+    app.until("route row reflects Undo", 5., |app| {
+        (app.tree().by_id(&id)?.name()? == "Rules (0)").then_some(())
+    });
+    assert_eq!(saved(), json!([]));
+    click("");
+    click(".add");
+    click(".0.then");
+    click(".0.then.Drop");
+    app.by_id(&format!("{id}.0.action.0"));
+    app.drag_then(&app.by_id(&format!("{id}.apply")), 0., 0., || {
+        let (code, reply) = app.post("/api/cmd", json!({
+            "cmd":"set_route", "route":route, "rules":[{"when":{}, "then":[{"action":"transpose","semitones":7}]}]
+        }));
+        assert_eq!(code, 200, "{reply}");
+        app.until("a stale rule editor closes", 5., |app| {
+            app.tree().by_id(&format!("{id}.apply")).is_none().then_some(())
+        });
+    });
+    assert_eq!(saved()[0]["then"][0]["semitones"], 7);
+    app.resize(800, 500);
+    app.shot("studio-routing-minimum");
 }
 
 #[test]
@@ -509,8 +585,7 @@ fn ci_next_studio_routes_and_devices() {
         track["midi_out"].is_null().then_some(())
     });
     click("studio.track-output");
-    // Its closing animation moves the routing card. The first field disappears
-    // when the drawer has stopped laying out its body.
+    // The first field disappears when the drawer stops laying out its body.
     app.until("track output drawer closed", 5.0, |app| {
         app.tree()
             .by_id("studio.track-output.track")
@@ -543,6 +618,8 @@ fn ci_next_studio_routes_and_devices() {
         tree.by_id(&rules).cloned()
     });
     app.click(&rules);
+    click(&format!("route.{route}.rules.menu"));
+    click(&format!("route.{route}.rules.mode"));
     let editor = format!("route.{route}.rules.json");
     click(&editor);
     app.key("ctrl+a");

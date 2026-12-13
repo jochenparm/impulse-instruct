@@ -60,7 +60,9 @@ Open **Studio → Mixer routing** to add up to seven inserts to a track, bus or 
 
 The mixer shows stereo peaks after each track and bus fader, and the master after its limiter. Hover over a meter for its current and held peaks in dBFS. Click **Master** at the bottom of the mixer and choose **Reset peaks** to clear the held marks on every strip. The **Engine** section in **Studio → Mixer routing** shows audio load, late blocks and limiter gain. Hover over **Helpers without RT** to see which running plugins lack real-time priority.
 
-Open **Studio → MIDI routing** and select **Project routes** or **Studio routes**. Click a source and destination's cell to connect them. Open **Rules** below the matrix to edit the route and see how many notes and controllers passed in the last ten seconds, which rules dropped messages and which sends failed.
+Open **Studio → MIDI routing**. Click an empty crossing to connect its source and destination. **All** shows both scopes and creates project routes. Choose **Studio** to create a route that survives project changes. A dot marks a project route, a square marks a studio route and a hollow mark means the route is off. A dashed yellow outline means a port is missing. Click a connection to remove it.
+
+Right-click a connection or choose **Rules** to see its last ten seconds of traffic. Add a rule with **+**. Choose the messages and channels, add key, velocity or controller ranges, then add actions to the right of the arrow. Drag the velocity curve to change its response. Drag a grip to reorder rules. The menu also offers JSON editing. **Apply rules** saves the whole draft together. An edit to a project route takes one Undo step.
 
 In **Studio → MIDI monitor**, the Routing column shows where each input went, what changed and which rule dropped a message. Clock runs and controller sweeps fold together. Capture saves every raw message, even while the display is paused. The sidebar shows clock jitter and notes held for at least a second. Release an input note to stop its routed copies or release just one output note. Panic stops all notes.
 

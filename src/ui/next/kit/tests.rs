@@ -62,7 +62,16 @@ fn midi_matrix_cells_distinguish_enabled_disabled_and_empty_without_font_symbols
         let ctx = context();
         let mut center = egui::Pos2::ZERO;
         let output = frame(&ctx, RawInput::default(), |ui| {
-            let cell = route_button(ui, "cell", "Keys", "Lead", enabled);
+            let cell = route_button(
+                ui,
+                "cell",
+                "Keys",
+                "Lead",
+                RouteMark {
+                    enabled,
+                    ..Default::default()
+                },
+            );
             center = cell.rect.center();
             assert_eq!(cell.rect.size(), *size.get_or_insert(cell.rect.size()));
         });
@@ -88,7 +97,7 @@ fn midi_matrix_cells_distinguish_enabled_disabled_and_empty_without_font_symbols
         match enabled {
             Some(true) => {
                 assert!(mark.radius > tokens::HAIRLINE);
-                assert_eq!(mark.fill, tokens::METER_SAFE);
+                assert_eq!(mark.fill, tokens::TEXT);
             }
             Some(false) => {
                 assert!(mark.radius > tokens::HAIRLINE && mark.stroke.width > 0.0);

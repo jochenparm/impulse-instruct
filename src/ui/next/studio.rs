@@ -130,14 +130,14 @@ pub(super) fn show(ui: &mut Ui, workspace: &mut Workspace, view: &crate::conduct
                 Page::Monitor => unreachable!(),
                 Page::Routing => {
                     card(ui, |ui| {
+                        studio.routing.show(ui, view, handle);
+                    });
+                    card(ui, |ui| {
                         let group = egui::CollapsingHeader::new("Track MIDI output")
                             .show(ui, |ui| {
                                 studio.output.show(ui, &view.session.project, handle)
                             });
                         crate::ui::probe::identify(&group.header_response, "studio.track-output");
-                    });
-                    card(ui, |ui| {
-                        studio.routing.show(ui, view, handle);
                     });
                 }
                 Page::Devices => {

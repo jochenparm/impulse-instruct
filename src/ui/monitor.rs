@@ -44,7 +44,7 @@ const NAMES: [&str; 12] = [
     "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
 ];
 
-fn key_name(key: u8) -> String {
+pub(super) fn key_name(key: u8) -> String {
     format!(
         "{}{}",
         NAMES[usize::from(key % 12)],
