@@ -3017,8 +3017,36 @@ fn original_media_stays_out_of_git_and_follows_history_copies_and_exports() {
     let pcm = |i: usize| clips[i].audio.as_ref().unwrap().media.pcm().unwrap();
     assert!(Arc::ptr_eq(pcm(0), pcm(1)));
     assert_eq!(pcm(0).samples, [[0.5; 2], [-0.5; 2]]);
+    edit(
+        &conductor,
+        vec![
+            Command::RemoveClip { clip: ClipId(1) },
+            Command::RemoveClip { clip: ClipId(2) },
+        ],
+    );
     projects.close(WAIT).unwrap();
+
     let (conductor, projects) = start(&home);
-    assert_eq!(conductor.view().session.project.tracks[0].clips.len(), 2);
+    assert!(conductor.view().session.project.tracks[0].clips.is_empty());
+    conductor.undo().recv_timeout(WAIT).unwrap().unwrap();
+    let clips = &conductor.view().session.project.tracks[0].clips;
+    assert_eq!(clips.len(), 2);
+    let restored = &clips[0].audio.as_ref().unwrap().media;
+    assert_eq!(restored.pcm().unwrap().samples, [[0.5; 2], [-0.5; 2]]);
+    projects.close(WAIT).unwrap();
+
+    fs::remove_file(reopened.join(&path)).unwrap();
+    let (conductor, projects) = start(&home);
+    let view = conductor.view();
+    let missing = &view.session.project.tracks[0].clips[0]
+        .audio
+        .as_ref()
+        .unwrap()
+        .media;
+    assert_eq!(missing, &source);
+    assert!(missing.pcm().is_none());
+    let saved = fs::read(&archive).unwrap();
+    assert!(projects.export(&archive, true).is_err());
+    assert_eq!(fs::read(&archive).unwrap(), saved);
     projects.close(WAIT).unwrap();
 }

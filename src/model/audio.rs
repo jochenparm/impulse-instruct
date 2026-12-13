@@ -78,7 +78,9 @@ impl MediaRef {
     pub fn at_rate(&self, frame: u64, rate: u32) -> usize {
         let from = u128::from(self.sample_rate.max(1));
         let scaled = (u128::from(frame) * u128::from(rate) + from / 2) / from;
-        usize::try_from(scaled).unwrap_or(usize::MAX)
+        // Preserve the last frame of a nonempty file shorter than half an output frame.
+        let min = usize::from(frame > 0 && frame == self.frames);
+        usize::try_from(scaled).unwrap_or(usize::MAX).max(min)
     }
 }
 

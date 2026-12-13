@@ -543,7 +543,7 @@ fn track_automation_round_trips_separately_from_clip_automation() {
     assert!(read(&map).unwrap_err().contains("curve"));
 }
 
-pub(super) fn with_audio(audio: crate::model::AudioClip) -> Content {
+pub(crate) fn with_audio(audio: crate::model::AudioClip) -> Content {
     use crate::model::{Clip, ClipId, Track, TrackKind};
     use std::sync::Arc;
     let mut content = Content::default();
