@@ -47,7 +47,7 @@ pub struct Device {
     pub name: String,
     pub installed: bool,
     pub has_editor: bool,
-    /// The signal passes it by (an insert's own setting).
+    /// The device remains loaded while it is out of the signal path.
     pub bypass: bool,
     /// The modulators on its parameters, by parameter id.
     pub modulators: Vec<(u32, Modulator)>,
@@ -90,7 +90,11 @@ pub fn chain(project: &Project, strip: StripRef, registry: &Registry) -> Vec<Dev
     };
     let instrument = track.and_then(|t| {
         let instrument = t.instrument.as_ref()?;
-        Some(device(Place::Instrument(t.id), &instrument.plugin, false))
+        Some(device(
+            Place::Instrument(t.id),
+            &instrument.plugin,
+            instrument.bypass,
+        ))
     });
     let inserts = project.inserts(strip).unwrap_or_default();
     let split = inserts.partition_point(|i| i.midi_effect);
@@ -327,17 +331,22 @@ pub fn remove(project: &Project, registry: &Registry, device: &Device) -> Option
     Gesture::one(format!("Remove {name}"), cmd)
 }
 
-/// An insert passed by, or through again.  An instrument cannot be.
+/// Switch the device without disturbing its installed instance.
 pub fn bypass(registry: &Registry, device: &Device) -> Option<Gesture> {
-    let Place::Insert(insert) = device.place else {
-        return None;
-    };
     let name = plugin_name(registry, &device.plugin);
     let (label, bypass) = match device.bypass {
         false => (format!("Bypass {name}"), true),
         true => (format!("Use {name} again"), false),
     };
-    Gesture::one(label, Command::BypassInsert { insert, bypass })
+    let command = match device.place {
+        Place::Instrument(track) => Command::BypassInstrument {
+            track,
+            plugin: device.plugin.clone(),
+            bypass,
+        },
+        Place::Insert(insert) => Command::BypassInsert { insert, bypass },
+    };
+    Gesture::one(label, command)
 }
 
 /// A new modulation starts around the parameter's current audible value.

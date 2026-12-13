@@ -500,7 +500,7 @@ fn bypass_removal_and_modulators_are_one_step_each() {
     assert_eq!(pass.label, "Bypass KM Test Delay");
     let back = devices::bypass(&registry, plain).unwrap();
     assert_eq!(back.label, "Use KM Test Plain again");
-    assert_eq!(devices::bypass(&registry, instrument), None);
+    let silence = devices::bypass(&registry, instrument).unwrap();
     let bypassed = |gesture: Gesture| {
         let project = apply_tx(session.clone(), &gesture.transaction(), 0)
             .unwrap()
@@ -510,6 +510,7 @@ fn bypass_removal_and_modulators_are_one_step_each() {
         chain.iter().map(|d| d.bypass).collect::<Vec<_>>()
     };
     assert_eq!(bypassed(pass), [false, true, true]);
+    assert_eq!(bypassed(silence), [true, false, true]);
     assert_eq!(bypassed(back), [false, false, false]);
 
     let removed = devices::remove(project, &registry, instrument);

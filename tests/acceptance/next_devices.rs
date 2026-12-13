@@ -45,6 +45,69 @@ fn ci_next_track_settings() {
 }
 
 #[test]
+#[ignore = "the device power button and live plugin window on a private display"]
+fn ci_next_instrument_power() {
+    use crate::app::Signal;
+    use crate::step02::{add_track, load_instrument, open_editor, until_running};
+
+    let app = App::start(Opts {
+        private_midi: true,
+        ..Opts::default()
+    });
+    add_track(&app);
+    load_instrument(&app, "KM Test Sine");
+    open_editor(&app);
+    let title = "Track 1: KM Test Sine";
+    let editor = app.plugin_window(title);
+    app.until_painted(&editor, (0, 0), editor.size);
+    let pid = || {
+        app.get("/api/engine").1["strips"][0]["pid"]
+            .as_u64()
+            .unwrap()
+    };
+    let helper = pid();
+    let power = |value| {
+        app.until("instrument power in the project and on the card", 5., |a| {
+            let bypassed = project(a)["tracks"][0]["instrument"]["bypass"]
+                .as_bool()
+                .unwrap_or(false);
+            let tree = a.tree();
+            (bypassed == value
+                && tree.by_id("device.0.bypass")?.toggled == Some(value)
+                && (tree.by_id("device.0.status")?.name()? == "Bypassed") == value)
+                .then_some(())
+        });
+        assert_eq!(pid(), helper);
+        assert_eq!(app.plugin_window(title).id, editor.id);
+    };
+    app.click(&app.by_id("device.0.bypass"));
+    power(true);
+    app.shot("instrument-off");
+    assert_eq!(app.post("/api/undo", json!({})).0, 200);
+    power(false);
+    assert_eq!(app.post("/api/redo", json!({})).0, 200);
+    power(true);
+    submit(
+        &app,
+        json!([{"cmd":"set_param","track":0,"plugin":SINE,"id":1,"value":0.75}]),
+    );
+    app.raise(&editor);
+    app.until("the bypassed editor reflects the new gain", 5., |a| {
+        (a.pixel_of(&editor, (150, 32)) == a.pixel_of(&editor, (10, 32))
+            && a.pixel_of(&editor, (150, 32)) != a.pixel_of(&editor, (240, 32)))
+        .then_some(())
+    });
+    app.resize(800, 500);
+    app.shot("instrument-off-minimum");
+    app.stop(Signal::TERM);
+    app.restart();
+    until_running(&app, "KM Test Sine");
+    let instrument = &project(&app)["tracks"][0]["instrument"];
+    assert_eq!(instrument["bypass"], true);
+    assert_eq!(instrument["params"]["1"], 0.75);
+}
+
+#[test]
 #[ignore = "the device preset menu on a virtual display"]
 fn ci_next_device_presets() {
     let app = App::start(Opts {

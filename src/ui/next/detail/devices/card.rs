@@ -78,7 +78,10 @@ struct Target {
 impl Target {
     fn on(track: &Track, place: Place) -> Option<Self> {
         let (instance, bypass) = match place {
-            Place::Instrument(_) => (track.instrument.as_ref()?.instance(), false),
+            Place::Instrument(_) => {
+                let instrument = track.instrument.as_ref()?;
+                (instrument.instance(), instrument.bypass)
+            }
             Place::Insert(id) => {
                 let effect = track.inserts.iter().find(|i| i.id == id)?;
                 (effect.instance(), effect.bypass)
@@ -140,16 +143,16 @@ pub(super) fn header(
                 .on_hover_text("Drag to move this device");
             identify(&grip, &format!("{name}.grip"), &format!("Move {}", d.name));
             grip.dnd_set_drag_payload(insert);
-            let button = kit::icon_button(
-                ui,
-                &format!("{name}.bypass"),
-                "Bypass",
-                Icon::Power,
-                d.bypass,
-            );
-            if kit::clicked_on(&button, (chain.view.epoch(), target.clone())) {
-                target.submit(chain, devices::bypass(&chain.engine.registry, d));
-            }
+        }
+        let button = kit::icon_button(
+            ui,
+            &format!("{name}.bypass"),
+            "Bypass",
+            Icon::Power,
+            d.bypass,
+        );
+        if kit::clicked_on(&button, (chain.view.epoch(), target.clone())) {
+            target.submit(chain, devices::bypass(&chain.engine.registry, d));
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             options(ui, chain, d, name, (index, len), &target);
@@ -416,13 +419,16 @@ pub(super) fn add_tile(ui: &mut Ui, chain: &Chain<'_>, height: f32) -> Response 
 
 /// The delay the track's running plugins add, in frames.
 pub(super) fn latency(track: &crate::model::Track, slots: &[StripInfo]) -> u32 {
-    // A bypassed insert, or one not running, adds no delay to the chain.
+    let instrument = track.instrument.as_ref().is_some_and(|i| !i.bypass);
     slots
         .iter()
         .filter(|s| s.state == SlotState::Running)
         .filter(|s| match s.slot {
-            SlotKey::Instrument { track: t } => t == track.id,
-            SlotKey::Insert { insert } => track.inserts.iter().any(|i| i.id == insert && !i.bypass),
+            SlotKey::Instrument { track: t } => t == track.id && instrument,
+            SlotKey::Insert { insert } => track
+                .inserts
+                .iter()
+                .any(|i| i.id == insert && !i.bypass && (!i.midi_effect || instrument)),
         })
         .map(|s| s.latency)
         .sum()
@@ -783,6 +789,7 @@ mod tests {
     fn only_running_plugins_add_latency() {
         use crate::model::{Insert, InsertId, Role, Track, TrackId};
         let mut track = Track::new(TrackId(0), "Lead".into(), Role::Other);
+        track.instrument = Some(crate::model::Instrument::new("clap:sine".into()));
         track.inserts = [1, 2]
             .map(|id| Insert {
                 allocation: Default::default(),
@@ -829,6 +836,10 @@ mod tests {
             ),
         ];
         assert_eq!(latency(&track, &slots), 72);
+        track.instrument.as_mut().unwrap().bypass = true;
+        assert_eq!(latency(&track, &slots), 64);
+        track.inserts[0].midi_effect = true;
+        assert_eq!(latency(&track, &slots), 0);
     }
 
     #[test]
