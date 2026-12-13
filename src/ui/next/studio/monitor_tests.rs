@@ -144,3 +144,52 @@ fn duplicate_names_have_addresses_in_rows_filters_and_the_sidebar() {
     assert!(filtered.contains_key(&format!("monitor.event.{}", records[2].seq)));
     assert!(!filtered.contains_key(&format!("monitor.event.{}", records[3].seq)));
 }
+
+#[test]
+fn a_frozen_row_keeps_its_source_when_an_address_is_reused() {
+    let (handle, _ports, _worker) = conductor::spawn(Session::default(), Box::new(|_| true));
+    let connect = |ports| {
+        handle.shared().publish_routing(RouterStatus {
+            ports,
+            ..Default::default()
+        })
+    };
+    connect(vec![port(1, "Desk:Lead")]);
+    let log = &handle.shared().monitor;
+    log.push([tap(1, 25)]);
+    let screen = Screen::new(egui::vec2(1440., 920.));
+    let mut panel = MonitorPanel::default();
+    let mut draw = |events| {
+        screen.frame(events, |ui| {
+            let view = handle.view();
+            ui.horizontal(|ui| panel.actions(ui, &handle, view.epoch()));
+            panel.show(ui, &view, &handle);
+        })
+    };
+    draw(vec![]);
+    let before = draw(vec![]);
+    let first = &before["monitor.event.1"].label;
+    assert!(first.as_ref().unwrap().contains("Desk:Lead"));
+    let pause = before["monitor.pause"].rect.center();
+    draw(press(pause));
+    draw(release(pause));
+    connect(vec![]);
+    assert_eq!(&draw(vec![])["monitor.event.1"].label, first);
+    connect(vec![port(1, "Desk:Bass")]);
+    assert_eq!(&draw(vec![])["monitor.event.1"].label, first);
+    log.push([tap(1, 50)]);
+    let paused = draw(vec![]);
+    assert!(!paused.contains_key("monitor.event.2"));
+    let resume = paused["monitor.pause"].rect.center();
+    draw(press(resume));
+    draw(release(resume));
+    let after = draw(vec![]);
+    assert_eq!(&after["monitor.event.1"].label, first);
+    assert!(
+        after["monitor.event.2"]
+            .label
+            .as_ref()
+            .unwrap()
+            .contains("Desk:Bass")
+    );
+}

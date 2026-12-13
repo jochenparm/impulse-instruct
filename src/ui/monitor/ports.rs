@@ -6,7 +6,12 @@ use crate::library::Destination;
 use egui::{ComboBox, Label};
 
 impl MonitorPanel {
-    pub(super) fn port_names(&self, status: &RouterStatus, project: &Project) -> Ports {
+    pub(super) fn port_names(
+        &self,
+        status: &RouterStatus,
+        project: &Project,
+        new: &[Record],
+    ) -> Ports {
         let mut names = Ports::new();
         for p in &status.ports {
             let label = p.name.clone();
@@ -20,6 +25,8 @@ impl MonitorPanel {
         for (c, p) in self
             .shown
             .iter()
+            .map(|(record, _)| record)
+            .chain(new)
             .map(|r| (r.client, r.port))
             .chain(self.stats.iter().map(|s| (s.client, s.port)))
         {
@@ -48,7 +55,8 @@ impl MonitorPanel {
             .collect()
     }
 
-    pub(super) fn sidebar(&self, ui: &mut Ui, view: &View, handle: &Handle, names: &Ports) -> bool {
+    pub(super) fn sidebar(&self, ui: &mut Ui, view: &View, handle: &Handle) -> bool {
+        let names = &self.names;
         let now = handle.shared().monitor.now();
         style::inner_card().show(ui, |ui| {
             ui.set_min_width(ui.available_width());
@@ -81,6 +89,8 @@ impl MonitorPanel {
                             .shown
                             .iter()
                             .rev()
+                            .filter(|(_, port)| port == name)
+                            .map(|(record, _)| record)
                             .find(|r| (r.client, r.port) == id && r.dir == dir)
                             .is_some_and(|r| now.saturating_sub(r.at) < 500_000_000);
                         let ink = if active {

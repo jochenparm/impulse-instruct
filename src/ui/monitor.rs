@@ -29,7 +29,10 @@ const STATS_EVERY: Duration = Duration::from_millis(500);
 
 #[derive(Default)]
 pub struct MonitorPanel {
-    shown: VecDeque<Record>,
+    // The same ALSA address can be reused while a row is still on screen.
+    // Keep each displayed name with its message, even after resuming.
+    shown: VecDeque<(Record, String)>,
+    names: Ports,
     since: u64,
     paused: bool,
     filters: filters::Filters,
@@ -190,29 +193,30 @@ impl MonitorPanel {
         }
     }
 
-    fn refresh(&mut self, handle: &Handle) {
+    fn refresh(&mut self, handle: &Handle, project: &Project) {
         if self.paused {
             return;
         }
         let monitor = &handle.shared().monitor;
         let new = monitor.since(self.since, &Filter::default(), SHOWN);
-        if let Some(last) = new.last() {
-            self.since = last.seq;
-            self.shown.extend(new);
-            self.shown.drain(..self.shown.len().saturating_sub(SHOWN));
-        }
         if self.counted.is_none_or(|at| at.elapsed() >= STATS_EVERY) {
             self.stats = monitor.stats();
             self.counted = Some(Instant::now());
+        }
+        self.names = self.port_names(&handle.shared().routing(), project, &new);
+        if let Some(last) = new.last() {
+            self.since = last.seq;
+            self.shown.extend(new.into_iter().map(|record| {
+                let name = self.names[&(record.client, record.port)].clone();
+                (record, name)
+            }));
+            self.shown.drain(..self.shown.len().saturating_sub(SHOWN));
         }
     }
 
     /// Returns true when the user asks to learn a controller on Devices.
     pub(super) fn show(&mut self, ui: &mut Ui, view: &View, handle: &Handle) -> bool {
-        self.refresh(handle);
-        let status = handle.shared().routing();
-        let project = &view.session.project;
-        let names = self.port_names(&status, project);
+        self.refresh(handle, &view.session.project);
         let width = ui.available_width();
         let wide = width >= tokens::MONITOR_LOG_MIN + tokens::MONITOR_SIDEBAR + tokens::SPACE_MD;
         let mut learn = false;
@@ -227,8 +231,8 @@ impl MonitorPanel {
             shown.on_hover_text(label);
         }
         let log = |panel: &mut Self, ui: &mut Ui| {
-            panel.filters.show(ui, &names);
-            panel.log(ui, &names);
+            panel.filters.show(ui, &panel.names);
+            panel.log(ui);
         };
         if wide {
             ui.horizontal_top(|ui| {
@@ -246,7 +250,7 @@ impl MonitorPanel {
                     ScrollArea::vertical()
                         .id_salt("monitor.sidebar")
                         .show(ui, |ui| {
-                            learn = self.sidebar(ui, view, handle, &names);
+                            learn = self.sidebar(ui, view, handle);
                         });
                 });
             });
@@ -257,7 +261,7 @@ impl MonitorPanel {
                         .id_salt("monitor.details")
                         .max_height(ui.available_height() * 0.5)
                         .show(ui, |ui| {
-                            learn = self.sidebar(ui, view, handle, &names);
+                            learn = self.sidebar(ui, view, handle);
                         });
                 });
             probe::identify(&info.header_response, "monitor.details");
