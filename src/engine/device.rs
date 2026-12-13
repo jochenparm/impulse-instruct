@@ -1,7 +1,7 @@
 //! The sound card: the output stream the engine renders into, and the
 //! audio settings.
 //!
-//! The engine runs at the device's own sample rate.  Its callback thread is
+//! The engine runs at the selected rate or the device's own rate.  Its callback thread is
 //! pinned to one core, which the helpers' audio threads share (see
 //! docs/p0-probe-results.md), and asks for real-time priority on its first
 //! call.  With parallel chains (opt-in) each strip's helpers run on a core
@@ -54,11 +54,17 @@ pub struct AudioSettings {
     /// Frames per callback: 64, 128 or 256 are sensible; `None` = what
     /// suits the device ([`default_frames`]).
     pub frames: Option<u32>,
+    /// A rate offered by the preferred output. None follows the device default.
+    pub sample_rate: Option<u32>,
     /// The core for the engine and its helpers; `None` = chosen at start.
     pub audio_cpu: Option<u16>,
     /// Run the strips' plugin chains side by side on several cores, kept
     /// awake while the app runs.
     pub parallel_chains: bool,
+    /// Empty selects all eligible cores. Keep only available cores at startup.
+    pub chain_cores: Vec<u16>,
+    #[serde(flatten)]
+    pub other: serde_json::Map<String, serde_json::Value>,
 }
 
 /// The root command that lets the app keep cores awake, for a machine
@@ -127,7 +133,11 @@ pub fn chain_cores(audio: Option<u16>) -> Vec<u16> {
 /// Where the chains run when parallel chains are `wanted`, and the file
 /// that keeps the cores awake meanwhile: on one core (the engine's), with
 /// why, when the cores cannot be kept awake or there is only one.
-pub fn parallel_chains(wanted: bool, audio: Option<u16>) -> (Chains, Option<File>) {
+pub fn parallel_chains(
+    wanted: bool,
+    audio: Option<u16>,
+    selected: &[u16],
+) -> (Chains, Option<File>) {
     if !wanted {
         return (Chains::default(), None);
     }
@@ -135,7 +145,11 @@ pub fn parallel_chains(wanted: bool, audio: Option<u16>) -> (Chains, Option<File
         Ok(file) => (Ok(()), Some(file)),
         Err(why) => (Err(why), None),
     };
-    let chains = chains_for(wanted, awake, chain_cores(audio));
+    let mut cores = chain_cores(audio);
+    if !selected.is_empty() {
+        cores.retain(|c| selected.contains(c));
+    }
+    let chains = chains_for(wanted, awake, cores);
     match &chains.refused {
         Some(why) => log::warn!("audio: parallel chains are off: {why}"),
         None => log::info!(
@@ -158,7 +172,7 @@ pub fn chains_for(wanted: bool, awake: Result<(), String>, cores: Vec<u16>) -> C
     match awake {
         _ if !wanted => Chains::default(),
         Err(why) => refused(why),
-        Ok(()) if cores.len() < 2 => refused("this machine offers one core for them".into()),
+        Ok(()) if cores.len() < 2 => refused("fewer than two selected cores are available".into()),
         Ok(()) => Chains {
             cores,
             refused: None,
@@ -176,16 +190,21 @@ pub struct Chains {
     pub refused: Option<String>,
 }
 
-/// The settings in `data_dir`; defaults when the file is missing.
-pub fn load_settings(data_dir: &Path) -> AudioSettings {
+fn read_settings(data_dir: &Path) -> Result<AudioSettings, String> {
     let path = data_dir.join(SETTINGS_FILE);
     match std::fs::read(&path) {
-        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|e| {
-            log::warn!("audio: ignoring {}: {e}", path.display());
-            AudioSettings::default()
-        }),
-        Err(_) => AudioSettings::default(),
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(AudioSettings::default()),
+        Err(e) => Err(format!("{}: {e}", path.display())),
     }
+}
+
+/// The settings in `data_dir`; defaults when the file is missing.
+pub fn load_settings(data_dir: &Path) -> AudioSettings {
+    read_settings(data_dir).unwrap_or_else(|e| {
+        log::warn!("audio: ignoring {e}");
+        AudioSettings::default()
+    })
 }
 
 /// CPU numbers in the kernel's list format, e.g. `0-3,8,10-11`.
@@ -294,6 +313,36 @@ pub fn input_devices() -> Vec<DeviceInfo> {
     }
 }
 
+/// Choices for the output shown in Studio. Keep the driver's preferred rate
+/// even for cards with a non-standard clock.
+pub(crate) struct Rates {
+    pub device: DeviceInfo,
+    pub default: u32,
+    pub choices: Vec<u32>,
+}
+
+pub(crate) fn rates(wanted: Option<&str>) -> Result<Rates, String> {
+    let device = find_device(wanted)?;
+    let own = probe(&device, |d| d.default_output_config())?;
+    let offered = output_configs(&device)?;
+    let default = own.sample_rate();
+    let mut choices = vec![44_100, 48_000, 88_200, 96_000, 176_400, 192_000, default];
+    choices.sort_unstable();
+    choices.dedup();
+    choices.retain(|&hz| offered_at(&offered, hz, own.channels()).is_some());
+    Ok(Rates {
+        device: device_info(&device),
+        default,
+        choices,
+    })
+}
+
+fn output_configs(device: &cpal::Device) -> Result<Vec<SupportedStreamConfigRange>, String> {
+    probe(device, |d| {
+        d.supported_output_configs().map(Iterator::collect)
+    })
+}
+
 /// What the engine needs to know before it can be built.
 pub struct Prepared {
     device: cpal::Device,
@@ -382,9 +431,20 @@ fn buffer_size(name: &str, offered: &SupportedBufferSize, frames: u32) -> Buffer
 }
 
 /// Find the output device (`wanted`, or the default) and settle its
-/// format: 32-bit float at the device's own rate, `frames` per callback (or
+/// format: 32-bit float at the chosen or default rate, `frames` per callback (or
 /// what suits the device, [`default_frames`]) if the device allows it.
-pub fn prepare(wanted: Option<&str>, frames: Option<u32>) -> Result<Prepared, String> {
+pub fn prepare(
+    wanted: Option<&str>,
+    frames: Option<u32>,
+    rate: Option<u32>,
+) -> Result<Prepared, String> {
+    if let Some(rate) = rate {
+        match prepare_at(wanted, frames, rate) {
+            Ok(prepared) => return Ok(prepared),
+            Err(Unready::Failed(why)) => return Err(why),
+            Err(Unready::Rate(why)) => log::warn!("audio: {why}, using device default"),
+        }
+    }
     let device = find_device(wanted)?;
     let info = device_info(&device);
     let frames = frames.unwrap_or_else(|| default_frames(&info));
@@ -441,10 +501,7 @@ fn prepare_at(wanted: Option<&str>, frames: Option<u32>, rate: u32) -> Result<Pr
     let device = find_device(wanted).map_err(Unready::Failed)?;
     let info = device_info(&device);
     let own = probe(&device, |d| d.default_output_config()).map_err(Unready::Failed)?;
-    let offered: Vec<SupportedStreamConfigRange> = probe(&device, |d| {
-        d.supported_output_configs().map(Iterator::collect)
-    })
-    .map_err(Unready::Failed)?;
+    let offered = output_configs(&device).map_err(Unready::Failed)?;
     let Some((channels, buffers)) = offered_at(&offered, rate, own.channels()) else {
         return Err(Unready::Rate(format!(
             "{} does not play at {rate} Hz, the rate the plugins run at",
@@ -719,10 +776,23 @@ impl Audio {
     fn keep_device(
         &self,
         dir: &Path,
-        wanted: Option<&str>,
-        frames: Option<u32>,
+        saved: &AudioSettings,
+        settings: &AudioSettings,
     ) -> Result<(), String> {
-        save_device(dir, wanted, frames)?;
+        let path = dir.join(SETTINGS_FILE);
+        let bytes = serde_json::to_vec_pretty(settings).map_err(|e| e.to_string())?;
+        // A probe may take seconds. Serialize the final check and atomic replacement
+        // across windows on the directory, whose inode survives renaming the file.
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        let directory = File::open(dir).map_err(|e| e.to_string())?;
+        directory
+            .try_lock()
+            .map_err(|e| format!("Could not lock audio settings: {e}"))?;
+        if read_settings(dir)? != *saved {
+            return Err("Audio settings changed while the output was being prepared. Check them and apply again.".into());
+        }
+        crate::paths::write_file(&path, &bytes, true)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
         self.0.settings_revision.fetch_add(1, Ordering::Release);
         Ok(())
     }
@@ -741,7 +811,13 @@ impl Audio {
         frames: Option<u32>,
         data_dir: &Path,
     ) -> Result<Switched, String> {
-        self.switch_with(data_dir, || (wanted.map(str::to_owned), frames))
+        self.switch_with(data_dir, |settings| {
+            if settings.audio_device.as_deref() != wanted {
+                settings.sample_rate = None;
+            }
+            settings.audio_device = wanted.map(str::to_owned);
+            settings.frames = frames;
+        })
     }
 
     /// Resolve a preference change while holding the same lock as the stream swap and save.
@@ -749,24 +825,47 @@ impl Audio {
     pub(crate) fn switch_with(
         &self,
         data_dir: &Path,
-        choose: impl FnOnce() -> (Option<String>, Option<u32>),
+        choose: impl FnOnce(&mut AudioSettings),
     ) -> Result<Switched, String> {
         let mut output = self.0.output.lock().unwrap_or_else(PoisonError::into_inner);
-        let (device, frames) = choose();
-        let wanted = device.as_deref();
+        let saved = read_settings(data_dir)?;
+        let mut settings = saved.clone();
+        choose(&mut settings);
+        let wanted = settings.audio_device.as_deref();
+        let frames = settings.frames;
         if let Some(frames) = frames.filter(|f| !FRAMES.contains(f)) {
             let (min, max) = (FRAMES.start(), FRAMES.end());
             return Err(format!("frames must be {min} to {max}, not {frames}"));
         }
         let Some(old) = output.as_mut() else {
-            self.keep_device(data_dir, wanted, frames)?;
+            self.keep_device(data_dir, &saved, &settings)?;
             let why = "no audio device plays now".into();
             return Ok(Switched::NextStart { why });
         };
-        let prepared = match prepare_at(wanted, frames, old.info.sample_rate) {
+        let rate = settings.sample_rate.unwrap_or(old.info.sample_rate);
+        let chains_changed = settings.parallel_chains != saved.parallel_chains
+            || settings.chain_cores != saved.chain_cores;
+        if chains_changed
+            && settings.audio_device == saved.audio_device
+            && frames == saved.frames
+            && settings.sample_rate == saved.sample_rate
+        {
+            self.keep_device(data_dir, &saved, &settings)?;
+            return Ok(Switched::NextStart {
+                why: "The plugin chains are assigned at startup".into(),
+            });
+        }
+        let prepared = match prepare_at(wanted, frames, rate) {
+            Ok(_) if rate != old.info.sample_rate => {
+                self.keep_device(data_dir, &saved, &settings)?;
+                return Ok(Switched::NextStart {
+                    why: "The plugin sample rate is set at startup".into(),
+                });
+            }
+            Err(Unready::Rate(why)) if settings.sample_rate.is_some() => return Err(why),
             Ok(prepared) => prepared,
             Err(Unready::Rate(why)) => {
-                self.keep_device(data_dir, wanted, frames)?;
+                self.keep_device(data_dir, &saved, &settings)?;
                 return Ok(Switched::NextStart { why });
             }
             Err(Unready::Failed(why)) => return Err(why),
@@ -779,7 +878,7 @@ impl Audio {
             // A sound card opened directly cannot be opened twice: in
             // another size it plays from the next start.
             Err(why) if same => {
-                self.keep_device(data_dir, wanted, frames)?;
+                self.keep_device(data_dir, &saved, &settings)?;
                 let why = format!("{why}; it is open now, so the change applies at the next start");
                 return Ok(Switched::NextStart { why });
             }
@@ -792,6 +891,8 @@ impl Audio {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
+        // The new callback is ready. A failed preference write can still leave the old stream playing.
+        self.keep_device(data_dir, &saved, &settings)?;
         old.slot.hand_to(turn);
         drop(std::mem::replace(&mut old.stream, stream));
         old.turn = turn;
@@ -802,38 +903,8 @@ impl Audio {
         let info = old.info.clone();
         *self.0.info.write().unwrap_or_else(PoisonError::into_inner) = Some(info.clone());
         log_playing(&info);
-        if let Err(why) = self.keep_device(data_dir, wanted, frames) {
-            log::warn!("audio: {why}");
-        }
         Ok(Switched::Now { audio: info })
     }
-}
-
-/// Keep `device` and `frames` as the output for the next start in the
-/// settings in `data_dir`, and the rest of the file as it is.  A file that
-/// is not settings is left alone.
-pub fn save_device(
-    data_dir: &Path,
-    device: Option<&str>,
-    frames: Option<u32>,
-) -> Result<(), String> {
-    let path = data_dir.join(SETTINGS_FILE);
-    let unreadable =
-        |why: String| format!("{}: {why}; the audio device was not kept", path.display());
-    let mut settings = match std::fs::read(&path) {
-        Ok(bytes) => match serde_json::from_slice(&bytes) {
-            Ok(serde_json::Value::Object(settings)) => settings,
-            Ok(_) => return Err(unreadable("not settings".into())),
-            Err(e) => return Err(unreadable(e.to_string())),
-        },
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::Map::new(),
-        Err(e) => return Err(unreadable(e.to_string())),
-    };
-    settings.insert("audio_device".into(), device.into());
-    settings.insert("frames".into(), frames.into());
-    let bytes = serde_json::to_vec_pretty(&settings).map_err(|e| e.to_string())?;
-    std::fs::create_dir_all(data_dir).map_err(|e| unreadable(e.to_string()))?;
-    crate::paths::write_file(&path, &bytes, true).map_err(|e| unreadable(e.to_string()))
 }
 
 /// One log line per burst of the same stream error: the first at once, and

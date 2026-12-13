@@ -4,7 +4,7 @@ use egui::{Context, RichText};
 use egui_material_icons::icons::{
     ICON_ADD, ICON_ARROW_SELECTOR_TOOL, ICON_CABLE, ICON_CLOSE, ICON_DELETE, ICON_DEVICE_HUB,
     ICON_DOWNLOAD, ICON_EDIT, ICON_EQUALIZER, ICON_LIST, ICON_MONETIZATION_ON, ICON_NORTH_EAST,
-    ICON_PAUSE, ICON_REPORT, ICON_SCIENCE, ICON_SOUTH_EAST, ICON_SPEAKER,
+    ICON_PAUSE, ICON_REFRESH, ICON_REPORT, ICON_SCIENCE, ICON_SOUTH_EAST, ICON_SPEAKER,
 };
 use egui_material_icons::icons::{
     ICON_BOTTOM_PANEL_OPEN, ICON_CALL_SPLIT, ICON_CHAT, ICON_CHECK, ICON_CHEVRON_RIGHT,
@@ -77,6 +77,7 @@ pub enum Icon {
     Pause,
     Capture,
     Clear,
+    Refresh,
     Panic,
     MidiIn,
     MidiOut,
@@ -141,6 +142,7 @@ impl Icon {
             Self::Pause => ICON_PAUSE,
             Self::Capture => ICON_DOWNLOAD,
             Self::Clear => ICON_DELETE,
+            Self::Refresh => ICON_REFRESH,
             Self::Panic => ICON_REPORT,
             Self::MidiIn => ICON_SOUTH_EAST,
             Self::MidiOut => ICON_NORTH_EAST,

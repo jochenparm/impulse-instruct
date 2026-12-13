@@ -192,6 +192,9 @@ impl eframe::App for Shell {
 
     fn ui(&mut self, root: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let view = self.workspace.handle.view();
+        if let Some(stats) = &self.workspace.engine.stats {
+            self.workspace.studio.sample_load(stats.line().load);
+        }
         let changed = self.epoch != view.epoch();
         if changed {
             self.epoch = view.epoch();

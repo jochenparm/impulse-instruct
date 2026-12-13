@@ -1066,7 +1066,7 @@ fn a_device_takes_the_engine_over_only_at_its_rate_its_own_channels_first() {
 
 #[test]
 fn keeping_an_audio_device_leaves_the_other_settings_and_a_foreign_file_alone() {
-    use crate::engine::device::{AudioSettings, load_settings, save_device};
+    use crate::engine::device::{Audio, AudioSettings, load_settings};
     let dir = std::env::temp_dir().join(format!("km-settings-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -1076,17 +1076,21 @@ fn keeping_an_audio_device_leaves_the_other_settings_and_a_foreign_file_alone() 
         r#"{"audio_cpu": 3, "parallel_chains": true, "frames": 128}"#,
     )
     .unwrap();
-    save_device(&dir, Some("alsa:hw:CARD=USB,DEV=0"), None).unwrap();
+    let audio = Audio::default();
+    audio
+        .switch(Some("alsa:hw:CARD=USB,DEV=0"), None, &dir)
+        .unwrap();
     let kept = AudioSettings {
         audio_device: Some("alsa:hw:CARD=USB,DEV=0".into()),
         frames: None,
         audio_cpu: Some(3),
         parallel_chains: true,
+        ..Default::default()
     };
     assert_eq!(load_settings(&dir), kept);
 
     std::fs::write(&file, "[1, 2]").unwrap();
-    assert!(save_device(&dir, None, Some(256)).is_err());
+    assert!(audio.switch(None, Some(256), &dir).is_err());
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "[1, 2]");
     std::fs::remove_dir_all(dir).unwrap();
 }

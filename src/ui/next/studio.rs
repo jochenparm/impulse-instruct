@@ -33,6 +33,10 @@ pub(super) struct Studio {
 }
 
 impl Studio {
+    pub(super) fn sample_load(&mut self, load: f32) {
+        self.audio.history.sample(std::time::Instant::now(), load);
+    }
+
     pub(super) fn open_audio(&mut self) {
         self.page = Page::Audio;
     }
@@ -153,6 +157,7 @@ pub(super) fn show(ui: &mut Ui, workspace: &mut Workspace, view: &crate::conduct
                     });
                     pair(
                         ui,
+                        tokens::DEVICE_CARD_WIDTH,
                         |ui| studio.learn.show(ui, handle, view),
                         |ui| studio.devices.clock(ui, handle),
                     );
@@ -180,8 +185,8 @@ fn card(ui: &mut Ui, contents: impl FnOnce(&mut Ui)) {
 }
 
 /// Keep related settings side by side while the center can fit two device cards.
-fn pair(ui: &mut Ui, first: impl FnOnce(&mut Ui), second: impl FnOnce(&mut Ui)) {
-    if ui.available_width() >= 2.0 * tokens::DEVICE_CARD_WIDTH + tokens::PANEL_GAP {
+fn pair(ui: &mut Ui, width: f32, first: impl FnOnce(&mut Ui), second: impl FnOnce(&mut Ui)) {
+    if ui.available_width() >= 2.0 * width + tokens::PANEL_GAP {
         ui.columns(2, |cols| {
             card(&mut cols[0], first);
             card(&mut cols[1], second);

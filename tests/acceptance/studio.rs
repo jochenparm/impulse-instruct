@@ -782,13 +782,20 @@ fn ci_next_studio_routes_and_devices() {
     // Select the very same private PulseAudio output the harness opened.
     let device = engine["audio"]["device"]["id"].as_str().unwrap();
     let output = format!("studio.audio.output.{device}");
+    click("studio.audio.output");
+    assert_eq!(app.by_id("studio.audio.output.default").toggled, Some(true));
+    assert_eq!(app.by_id(&output).toggled, Some(false));
     click(&output);
-    app.until("named output selected instead of the default", 5.0, |app| {
-        let tree = app.tree();
-        (tree.by_id(&output)?.toggled == Some(true)
-            && tree.by_id("studio.audio.output.default")?.toggled == Some(false))
-        .then_some(())
-    });
+    app.until(
+        "named output selected instead of the default",
+        10.0,
+        |app| {
+            let tree = app.tree();
+            let choice = tree.by_id("studio.audio.output")?;
+            (!choice.disabled && choice.name()? == engine["audio"]["device"]["name"].as_str()?)
+                .then_some(())
+        },
+    );
     click("studio.audio.apply");
     app.until("selected private audio output saved", 10.0, |app| {
         let bytes = std::fs::read(app.dir.join("data/settings.json")).ok()?;
@@ -813,9 +820,15 @@ fn ci_next_studio_routes_and_devices() {
         |app| {
             let tree = app.tree();
             (tree.by_id("studio.audio.auto-frames")?.toggled == Some(false)
-                && tree.by_id("studio.audio.frames")?.value.as_deref() == Some("256"))
-            .then_some(())
+                && tree.by_id("studio.audio.frames")?.name()? == "256 frames")
+                .then_some(())
         },
+    );
+    click("studio.audio.output");
+    assert_eq!(app.by_id(&output).toggled, Some(true));
+    assert_eq!(
+        app.by_id("studio.audio.output.default").toggled,
+        Some(false)
     );
     click("studio.audio.output.default");
     app.until(
@@ -823,10 +836,10 @@ fn ci_next_studio_routes_and_devices() {
         5.0,
         |app| {
             let t = app.tree();
-            (t.by_id("studio.audio.output.default")?.toggled == Some(true)
-                && t.by_id(&output)?.toggled == Some(false)
-                && t.by_id("studio.audio.frames")?.value.as_deref() == Some("256"))
-            .then_some(())
+            (!t.by_id("studio.audio.output")?.disabled
+                && t.by_id("studio.audio.output")?.name()? == "System default"
+                && t.by_id("studio.audio.frames")?.name()? == "256 frames")
+                .then_some(())
         },
     );
     click("studio.audio.apply");
@@ -840,15 +853,20 @@ fn ci_next_studio_routes_and_devices() {
             (settings.get("audio_device")?.is_null()
                 && settings["frames"] == 256
                 && !t.by_id("studio.audio.apply")?.disabled
-                && t.by_id("studio.audio.output.default")?.toggled == Some(true)
+                && t.by_id("studio.audio.output")?.name()? == "System default"
                 && t.by_id("studio.audio.playing")?
                     .name()?
                     .contains("256 frames"))
             .then_some(())
         },
     );
+    app.by_id("studio.audio.load");
+    app.by_id("studio.audio.parallel");
+    app.by_id("studio.audio.rescan");
+    app.by_id(&format!("studio.audio.rate.{rate}"));
     app.shot("studio-audio");
     app.resize(800, 500);
+    app.shot("studio-audio-minimum");
     click("studio.monitor");
     let pause = app.until("monitor controls fit the minimum window", 5., |a| {
         let t = a.tree();
@@ -1007,4 +1025,79 @@ fn local_next_studio_learns_one_controller() {
         "a second control changed the binding"
     );
     app.shot("studio-controller-learn");
+}
+
+#[test]
+#[ignore = "the Studio audio settings on a private PulseAudio server"]
+fn ci_next_studio_audio_preferences() {
+    let app = App::start(Opts {
+        private_midi: true,
+        ..Opts::default()
+    });
+    let click = |id: &str| app.click(&app.by_id(id));
+    click("engine.status");
+    let running = app.get("/api/engine").1["audio"]["sample_rate"]
+        .as_u64()
+        .unwrap();
+    let rate = if running == 44_100 { 48_000 } else { 44_100 };
+    let rate_id = format!("studio.audio.rate.{rate}");
+    app.until("a supported alternative sample rate", 10., |a| {
+        (!a.tree().by_id(&rate_id)?.disabled).then_some(())
+    });
+    click(&rate_id);
+    click("studio.audio.parallel");
+    app.until("the sample rate and parallel choices", 5., |a| {
+        let t = a.tree();
+        (t.by_id(&rate_id)?.toggled == Some(true)
+            && t.by_id("studio.audio.parallel")?.toggled == Some(true))
+        .then_some(())
+    });
+    click("studio.audio.apply");
+    app.until("save rate and chains for restart", 10., |a| {
+        let bytes = std::fs::read(a.dir.join("data/settings.json")).ok()?;
+        let settings: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+        (settings["sample_rate"] == rate
+            && settings["parallel_chains"] == true
+            && a.tree()
+                .by_id("studio.audio.message")?
+                .name()?
+                .contains("next start"))
+        .then_some(())
+    });
+    assert_eq!(app.get("/api/engine").1["audio"]["sample_rate"], running);
+    let extra = app.dir.join("extra");
+    std::fs::create_dir(&extra).unwrap();
+    std::fs::write(extra.join("broken.clap"), "invalid plugin").unwrap();
+    click("studio.audio.add-folder");
+    click("studio.audio.folder");
+    app.type_text(extra.to_str().unwrap());
+    click("studio.audio.save-folder");
+    let remove = format!("studio.audio.forget.{}", extra.display());
+    app.until("the new plugin folder is listed", 5., |a| {
+        (!a.tree().by_id(&remove)?.disabled).then_some(())
+    });
+    click("studio.audio.rescan");
+    app.until("the invalid plugin is listed as blocked", 10., |a| {
+        let t = a.tree();
+        (t.by_id("studio.audio.blocked")?.name()? == "1 blocked" && !t.by_id(&remove)?.disabled)
+            .then_some(())
+    });
+    app.shot("studio-audio-preferences");
+    click(&remove);
+    app.until("removed just the extra scan folder", 5., |a| {
+        let t = a.tree();
+        (t.by_id(&remove).is_none() && !t.by_id("studio.audio.rescan")?.disabled).then_some(())
+    });
+    app.restart();
+    assert_eq!(app.get("/api/engine").1["audio"]["sample_rate"], rate);
+    click("engine.status");
+    app.until("the new rate is active", 10., |a| {
+        let t = a.tree();
+        (t.by_id(&rate_id)?.toggled == Some(true)
+            && t.by_id("studio.audio.parallel")?.toggled == Some(true)
+            && t.by_id("studio.audio.playing")?
+                .name()?
+                .contains(&format!("{rate} Hz")))
+        .then_some(())
+    });
 }
