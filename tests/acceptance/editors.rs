@@ -291,6 +291,13 @@ fn ci_piano_roll_key_and_chords() {
     assert_eq!(notes(&app), before_chord);
 
     app.resize(800, 500);
+    let length = app.by_id(&id("length")).bounds.unwrap();
+    let edge = app.by_id("panel.detail.resize").bounds.unwrap()[2];
+    assert!(
+        length[2] <= edge,
+        "the loop length must fit beside the name"
+    );
+    app.shot("clip-roll-minimum");
     app.click(&app.by_id(&id("pitch.tools")));
     app.by_id(&id("pitch.done"));
     let undo = app.by_id("history.undo");

@@ -9,6 +9,42 @@ const DELAY: &str = "clap:kapellmeister.test.delay";
 const PLAIN: &str = "clap:kapellmeister.test.plain";
 
 #[test]
+#[ignore = "the track settings dialog on a virtual display"]
+fn ci_next_track_settings() {
+    let app = App::start(Opts {
+        private_midi: true,
+        ..Opts::default()
+    });
+    let add = |name| submit(&app, json!([{"cmd":"add_track","name":name}]));
+    let click = |id| app.click(&app.by_id(id));
+    add("Reed");
+    click("track.0.select");
+    click("track.0.settings");
+    click("track.0.rename");
+    app.key("ctrl+a");
+    app.type_text("Brass");
+    click("track.0.apply");
+    app.until("the track name changes", 5., |a| {
+        (project(a)["tracks"][0]["name"] == "Brass" && a.tree().by_id("track.0.rename").is_none())
+            .then_some(())
+    });
+    click("track.0.settings");
+    click("track.0.rename");
+    app.key("ctrl+a");
+    app.type_text("Horn");
+    for _ in 0..2 {
+        assert_eq!(app.post("/api/undo", json!({})).0, 200);
+    }
+    add("Brass");
+    click("track.0.select");
+    app.by_id("track.0.settings");
+    assert!(
+        app.tree().by_id("track.0.apply").is_none(),
+        "a draft belongs only to the original track"
+    );
+}
+
+#[test]
 #[ignore = "the device preset menu on a virtual display"]
 fn ci_next_device_presets() {
     let app = App::start(Opts {
@@ -768,13 +804,21 @@ fn ci_next_device_chain() {
         );
         for label in [count, clip] {
             assert!(
-                label[2] <= button[0] || label[3] <= button[1],
+                label[2] <= button[0]
+                    || button[2] <= label[0]
+                    || label[3] <= button[1]
+                    || button[3] <= label[1],
                 "{id} covers the clip tab or track details"
             );
         }
     }
 
     app.resize(800, 500);
+    let compact = app.tree();
+    let count = compact.find(summary).unwrap().bounds.unwrap();
+    let action = compact.by_id("modulator.midi").unwrap().bounds.unwrap();
+    assert!(count[2] <= action[0] && count[1] < action[3] && action[1] < count[3]);
+    app.shot("device-chain-minimum");
     let width = 800.0 / app.tree().pixels_per_point;
     app.drag(&app.by_id("panel.browser.resize"), width, 0.0);
     app.expand_rail("band");

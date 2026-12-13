@@ -405,6 +405,9 @@ pub(super) fn show(
             })
             .show(ui, |ui| {
                 toolbar(ui, "clip.header", |ui| {
+                    if compact_pitch {
+                        ui.spacing_mut().item_spacing.x = tokens::SPACE_XS;
+                    }
                     if compact_pitch && editors.mode == Mode::Roll {
                         editors.roll.tools.launcher(ui, &ctx);
                     }
@@ -413,8 +416,12 @@ pub(super) fn show(
                         editors.roll.tool_buttons(ui, &ctx);
                     }
                     editors.header.name(ui, &ctx);
-                    super::note(ui, &track.name);
                     editors.header.length(ui, &ctx);
+                    let owner = track.owner.as_ref().map_or_else(
+                        || track.name.clone(),
+                        |player| format!("{} · {player}", track.name),
+                    );
+                    super::note(ui, owner);
                     for (mode, label, suffix) in [
                         (Mode::Roll, "Piano roll", "roll"),
                         (Mode::Steps, "Steps", "steps"),
