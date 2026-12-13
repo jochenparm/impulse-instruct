@@ -361,6 +361,45 @@ fn a_refused_transaction_changes_nothing_and_says_why() {
 }
 
 #[test]
+fn input_choices_follow_track_identity_across_undo_but_not_number_reuse() {
+    use crate::model::RecordInput;
+    let (handle, _ports) = started();
+    let track = TrackId(0);
+    let submit = |cmds| {
+        handle
+            .submit(tx(Author::User, At::Now, cmds))
+            .recv_timeout(WAIT)
+            .unwrap()
+            .unwrap()
+    };
+    submit(vec![
+        Command::SetRecordInput {
+            track,
+            input: RecordInput::Routed,
+        },
+        Command::ArmTrack { track, armed: true },
+    ]);
+    assert_eq!(handle.view().history.len(), 1);
+    submit(vec![Command::SetTempo { bpm: 96.0 }]);
+    assert!(handle.undo().recv_timeout(WAIT).unwrap().is_some());
+    let armed = handle.view();
+    assert!(armed.session.perf.armed(track));
+    assert_eq!(armed.session.perf.arming.input(track), &RecordInput::Routed);
+    assert!(handle.undo().recv_timeout(WAIT).unwrap().is_some());
+    submit(vec![Command::AddTrack {
+        name: "Replacement".into(),
+        role: None,
+    }]);
+    let replacement = handle.view();
+    assert_eq!(replacement.session.project.tracks[0].id, track);
+    assert!(!replacement.session.perf.has_armed());
+    assert_eq!(
+        replacement.session.perf.arming.input(track),
+        &RecordInput::Free
+    );
+}
+
+#[test]
 fn arming_does_not_consume_undo_or_follow_a_reused_track_number() {
     let (handle, _ports) = started();
     let submit = |cmd| {

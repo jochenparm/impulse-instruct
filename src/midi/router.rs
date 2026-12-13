@@ -11,7 +11,7 @@ use serde::Serialize;
 use super::rules::{self, Held, HeldControl};
 use super::seq::Addr;
 use crate::model::routing::{Endpoint, Msg, Route, RouteId, Rule};
-use crate::model::{ParamTarget, Project, TrackId};
+use crate::model::{Arming, ParamTarget, Project, RecordInput, TrackId};
 
 /// The sequencer client name of `rtpmidid`: its ports are network sessions.
 pub const RTPMIDID: &str = "rtpmidid";
@@ -92,7 +92,7 @@ pub(super) fn find_port<'a>(
 pub enum Key {
     Studio(RouteId),
     Project(RouteId),
-    Armed(End),
+    Armed(End, TrackId),
 }
 
 /// One end of a running route: another program's port, one of ours, or a
@@ -237,6 +237,7 @@ pub struct RouterStatus {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Table {
     live: BTreeMap<Key, Live>,
+    record_routes: BTreeSet<(bool, RouteId)>,
     pub routes: Vec<RouteState>,
     /// The virtual ports every route (on or off) names.
     pub virtuals: BTreeSet<String>,
@@ -252,6 +253,17 @@ impl Table {
         ports: &[PortInfo],
         tracks: &[TrackId],
         armed: Option<TrackId>,
+    ) -> Table {
+        Self::compile_inputs(studio, project, ports, tracks, armed, &Arming::default())
+    }
+
+    pub(crate) fn compile_inputs(
+        studio: &[Route],
+        project: &[Route],
+        ports: &[PortInfo],
+        tracks: &[TrackId],
+        single: Option<TrackId>,
+        arming: &Arming,
     ) -> Table {
         let mut table = Table::default();
         let mut claimed = BTreeSet::new();
@@ -283,8 +295,7 @@ impl Table {
                 .map(|(_, endpoint)| endpoint.clone())
                 .collect();
             let in_studio = matches!(key, Key::Studio(_));
-            if armed.is_some()
-                && route.enabled
+            if route.enabled
                 && let Some(source) = &from
             {
                 claimed.insert(source.clone());
@@ -314,15 +325,32 @@ impl Table {
                 missing,
             });
         }
-        if let Some(track) = armed.filter(|id| tracks.contains(id)) {
-            let inputs = ports
-                .iter()
-                .filter(|p| p.input)
-                .map(|p| End::Port(p.addr()));
-            let virtuals = table.virtuals.iter().cloned().map(End::Virtual);
-            for from in inputs.chain(virtuals).filter(|end| !claimed.contains(end)) {
+        for track in single.into_iter().chain(arming.tracks.iter().copied()) {
+            if !tracks.contains(&track) {
+                continue;
+            }
+            let input = arming.input(track);
+            let port = match input {
+                RecordInput::Port { name } => {
+                    find(ports.iter().filter(|p| p.input), name).map(End::Port)
+                }
+                _ => None,
+            };
+            let mut routed = false;
+            for route in table.live.values().map(|l| &l.path) {
+                if route.to == End::Track(track)
+                    && let Some(key) = route.route
+                    && (single == Some(track)
+                        || *input == RecordInput::Routed
+                        || Some(&route.from) == port.as_ref())
+                {
+                    table.record_routes.insert(key);
+                    routed = true;
+                }
+            }
+            let mut play = |from: End| {
                 table.live.insert(
-                    Key::Armed(from.clone()),
+                    Key::Armed(from.clone(), track),
                     Live {
                         path: Arc::new(Path {
                             route: None,
@@ -332,9 +360,29 @@ impl Table {
                         rules: Vec::new(),
                     },
                 );
+            };
+            if single == Some(track) || *input == RecordInput::Free {
+                let inputs = ports
+                    .iter()
+                    .filter(|p| p.input)
+                    .map(|p| End::Port(p.addr()));
+                let virtuals = table.virtuals.iter().cloned().map(End::Virtual);
+                for from in inputs.chain(virtuals).filter(|end| !claimed.contains(end)) {
+                    play(from);
+                }
+            } else if let Some(port) = port
+                && !routed
+            {
+                // A route from this port to the same track already plays its processed notes.
+                play(port);
             }
         }
         table
+    }
+
+    pub(crate) fn records(&self, path: &Path) -> bool {
+        path.route
+            .is_none_or(|key| self.record_routes.contains(&key))
     }
 
     /// Where the running routes send.
@@ -381,7 +429,7 @@ impl Table {
             let path = &live.path;
             let notes = held.entry(key.clone()).or_default();
             // Rearming already released the old track. Its key-up must not silence the new one.
-            if matches!(key, Key::Armed(_))
+            if matches!(key, Key::Armed(..))
                 && let Msg::NoteOff { channel, key, .. } = msg
                 && !notes.holds(channel, key)
             {
@@ -502,6 +550,18 @@ impl Table {
         held: &mut BTreeMap<Key, Held>,
         out: &mut Vec<(End, Msg)>,
     ) {
+        self.retire_to(next, project_changed, held, |path, msg| {
+            out.push((path.to.clone(), msg))
+        });
+    }
+
+    pub(crate) fn retire_to(
+        &self,
+        next: &Table,
+        project_changed: bool,
+        held: &mut BTreeMap<Key, Held>,
+        mut release: impl FnMut(&Path, Msg),
+    ) {
         let mut retired = Vec::new();
         for (key, live) in &self.live {
             let project_note =
@@ -550,7 +610,7 @@ impl Table {
                         continue;
                     }
                 }
-                out.push((old.path.to.clone(), msg));
+                release(&old.path, msg);
             }
         }
     }

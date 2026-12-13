@@ -68,6 +68,98 @@ fn off(key: u8) -> Msg {
 }
 
 #[test]
+fn each_armed_track_records_only_its_selected_input_and_keeps_route_processing() {
+    use crate::midi::router::Outcome;
+    use crate::model::{Arming, RecordInput, TrackId};
+
+    let ports = [keystation(24), keystation(25)];
+    let tracks = [TrackId(1), TrackId(2), TrackId(3), TrackId(4)];
+    let [free, routed, named, layered] = tracks;
+    let routes = [free, routed, named].map(|track| {
+        route(
+            track.0,
+            port("24:0"),
+            Endpoint::Track { track },
+            vec![Action::Transpose { semitones: -12 }],
+        )
+    });
+    let mut arms = Arming::default();
+    arms.tracks.extend(tracks);
+    arms.inputs.insert(routed, RecordInput::Routed);
+    arms.inputs.insert(
+        named,
+        RecordInput::Port {
+            name: "24:0".into(),
+        },
+    );
+    let compile = |arms: &Arming| Table::compile_inputs(&[], &routes, &ports, &tracks, None, arms);
+    let table = compile(&arms);
+    let mut held = BTreeMap::new();
+    let mut delivered = vec![];
+    let mut visit = |port: &PortInfo| {
+        table.visit(
+            &mut held,
+            &End::Port(port.addr()),
+            on(60),
+            |path, outcome| {
+                let Outcome::Passed(msg) = outcome else {
+                    panic!("unexpected filter")
+                };
+                delivered.push((path.to.clone(), msg, table.records(path)));
+            },
+        );
+        std::mem::take(&mut delivered)
+    };
+    assert_eq!(
+        visit(&ports[0]),
+        [
+            (End::Track(free), on(48), false),
+            (End::Track(routed), on(48), true),
+            (End::Track(named), on(48), true),
+        ]
+    );
+    assert_eq!(
+        visit(&ports[1]),
+        [
+            (End::Track(free), on(60), true),
+            (End::Track(layered), on(60), true),
+        ]
+    );
+    arms.tracks.remove(&layered);
+    let next = compile(&arms);
+    let mut ends = vec![];
+    table.retire(&next, false, &mut held, &mut ends);
+    assert_eq!(ends, [(End::Track(layered), off(60))]);
+    ends.clear();
+    next.deliver(&mut held, &End::Port(ports[1].addr()), off(60), &mut ends);
+    assert_eq!(ends, [(End::Track(free), off(60))]);
+}
+
+#[test]
+fn a_named_recording_input_follows_its_name_and_never_falls_back_to_free_inputs() {
+    use crate::model::{Arming, RecordInput, TrackId};
+    let track = TrackId(9);
+    let mut arms = Arming::default();
+    arms.tracks.insert(track);
+    arms.inputs.insert(
+        track,
+        RecordInput::Port {
+            name: "Keys:Input".into(),
+        },
+    );
+    let compile =
+        |ports: &[PortInfo]| Table::compile_inputs(&[], &[], ports, &[track], None, &arms);
+    assert!(compile(&[keystation(24)]).sources().is_empty());
+    for client in [24, 35] {
+        let keys = PortInfo::new("Keys", "Input", addr(client, 1), true, false);
+        assert_eq!(
+            compile(&[keystation(22), keys]).sources(),
+            [addr(client, 1)].into()
+        );
+    }
+}
+
+#[test]
 fn releasing_one_branch_leaves_the_other_and_never_plays_a_new_route() {
     let ports = [keystation(24), synth()];
     let keys = End::Port(addr(24, 0));

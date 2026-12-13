@@ -690,6 +690,30 @@ pub struct Active {
     pub launch: u64,
 }
 
+/// The sources heard when a musician arms a track.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RecordInput {
+    #[default]
+    Free,
+    Port {
+        name: String,
+    },
+    Routed,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Arming {
+    pub tracks: BTreeSet<TrackId>,
+    pub inputs: BTreeMap<TrackId, RecordInput>,
+}
+
+impl Arming {
+    pub fn input(&self, id: TrackId) -> &RecordInput {
+        self.inputs.get(&id).unwrap_or(&RecordInput::Free)
+    }
+}
+
 /// What is playing: not part of the project, not saved, not undone.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Performance {
@@ -697,12 +721,29 @@ pub struct Performance {
     pub active: BTreeMap<TrackId, Active>,
     #[serde(default)]
     pub song: Option<SongTransport>,
-    /// The track whose routed notes are recorded while the song plays.
+    /// Studio's single-track selector records on Play.
     #[serde(default)]
     pub record: Option<TrackId>,
+    /// The strip switches monitor independently of the transport.
+    #[serde(default)]
+    pub arming: Arming,
 }
 
 impl Performance {
+    pub fn armed(&self, track: TrackId) -> bool {
+        self.record == Some(track) || self.arming.tracks.contains(&track)
+    }
+
+    pub fn has_armed(&self) -> bool {
+        self.record.is_some() || !self.arming.tracks.is_empty()
+    }
+
+    pub(crate) fn retain_inputs(&mut self, keep: impl Fn(TrackId) -> bool) {
+        self.record = self.record.filter(|id| keep(*id));
+        self.arming.tracks.retain(|id| keep(*id));
+        self.arming.inputs.retain(|id, _| keep(*id));
+    }
+
     pub fn take_over(&mut self, track: TrackId) {
         if let Some(song) = &mut self.song {
             song.overrides.insert(track);

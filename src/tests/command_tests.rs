@@ -53,6 +53,83 @@ fn bass() -> Session {
 }
 
 #[test]
+fn arming_another_track_preserves_the_first_and_never_starts_a_take_on_play() {
+    use crate::model::RecordInput;
+    let [a, b] = [TrackId(0), TrackId(2)];
+    let single = run(
+        bass(),
+        Author::User,
+        vec![
+            Command::AddTrack {
+                name: "Keys".into(),
+                role: None,
+            },
+            Command::Record { track: Some(a) },
+        ],
+    )
+    .unwrap()
+    .session;
+    let arm = Command::ArmTrack {
+        track: b,
+        armed: true,
+    };
+    let set = |name: &str| Command::SetRecordInput {
+        track: b,
+        input: RecordInput::Port { name: name.into() },
+    };
+    for author in [Author::Agent("Producer".into()), Author::Mcp] {
+        for cmd in [arm.clone(), set("Keyboard")] {
+            assert!(run(single.clone(), author.clone(), vec![cmd]).is_err());
+        }
+    }
+    for name in ["  ", &"x".repeat(crate::model::routing::MAX_NAME + 1)] {
+        assert!(run(single.clone(), Author::Api, vec![set(name)]).is_err());
+    }
+    let playing = run(single.clone(), Author::User, vec![Command::Play])
+        .unwrap()
+        .session;
+    assert!(run(playing, Author::User, vec![arm.clone()]).is_err());
+    let both = run(
+        single,
+        Author::Api,
+        vec![arm, set("Keyboard"), Command::Play],
+    )
+    .unwrap()
+    .session;
+    assert_eq!(both.perf.arming.tracks, [a, b].into());
+    assert_eq!(both.perf.record, None);
+    assert!(both.perf.playing);
+    assert!(
+        run(
+            both.clone(),
+            Author::Mcp,
+            vec![Command::RemoveTrack { track: b }]
+        )
+        .is_err()
+    );
+    let one = run(
+        both,
+        Author::User,
+        vec![Command::ArmTrack {
+            track: b,
+            armed: false,
+        }],
+    )
+    .unwrap()
+    .session;
+    assert!(one.perf.armed(a));
+    assert!(!one.perf.armed(b));
+    assert_eq!(
+        one.perf.arming.input(b),
+        &RecordInput::Port {
+            name: "Keyboard".into()
+        }
+    );
+    let off = run(one, Author::User, vec![Command::Record { track: None }]).unwrap();
+    assert!(!off.session.perf.has_armed());
+}
+
+#[test]
 fn recording_is_controlled_by_the_musician_while_other_tracks_remain_editable() {
     let arm = Command::Record {
         track: Some(TrackId(0)),

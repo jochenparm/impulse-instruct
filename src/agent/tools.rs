@@ -35,7 +35,7 @@ use sound::{SOUND_TOOLS, sound, sound_tools};
 
 /// Commands an agent is never offered: only the user may lock and unlock,
 /// route MIDI, bind controllers and arm tracks.
-const USER_ONLY: [&str; 8] = [
+const USER_ONLY: [&str; 7] = [
     "lock",
     "unlock",
     "add_route",
@@ -43,8 +43,12 @@ const USER_ONLY: [&str; 8] = [
     "remove_route",
     "bind",
     "unbind",
-    "record",
 ];
+
+fn user_only(name: &str) -> bool {
+    USER_ONLY.contains(&name) || crate::command::catalog::RECORDING_CONTROLS.contains(&name)
+}
+
 /// The commands a player is offered: its own clips and notes, its cell in a
 /// scene, and its own sound.  Everything else is the Producer's or the user's.
 const PLAYER_COMMANDS: [&str; 22] = [
@@ -466,7 +470,7 @@ pub fn producer_tools() -> Vec<ToolDef> {
             &["scene", "briefs"],
         ),
     ]);
-    tools.extend(command_tools(|name| !USER_ONLY.contains(&name)));
+    tools.extend(command_tools(|name| !user_only(name)));
     tools
 }
 
@@ -728,7 +732,7 @@ fn write(
     name: &str,
     args: Map<String, Value>,
 ) -> Result<Value, String> {
-    if USER_ONLY.contains(&name) {
+    if user_only(name) {
         return Err(
             "only the user may lock, unlock, route MIDI, bind controllers and arm tracks".into(),
         );

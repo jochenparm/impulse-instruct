@@ -129,12 +129,10 @@ const RECORDING_MOVE: &str =
     "only the user may move through history while recording is armed or a take is pending";
 
 pub(crate) fn recording_conflict(session: &Session, author: &Author) -> Option<&'static str> {
-    session.perf.record?;
-    if session.perf.playing {
+    if session.perf.playing && session.perf.record.is_some() {
         Some(RECORDING)
     } else {
-        author
-            .automated()
+        (author.automated() && session.perf.has_armed())
             .then_some("only the user may switch projects while a track is armed")
     }
 }
@@ -2444,8 +2442,7 @@ impl Conductor {
 
     fn recording_blocks_move(&self, reply: Option<&CursorReply>) -> bool {
         matches!(reply, Some(CursorReply::Watched(author, _)) if author.automated())
-            && (self.session.perf.record.is_some()
-                || self.shared.take_pending.load(Ordering::Acquire))
+            && (self.session.perf.has_armed() || self.shared.take_pending.load(Ordering::Acquire))
     }
 
     fn request_cursor(
@@ -2751,7 +2748,7 @@ impl Conductor {
         let Session { project, perf } = &mut session;
         perf.playing = false;
         perf.song = None;
-        perf.record = None;
+        perf.retain_inputs(|_| false);
         perf.active.retain(|track, active| {
             active.launch = 0;
             let owner = project.clip(active.clip).map(|(owner, _)| owner.id);
@@ -3549,10 +3546,10 @@ impl Conductor {
             CursorStatus::Ready
         };
         let perf = &mut self.session.perf;
-        perf.record = perf.record.filter(|id| {
-            self.session.project.track(*id).is_some_and(|before| {
+        perf.retain_inputs(|id| {
+            self.session.project.track(id).is_some_and(|before| {
                 project
-                    .track(*id)
+                    .track(id)
                     .is_some_and(|after| Arc::ptr_eq(&before.allocation, &after.allocation))
             })
         });
