@@ -233,7 +233,7 @@ pub(super) fn show(
                     ui.scope_id().with(("timeline.track", track.id)),
                     Sense::click(),
                 );
-                named(&name, &format!("track.{}.select", track.id.0), &track.name);
+                probe::identify(&name, &format!("track.{}.select", track.id.0));
                 super::context::show(&name,project,|_|Some(super::context::Target::Track(track.id)),|_,_|{});
                 super::receive_track_plugin(&name, project, track.id, engine, handle);
                 if name.clicked() {

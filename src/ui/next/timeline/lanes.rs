@@ -395,6 +395,12 @@ pub(super) fn track_header(ui: &Ui, rect: Rect, track: &Track, selected: bool, b
         .owner
         .clone()
         .unwrap_or_else(|| format!("{clips} clip{}", if clips == 1 { "" } else { "s" }));
+    button.widget_info(|| {
+        WidgetInfo::selected(Role::Button, button.enabled(), selected, &track.name)
+    });
+    button.ctx.accesskit_node_builder(button.id, |node| {
+        node.set_value(caption.clone());
+    });
     let detail = Rect::from_min_max(
         name.left_bottom(),
         pos2(name.right(), card.bottom() - SPACE_XS),
