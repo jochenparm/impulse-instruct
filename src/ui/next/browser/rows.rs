@@ -243,10 +243,11 @@ impl Browser {
         });
     }
 
-    fn progress(&self, ui: &Ui, button: &egui::Response) {
+    pub(super) fn progress(&self, ui: &Ui, button: &egui::Response) {
         if let Some(end) = self.preview_deadline {
             let left = end.saturating_duration_since(Instant::now()).as_secs_f32();
-            let progress = (1.0 - left / crate::agent::sounds::HEARD).clamp(0.0, 1.0);
+            let progress = (1.0 - left / self.preview_duration.as_secs_f32().max(f32::EPSILON))
+                .clamp(0.0, 1.0);
             let line = button
                 .rect
                 .shrink2(vec2(tokens::SPACE_SM, tokens::HAIRLINE));

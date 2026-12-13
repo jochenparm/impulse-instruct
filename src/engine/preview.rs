@@ -14,7 +14,7 @@ use rtrb::{Consumer, Producer, RingBuffer};
 
 /// A rendered phrase, at the engine's rate.
 pub struct Clip {
-    frames: Vec<[f32; 2]>,
+    frames: Arc<[[f32; 2]]>,
     generation: u64,
 }
 
@@ -81,6 +81,10 @@ struct Sender {
 impl Previews {
     /// Play `frames`, at the engine's rate, in place of any preview.
     pub fn play(&self, frames: Vec<[f32; 2]>) -> Result<(), String> {
+        self.play_shared(frames.into())
+    }
+
+    pub(crate) fn play_shared(&self, frames: Arc<[[f32; 2]]>) -> Result<(), String> {
         let mut sender = self.reclaim_played();
         let generation = sender.generation.load(Ordering::Relaxed);
         sender

@@ -1,4 +1,5 @@
 //! The shared library on the left of the window.
+mod audio;
 mod catalog;
 mod detail;
 mod header;
@@ -30,6 +31,7 @@ use crate::{
 };
 
 pub(super) struct Browser {
+    audio: audio::Files,
     files: Files,
     export: Export,
     usage: usage::Usage,
@@ -51,6 +53,7 @@ pub(super) struct Browser {
     waveform: Vec<f32>,
     // A queued Play remains ours to stop after the estimated end shown in the UI.
     preview_deadline: Option<Instant>,
+    preview_duration: Duration,
     message: String,
     save: Option<keep::SoundDraft>,
 }
@@ -58,6 +61,7 @@ pub(super) struct Browser {
 impl Default for Browser {
     fn default() -> Self {
         Self {
+            audio: audio::Files::default(),
             files: Files::default(),
             export: Export::default(),
             usage: Default::default(),
@@ -78,6 +82,7 @@ impl Default for Browser {
             loading: None,
             waveform: Vec::new(),
             preview_deadline: None,
+            preview_duration: Duration::ZERO,
             message: String::new(),
             save: None,
         }
@@ -106,6 +111,7 @@ impl Browser {
 
     /// Keep a completed load, preview or rescan moving even if the panel was folded.
     pub(super) fn poll(&mut self, engine: &EngineApi) {
+        self.poll_audio();
         if let Some(done) = self.reading.as_ref().and_then(Job::outcome) {
             match done {
                 Ok(catalog) => self.catalog = catalog,
@@ -137,8 +143,9 @@ impl Browser {
                     return Err("The output rate changed. Preview the sound again.".into());
                 }
                 let length = Duration::from_secs_f64(preview.frames.len() as f64 / f64::from(rate));
-                sink.ok_or("Audio is off")?.play(preview.frames.to_vec())?;
+                sink.ok_or("Audio is off")?.play_shared(preview.frames)?;
                 self.waveform = preview.waveform;
+                self.preview_duration = length;
                 self.preview_deadline = Some(Instant::now() + length);
                 Ok(())
             });
@@ -166,6 +173,8 @@ impl Browser {
     }
 
     pub(super) fn open_files(&mut self, midi: bool, engine: &EngineApi) {
+        self.audio.open = false;
+        self.audio.requested = false;
         self.group = Group::Files;
         self.query.clear();
         self.match_group = false;
@@ -217,8 +226,13 @@ pub(super) fn show(
     let catalog = browser.catalog.clone();
     let lower = browser.query.to_lowercase();
     let words: Vec<_> = lower.split_whitespace().collect();
-    browser.choose_group(&catalog, &words);
+    if !browser.audio.open {
+        browser.choose_group(&catalog, &words);
+    }
     browser.tabs(ui);
+    if browser.audio_files(ui, engine, view) {
+        return;
+    }
     let items = browser.results(&catalog, &words);
     browser.heading(ui, items.len(), state, studio, engine);
 

@@ -31,6 +31,7 @@ pub mod tokens;
 mod top;
 mod track_drop;
 mod transport;
+mod waveform;
 mod writing;
 
 use super::{CONSOLE_POLL, PLAYING_FRAME, projects::Projects};

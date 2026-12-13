@@ -416,6 +416,9 @@ pub(super) fn show(
                         editors.roll.tool_buttons(ui, &ctx);
                     }
                     editors.header.name(ui, &ctx);
+                    workspace
+                        .browser
+                        .locate_button(ui, state, &workspace.engine, view, clip);
                     editors.header.length(ui, &ctx);
                     let owner = track.owner.as_ref().map_or_else(
                         || track.name.clone(),

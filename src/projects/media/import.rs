@@ -40,7 +40,7 @@ pub struct Imported {
 }
 
 impl Destination {
-    fn matches(&self, project: &Project) -> bool {
+    pub(crate) fn matches(&self, project: &Project) -> bool {
         let current = |seen: &Track| {
             project
                 .track(seen.id)

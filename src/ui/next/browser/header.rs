@@ -52,6 +52,7 @@ impl Browser {
                     {
                         self.query.clear();
                         self.group = group;
+                        self.audio.requested = group == Group::Files;
                         self.match_group = false;
                         open = true;
                     }
@@ -144,6 +145,7 @@ impl Browser {
                         probe::identify(&response, &id);
                         if response.clicked() {
                             self.group = group;
+                            self.audio.requested = group == Group::Files;
                             self.match_group = false;
                         }
                         (group, response)

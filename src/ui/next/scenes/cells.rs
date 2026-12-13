@@ -220,6 +220,27 @@ fn badge(ui: &Ui, title: &mut Rect, y: f32, text: String, color: Color32, pill: 
 }
 
 fn miniature(ui: &Ui, rect: Rect, id: &str, clip: &Arc<Clip>, cache: &mut Cache, color: Color32) {
+    if let Some(audio) = &clip.audio {
+        let waveform = crate::ui::next::waveform::Waveform::new(audio, clip.len);
+        let text = if waveform.is_some() {
+            "Audio waveform"
+        } else {
+            "Missing audio"
+        };
+        readout(ui, rect, id, Role::Image, &clip.name, text);
+        if let Some(wave) = waveform {
+            wave.overview(&ui.painter_at(rect), rect, color, false);
+        } else {
+            ui.painter_at(rect).text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                text,
+                egui::FontId::proportional(t::CAPTION),
+                t::METER_HOT,
+            );
+        }
+        return;
+    }
     readout(
         ui,
         rect,
@@ -893,7 +914,8 @@ pub(super) fn draw(
     if let Some(c) = current {
         r.dnd_set_drag_payload(DragPayload::Clip(c.id));
     }
-    if let Some(payload) = r.dnd_release_payload::<DragPayload>()
+    if egui::DragAndDrop::has_payload_of_type::<DragPayload>(ui.ctx())
+        && let Some(payload) = r.dnd_release_payload::<DragPayload>()
         && let DragPayload::Clip(c) = *payload
         && track.clips.iter().any(|v| v.id == c)
     {

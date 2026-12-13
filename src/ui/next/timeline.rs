@@ -164,6 +164,7 @@ pub(super) fn show(
     tick: f64,
 ) {
     let Workspace {
+        browser,
         engine,
         handle,
         groups,
@@ -312,6 +313,12 @@ pub(super) fn show(
                 } else {
                     timeline.take_lanes(ui, &frame, axis, labels, track, selection)
                 };
+                browser.audio_drop(ui, lane, engine, view, |x| {
+                    crate::projects::media::Destination::Timeline {
+                        track: Some(track.clone()),
+                        start: axis.containing_bar(x, frame.meter),
+                    }
+                });
                 timeline.automation_rows(ui, &frame, axis, labels, track, playhead);
                 headers.push(name);
                 sources.push(source);
@@ -372,6 +379,12 @@ pub(super) fn show(
                 }
             }
             let append = timeline.append_lane(ui, labels, &frame, state, selection);
+            browser.audio_drop(ui, append, engine, view, |x| {
+                crate::projects::media::Destination::Timeline {
+                    track: None,
+                    start: axis.containing_bar(x, frame.meter),
+                }
+            });
             let frame = track_drop::Frame {
                 project,
                 visible: &order.tracks,
@@ -409,7 +422,7 @@ impl Timeline {
                 .inner
             })
             .inner;
-        let hint = "Drop an instrument here or double-click to add a track";
+        let hint = "Drop audio or an instrument here, or double-click to add a track";
         let target = ui.interact(
             lane,
             ui.make_persistent_id("timeline.append"),

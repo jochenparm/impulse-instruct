@@ -24,6 +24,7 @@ pub(super) fn show(
     let folded_frame = style::panel().inner_margin(tokens::SPACE_XS as i8);
     let folded_width = tokens::BUTTON_HEIGHT + folded_frame.total_margin().sum().x;
     workspace.browser.poll(&workspace.engine);
+    workspace.browser.confirm_audio(root, &workspace.engine);
     let active = state.view;
     let on_stage = active == View::Stage;
     let library = if on_stage {
