@@ -65,11 +65,12 @@ impl ParameterDelay {
         if delay == 0 {
             return Self::default();
         }
-        // Room for a burst at the stage limit plus the intervening samples.
+        // A full block can arrive while all earlier delayed blocks are still queued.
+        let blocks = 1 + delay.div_ceil(*super::device::FRAMES.start() as usize);
         Self {
             delay,
             frame: 0,
-            pending: std::collections::VecDeque::with_capacity(km_ipc::shm::MAX_EVENTS + delay),
+            pending: std::collections::VecDeque::with_capacity(blocks * km_ipc::shm::MAX_EVENTS),
         }
     }
 
@@ -99,6 +100,38 @@ impl ParameterDelay {
             }
         }
         self.frame = end;
+    }
+}
+
+#[test]
+fn delayed_parameters_preserve_full_blocks_at_the_smallest_buffer_size() {
+    use km_ipc::shm::{EV_PARAM, Event, MAX_EVENTS};
+
+    let frames = *super::device::FRAMES.start() as usize;
+    let mut line = ParameterDelay::new(100);
+    let mut block = Vec::with_capacity(MAX_EVENTS);
+    let capacity = line.pending.capacity();
+    for pass in 0..16 {
+        block.clear();
+        block.extend((0..MAX_EVENTS).map(|id| Event {
+            offset: 0,
+            kind: EV_PARAM,
+            id: id as u32,
+            value: pass as f64,
+            ..Event::default()
+        }));
+        line.advance(&mut block, frames);
+        assert_eq!(line.pending.capacity(), capacity);
+        if pass < 100 / frames {
+            assert!(block.is_empty());
+        } else {
+            assert_eq!(block.len(), MAX_EVENTS);
+            for (id, event) in block.iter().enumerate() {
+                assert_eq!(event.id, id as u32);
+                assert_eq!(event.offset, (100 % frames) as u32);
+                assert_eq!(event.value, (pass - 100 / frames) as f64);
+            }
+        }
     }
 }
 
