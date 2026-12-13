@@ -667,3 +667,92 @@ fn live_volume_automation_stays_with_a_delayed_note_across_loop_seams() {
         );
     }
 }
+
+#[test]
+fn live_takeover_and_return_keep_pending_fader_and_send_values() {
+    use crate::model::{LanePoint, LaneTarget, SendTap};
+    for (send, blocks) in [(false, 16), (true, 24)] {
+        let Some(mut rig) = Rig::start(64, 50., a4_all_bar()) else {
+            return;
+        };
+        rig.add_delay(StripRef::Track { track: TRACK });
+        let clip = rig.handle.view().session.project.tracks[0].clips[0].id;
+        let target = if send {
+            let done = rig.submit(vec![Command::AddBus { name: "Cue".into() }]);
+            let Created::Bus(bus) = done.created[0] else {
+                panic!()
+            };
+            rig.submit(vec![
+                Command::SetMix {
+                    track: TRACK,
+                    gain: Some(0.),
+                    pan: None,
+                    mute: None,
+                    solo: None,
+                },
+                Command::SetSend {
+                    track: TRACK,
+                    bus,
+                    level: Some(1.),
+                },
+                Command::SetSendTap {
+                    track: TRACK,
+                    bus,
+                    tap: SendTap::Pre,
+                },
+            ]);
+            LaneTarget::Send { bus }
+        } else {
+            LaneTarget::Volume
+        };
+        rig.submit(vec![
+            Command::SetMeter { num: 1, den: 8 },
+            Command::PlaceClip {
+                clip,
+                start: 0,
+                len: 3840,
+                offset: None,
+            },
+            Command::SetTimelineAutomation {
+                track: TRACK,
+                target,
+                points: Some(vec![LanePoint {
+                    tick: 0,
+                    value: 0.,
+                    curve: 0.,
+                }]),
+                enabled: None,
+                mode: None,
+            },
+        ]);
+        rig.sync();
+        assert_eq!(
+            first_sound(&rig.play_with(Command::PlayTimeline, blocks)),
+            None
+        );
+        if send {
+            // A replacement plan must inherit the values for audio in flight.
+            rig.submit(vec![Command::SetMasterGain { gain: 0.5 }]);
+            rig.sync();
+        }
+        let start = rig.song;
+        rig.submit(vec![Command::LaunchClip { clip }]);
+        let live = rig.run(10);
+        let edge = LATENCY + LIMITER_DELAY;
+        // Launch is rounded up to the next tick, even between blocks.
+        let attack = start.next_multiple_of(SAMPLES_PER_TICK) - start;
+        assert_eq!(first_sound(&live), Some(edge + attack), "{target:?}");
+        assert_cosine(&live, edge + attack, if send { 0.25 } else { 0.5 });
+        // Back to Timeline lands on a bar line inside a block.
+        let bar = 480 * SAMPLES_PER_TICK;
+        rig.run((bar - 192 * SAMPLES_PER_TICK - rig.song) / 64);
+        rig.submit(vec![Command::BackToTimeline { track: TRACK }]);
+        let edge = bar - rig.song + edge;
+        let back = rig.run(edge / 64 + 8);
+        assert!(
+            back[edge - 2..edge].iter().any(|v| v.abs() > 0.01),
+            "{target:?}"
+        );
+        assert_eq!(first_sound(&back[edge..]), None, "{target:?}");
+    }
+}

@@ -94,6 +94,8 @@ pub struct Strip {
     /// Mute and solo apply before delay compensation, independently of the fader.
     pub audible: bool,
     pub mix: crate::model::StripMix,
+    pub(super) fader: automation::Lag<[f32; 2]>,
+    pub(super) levels: automation::Sends,
     /// Frames from note onset to the signal at this fader.
     pub latency: usize,
     /// Left and right linear gains after the chain (fader and pan).
@@ -116,30 +118,40 @@ pub struct Strip {
     pub meter: Option<Arc<Meter>>,
 }
 
-impl Strip {
+impl automation::Lag<[f32; 2]> {
     pub(super) fn apply_gain(
-        &self,
+        &mut self,
+        base: crate::model::StripMix,
+        gains: [f32; 2],
         source: [&[f32]; 2],
         post: &mut [Vec<f32>; 2],
         lanes: automation::Track<'_>,
     ) {
         use crate::model::LaneTarget;
 
-        let volume = lanes.fader(LaneTarget::Volume, self.latency);
-        let pan = lanes.fader(LaneTarget::Pan, self.latency);
-        if volume.active() || pan.active() {
-            let mut mix = self.mix;
+        let volume = lanes.line(LaneTarget::Volume);
+        let pan = lanes.line(LaneTarget::Pan);
+        if volume.active() || pan.active() || self.pending() {
             for (i, (&left, &right)) in source[0].iter().zip(source[1]).enumerate() {
-                mix.gain = volume.value(i, self.mix.gain);
-                mix.pan = pan.value(i, self.mix.pan);
-                let [l, r] = mix.channel_gains(false);
+                let automated = match (volume.value(i), pan.value(i)) {
+                    (None, None) => None,
+                    (gain, pan) => Some(
+                        crate::model::StripMix {
+                            gain: gain.unwrap_or(base.gain),
+                            pan: pan.unwrap_or(base.pan),
+                            ..base
+                        }
+                        .channel_gains(false),
+                    ),
+                };
+                let [l, r] = self.next(automated).unwrap_or(gains);
                 post[0][i] = left * l;
                 post[1][i] = right * r;
             }
         } else {
             for c in 0..2 {
                 for (p, s) in post[c].iter_mut().zip(source[c]) {
-                    *p = s * self.gains[c];
+                    *p = s * gains[c];
                 }
             }
         }
@@ -168,6 +180,7 @@ impl BusStrip {
     pub(super) fn feed(
         buses: &mut [Self],
         sends: &[(usize, f32)],
+        levels: &mut automation::Sends,
         source: [&[f32]; 2],
         lanes: automation::Track<'_>,
     ) {
@@ -175,10 +188,12 @@ impl BusStrip {
             let Some(bus) = buses.get_mut(at) else {
                 continue;
             };
-            let amount = lanes.send(bus.bus);
-            if amount.active() {
+            let amount = lanes.line(crate::model::LaneTarget::Send { bus: bus.bus });
+            if let Some(lag) = levels.get_mut(&bus.bus)
+                && (amount.active() || lag.pending())
+            {
                 for (i, (&left, &right)) in source[0].iter().zip(source[1]).enumerate() {
-                    let level = amount.value(i, level);
+                    let level = lag.next(amount.value(i)).unwrap_or(level);
                     bus.input[0][i] += left * level;
                     bus.input[1][i] += right * level;
                 }
@@ -272,7 +287,6 @@ impl MixPlan {
         if self.epoch != old.epoch {
             return;
         }
-        self.positions.adopt(&mut old.positions);
         for strip in &mut self.strips {
             let Some(before) = old.strips.iter_mut().find(|o| o.track == strip.track) else {
                 continue;
@@ -295,6 +309,12 @@ impl MixPlan {
                         .is_some_and(|(a, b)| a.helper_instance == b.helper_instance);
                 if changed || pending {
                     new.status.reset_notes.store(true, Ordering::Relaxed);
+                }
+            }
+            strip.fader.adopt(&mut before.fader);
+            for (bus, level) in &mut strip.levels {
+                if let Some(old) = before.levels.get_mut(bus) {
+                    level.adopt(old);
                 }
             }
             if before.delay.same(&strip.delay) {

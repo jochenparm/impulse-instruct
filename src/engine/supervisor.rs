@@ -485,6 +485,12 @@ pub fn mix_plan(project: &Project, running: &[Running], taps: &Taps, fed: &Feeds
                 audible: t.mix.audible(any_solo),
                 latency: own,
                 mix: t.mix,
+                fader: super::automation::Lag::new(own),
+                levels: t
+                    .sends
+                    .iter()
+                    .map(|s| (s.bus, super::automation::Lag::new(track_latency)))
+                    .collect(),
                 gains: t.mix.channel_gains(any_solo),
                 pre_sends,
                 post_sends,
@@ -515,7 +521,7 @@ pub fn mix_plan(project: &Project, running: &[Running], taps: &Taps, fed: &Feeds
         .collect();
     MixPlan {
         lifetime: Arc::default(),
-        positions: super::automation::Positions::new(track_latency),
+        positions: Default::default(),
         strips,
         buses,
         master: MasterStrip {
