@@ -21,15 +21,8 @@ fn name(names: &PortNames, client: i32, port: i32) -> Arc<str> {
 }
 
 impl Routing {
-    pub(super) fn tap_with_flow(
-        &mut self,
-        at: Instant,
-        dir: Dir,
-        addr: Addr,
-        msg: Msg,
-        flow: Flow,
-    ) {
-        let tap = Tap {
+    pub(super) fn midi_tap(&self, at: Instant, dir: Dir, addr: Addr, msg: Msg) -> Tap {
+        Tap {
             at,
             dir,
             client: addr.client,
@@ -38,8 +31,7 @@ impl Routing {
             parameter: None,
             profile: self.profiles.get(&addr).cloned(),
             sysex: Vec::new(),
-        };
-        self.observe(tap, flow);
+        }
     }
 
     /// Keep a record of what actually reached a port or the live event
@@ -95,10 +87,13 @@ impl Routing {
         } else {
             Flow::Incoming(decisions.into())
         };
-        self.tap_with_flow(when, Dir::In, source, msg, flow);
+        // The wire remembers the sender. Held keys belong to the route's input,
+        // which can be a virtual port shared by several senders.
+        let input = self.shown(client, origin).unwrap_or(source);
+        self.observe_on(self.midi_tap(when, Dir::In, source, msg), flow, input);
         for (at, addr, m) in sent {
             let from = name(&self.names, source.client, source.port);
-            self.tap_with_flow(at, Dir::Out, addr, m, Flow::From(from));
+            self.observe(self.midi_tap(at, Dir::Out, addr, m), Flow::From(from));
         }
     }
 }
@@ -122,11 +117,8 @@ impl Routing {
         &mut self,
         tap: &Tap,
         flow: &Flow,
+        addr: Addr,
     ) -> Option<std::sync::Weak<HeldNote>> {
-        let addr = Addr {
-            client: tap.client,
-            port: tap.port,
-        };
         let Observed::Midi(msg) = tap.msg else {
             return None;
         };
@@ -168,7 +160,7 @@ impl Routing {
                     key,
                     at: tap.at,
                     epoch: self.epoch,
-                    name: name(&self.names, tap.client, tap.port),
+                    name: name(&self.names, addr.client, addr.port),
                     source,
                 });
                 let press = Arc::downgrade(&note);
@@ -251,4 +243,49 @@ impl Routing {
             self.tap(Instant::now(), Dir::Out, shown, off);
         }
     }
+}
+
+#[test]
+fn senders_to_the_same_virtual_input_share_one_press() {
+    let (handle, _, _) = crate::conductor::spawn(Default::default(), Box::new(|_| true));
+    let (tx, mut rx) = rtrb::RingBuffer::new(4);
+    let mut routing = Routing::new(tx, handle);
+    let input = Addr {
+        client: 12,
+        port: 3,
+    };
+    let mut play = |client, msg| {
+        let tap = routing.midi_tap(Instant::now(), Dir::In, Addr { client, port: 0 }, msg);
+        let branch = Delivery {
+            epoch: routing.epoch,
+            revision: Revision::Project(0),
+            path: Arc::new(crate::midi::router::Path {
+                route: None,
+                from: End::Virtual("Keys".into()),
+                to: End::Virtual("Bass".into()),
+            }),
+            destination: "Bass".into(),
+            outcome: Outcome::Passed(msg),
+        };
+        routing.observe_on(tap, Flow::Incoming(vec![branch].into()), input);
+        rx.pop().unwrap().press
+    };
+    let on = Msg::NoteOn {
+        channel: 2,
+        key: 60,
+        velocity: 98,
+    };
+    let first = play(22, on).unwrap();
+    let next = play(23, on).unwrap();
+    assert!(first.upgrade().is_none());
+    assert_eq!(next.upgrade().unwrap().addr, input);
+    play(
+        22,
+        Msg::NoteOff {
+            channel: 2,
+            key: 60,
+            velocity: 0,
+        },
+    );
+    assert!(next.upgrade().is_none());
 }
