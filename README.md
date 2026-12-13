@@ -58,6 +58,10 @@ In the same Clip editor, switch to **Steps** to paint sixteenth notes. On a drum
 
 Choose **MIDI** beside the piano-roll tools to show two lanes below velocity. Pick a controller, pitch bend, channel aftertouch, key pressure or program changes from either menu. Clips with recorded MIDI events open with their lanes visible. Click to add a point on the grid, drag it to change its time and value, or right-click to remove it. Click a point to enter an exact value. Shift-click a point to switch its outgoing line to a step or back. Program changes always step. Each gesture is one Undo.
 
+Select track headers with **Ctrl** or **Shift** and press **Ctrl+G** to put them in a group. Select tracks at the same level, including other groups, to nest them. The chevron folds the members in Scenes, Timeline and the mixer. A group slot launches its members’ clips in that Scene. The Timeline shows a summary of their placements.
+
+The mixer routes each member through its group’s inserts, sends and fader. Choose a group or **Master** above a track’s fader to move it. Disarm the tracks first. Removing a group keeps its members and removes the group’s devices. **View → Mixer devices** hides or shows the device names.
+
 For clip automation, select **Automation** in the Clip editor, then choose an instrument or insert parameter. Click the graph to place or select a point, adjust its tick and value, and choose **Apply point**. Values use the plugin's own units. Each edit is one undo step. Saved lanes remain editable when the plugin is offline.
 
 Timeline automation follows absolute song ticks through gaps and loops. An enabled lane takes precedence over the same parameter's clip envelope. Disable it or launch a live clip or Scene on that track to hear the clip envelope again. **Back to Timeline** restores the track lanes.
