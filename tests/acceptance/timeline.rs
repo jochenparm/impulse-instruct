@@ -1824,4 +1824,31 @@ fn ci_edit_audio_clip() {
     app.resize(800, 500);
     app.by_id("clip.1.audio.waveform");
     app.shot("audio-trim-minimum");
+
+    app.fullscreen();
+    let saved = project(&app);
+    let digest = saved["tracks"][0]["clips"][0]["audio"]["media"]["sha256"]
+        .as_str()
+        .unwrap();
+    let (status, result) = app.post("/api/projects/checkpoint", json!({"name":"Trims"}));
+    assert_eq!(status, 200, "{result}");
+    let file = fs::read_dir(app.dir.join("data/projects"))
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path().join("media").join(format!("{digest}.wav")))
+        .find(|path| path.is_file())
+        .unwrap();
+    fs::remove_file(&file).unwrap();
+    app.restart();
+    click("view.timeline");
+    let locate = format!("{place}.locate");
+    let button = app.by_id(&locate);
+    app.shot("audio-missing");
+    app.click(&button);
+    click("audio.file.Pulse.wav");
+    app.until("Locate restores the trimmed clip", 10., |a| {
+        (file.is_file() && a.tree().by_id(&locate).is_none() && a.tree().by_id(&place).is_some())
+            .then_some(())
+    });
+    assert_eq!(project(&app), saved);
 }

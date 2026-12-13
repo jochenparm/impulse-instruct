@@ -278,12 +278,7 @@ impl Timeline {
                     let block =
                         audio::Block::new(axis, r, showing, frame.project, clip.len, recording);
                     if recording.media.pcm().is_none() {
-                        let area = r.with_min_y(r.top() + SPACE_XL);
-                        label(&painter, area, "Missing · Locate…", METER_HOT);
-                        let locate = ui
-                            .interact(area, body.id.with("locate"), Sense::click())
-                            .on_hover_cursor(egui::CursorIcon::PointingHand);
-                        named(&locate, &format!("{id}.locate"), "Locate missing recording");
+                        let locate = block.locate(ui, &body, &id);
                         if kit::clicked_on(
                             &locate,
                             (super::super::audio::Target::new(view.epoch(), clip), p),
