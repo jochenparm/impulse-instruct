@@ -114,7 +114,8 @@ fn edit_both_sends(
                 let view = handle.view();
                 let project = &view.session.project;
                 let seen = Seen {
-                    epoch: view.epoch(),
+                    view: &view,
+                    keys: vec![],
                     plugins: &[],
                     status: &[],
                     supervisor: None,

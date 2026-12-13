@@ -20,6 +20,7 @@ mod scenes;
 #[cfg(test)]
 mod screen_tests;
 mod selection;
+pub(super) mod sidechain;
 mod stage;
 pub mod state;
 mod studio;

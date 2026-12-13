@@ -174,7 +174,8 @@ fn pressed_slider_button(
 
 /// What every part of the panel reads.
 struct Seen<'a> {
-    epoch: u64,
+    view: &'a crate::conductor::View,
+    keys: Vec<crate::engine::supervisor::KeyInfo>,
     plugins: &'a [Entry],
     status: &'a [StripInfo],
     supervisor: Option<&'a Supervisor>,
@@ -313,7 +314,12 @@ impl MixerRouting {
             .map(Supervisor::status)
             .unwrap_or_default();
         let seen = Seen {
-            epoch: view.epoch(),
+            view,
+            keys: engine
+                .supervisor
+                .as_ref()
+                .map(Supervisor::keys)
+                .unwrap_or_default(),
             plugins: &plugins,
             status: &status,
             supervisor: engine.supervisor.as_ref(),
@@ -362,7 +368,12 @@ impl MixerRouting {
     fn buses(&mut self, ui: &mut Ui, seen: &Seen<'_>, project: &Project) {
         for bus in &project.buses {
             ui.push_id(
-                ("bus", seen.epoch, bus.id, Arc::as_ptr(&bus.allocation)),
+                (
+                    "bus",
+                    seen.view.epoch(),
+                    bus.id,
+                    Arc::as_ptr(&bus.allocation),
+                ),
                 |ui| self.bus(ui, seen, bus),
             );
             ui.separator();
@@ -516,7 +527,7 @@ impl MixerRouting {
                     if control(ui.small_button("Reload"), "reload").clicked() {
                         let supervisor = supervisor.clone();
                         let device = info.clone();
-                        let epoch = seen.epoch;
+                        let epoch = seen.view.epoch();
                         std::thread::spawn(move || {
                             if let Err(e) = supervisor.slot_reload_for(device, epoch) {
                                 log::warn!("insert: {e}");
@@ -527,6 +538,22 @@ impl MixerRouting {
             }
             SlotState::Running => {
                 ui.horizontal(|ui| {
+                    if let Some(key) = seen
+                        .keys
+                        .iter()
+                        .find(|k| k.insert == id && k.instance == insert.instance())
+                    {
+                        control(
+                            super::next::sidechain::button(
+                                ui,
+                                handle,
+                                seen.view,
+                                insert,
+                                Some(key),
+                            ),
+                            "sidechain",
+                        );
+                    }
                     if info.latency > 0 {
                         ui.small(format!("{} fr latency", info.latency));
                     }
@@ -539,7 +566,7 @@ impl MixerRouting {
                         if control(ui.small_button(label), "editor").clicked() {
                             let supervisor = supervisor.clone();
                             let device = info.clone();
-                            let epoch = seen.epoch;
+                            let epoch = seen.view.epoch();
                             std::thread::spawn(move || {
                                 if let Err(e) = supervisor.slot_editor_for(device, epoch, show) {
                                     log::warn!("editor: {e}");
@@ -549,11 +576,11 @@ impl MixerRouting {
                     }
                 });
                 if open
-                    && supervisor.epoch() == seen.epoch
+                    && supervisor.epoch() == seen.view.epoch()
                     && let Some(bank) = handle.shared().insert_controls_for(insert)
                 {
                     let target = InsertParamTarget {
-                        epoch: seen.epoch,
+                        epoch: seen.view.epoch(),
                         strip,
                         insert: id,
                         instance: insert.instance(),
@@ -646,7 +673,7 @@ impl MixerRouting {
             let send = track.sends.iter().find(|s| s.bus == bus.id);
             let id = (
                 "send",
-                seen.epoch,
+                seen.view.epoch(),
                 track.id,
                 bus.id,
                 send.map(|s| Arc::as_ptr(&s.allocation)),
@@ -673,7 +700,7 @@ impl MixerRouting {
                             level,
                             button,
                             ..
-                        }) if *epoch == seen.epoch
+                        }) if *epoch == seen.view.epoch()
                             && *t == track.id
                             && Arc::ptr_eq(&target.allocation, &send.allocation) =>
                         {
@@ -687,7 +714,7 @@ impl MixerRouting {
                         kit::slider(ui, fader, tokens::TEXT),
                         &format!("{prefix}.level"),
                     );
-                    let button = pressed_slider_button(&rail, seen.handle, seen.epoch);
+                    let button = pressed_slider_button(&rail, seen.handle, seen.view.epoch());
                     if let Some(draft) = held {
                         slider_handoff::continue_drag(&rail, owner);
                         if rail.changed() {
@@ -698,7 +725,7 @@ impl MixerRouting {
                             rail.changed() && rail.interact_pointer_pos().is_none();
                         if button.is_some() || nonpointer_edit {
                             self.drag = Some(Drag::Send {
-                                epoch: seen.epoch,
+                                epoch: seen.view.epoch(),
                                 track: track.id,
                                 target: send.clone(),
                                 button,
@@ -710,7 +737,7 @@ impl MixerRouting {
                     SendSlot(track.clone(), bus.clone()).tap_button(
                         ui,
                         seen.handle,
-                        seen.epoch,
+                        seen.view.epoch(),
                         Some(send),
                     );
                 });
@@ -727,7 +754,7 @@ impl MixerRouting {
             ui.strong(&bus.name);
             let mute = bus.mix.mute;
             if control(ui.selectable_label(mute, "Mute"), "mute").clicked() {
-                handle.submit_bus_mix(seen.epoch, bus.clone(), BusMixEdit::Mute(!mute));
+                handle.submit_bus_mix(seen.view.epoch(), bus.clone(), BusMixEdit::Mute(!mute));
             }
             if control(ui.small_button("Remove"), "remove").clicked() {
                 handle.user("Remove bus", Command::RemoveBus { bus: id });
@@ -739,7 +766,9 @@ impl MixerRouting {
                 target,
                 edit,
                 epoch,
-            }) if *epoch == seen.epoch && Arc::ptr_eq(&target.allocation, &bus.allocation) => {
+            }) if *epoch == seen.view.epoch()
+                && Arc::ptr_eq(&target.allocation, &bus.allocation) =>
+            {
                 Some(*edit)
             }
             _ => None,
@@ -771,7 +800,7 @@ impl MixerRouting {
             || (edit.is_some() && (self.drag.is_none() || held.is_some()))
         {
             self.drag = Some(Drag::Bus {
-                epoch: seen.epoch,
+                epoch: seen.view.epoch(),
                 target: bus.clone(),
                 edit,
             });
@@ -1156,7 +1185,8 @@ mod tests {
                 let view = handle.view();
                 let project = &view.session.project;
                 let seen = Seen {
-                    epoch: view.epoch(),
+                    view: &view,
+                    keys: vec![],
                     plugins: &[],
                     status: &[],
                     supervisor: None,
