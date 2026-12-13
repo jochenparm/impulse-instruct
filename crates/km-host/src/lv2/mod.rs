@@ -517,37 +517,46 @@ pub fn load(path: &Path, plugin_id: &str) -> Result<Box<dyn Backend>, String> {
             || lw.ask(Some(&me), Some(&rdf_type), Some(&core("InstrumentPlugin"))));
     // Port order can interleave the main and auxiliary channels. Both
     // individual ports and complete LV2 port groups can designate a key.
-    let mut main_channels = 0;
-    let mut key_channels = 0;
-    let side = "http://lv2plug.in/ns/ext/port-groups#sideChainOf";
-    let inputs = plugin
-        .ports_with_type(PortType::AudioInput)
-        .map(|p| {
-            if is_instrument || is_midi_effect {
-                return audio::Input::Silent;
-            }
-            let key = raw.port_by_index(p.index.0).is_some_and(|port| {
-                port.has_property(&core("isSideChain"))
-                    || port.get(&n(side)).is_some()
-                    || port.get(&n(PG_GROUP)).and_then(|g| get(&g, side)).is_some()
-            });
-            let count = if key {
-                &mut key_channels
-            } else {
-                &mut main_channels
+    let mut inputs = vec![audio::Input::Silent; counts.audio_inputs];
+    let mut main = Vec::new();
+    let mut key = Vec::new();
+    if !is_instrument && !is_midi_effect {
+        let side = "http://lv2plug.in/ns/ext/port-groups#sideChainOf";
+        for (i, p) in plugin.ports_with_type(PortType::AudioInput).enumerate() {
+            let Some(port) = raw.port_by_index(p.index.0) else {
+                continue;
             };
-            if *count == 2 {
-                return audio::Input::Silent;
-            }
-            let ch = *count;
-            *count += 1;
-            if key {
-                audio::Input::Key(ch)
+            let channels = if port.has_property(&core("isSideChain"))
+                || port.get(&n(side)).is_some()
+                || port.get(&n(PG_GROUP)).and_then(|g| get(&g, side)).is_some()
+            {
+                &mut key
             } else {
-                audio::Input::Main(ch)
+                &mut main
+            };
+            if channels.len() < 2 {
+                let position = match port
+                    .get(&core("designation"))
+                    .as_ref()
+                    .and_then(|p| p.as_uri())
+                {
+                    Some("http://lv2plug.in/ns/ext/port-groups#left") => 0,
+                    Some("http://lv2plug.in/ns/ext/port-groups#right") => 2,
+                    _ => 1,
+                };
+                channels.push((position, i));
             }
-        })
-        .collect();
+        }
+    }
+    // Preserve port order unless a left or right designation says otherwise.
+    let mut assign = |channels: &mut [(u8, usize)], input: fn(usize) -> audio::Input| {
+        channels.sort_by_key(|&(position, _)| position);
+        for (channel, &(_, i)) in channels.iter().enumerate() {
+            inputs[i] = input(channel);
+        }
+    };
+    assign(&mut main, audio::Input::Main);
+    assign(&mut key, audio::Input::Key);
     let ports = Ports {
         midi,
         midi_out,
@@ -557,8 +566,8 @@ pub fn load(path: &Path, plugin_id: &str) -> Result<Box<dyn Backend>, String> {
         atom_in,
         latency: raw.latency_port_index(),
         inputs,
-        key_channels,
-        main_channels,
+        key_channels: key.len(),
+        main_channels: main.len(),
         audio_out: counts.audio_outputs,
         control_out: counts.control_outputs,
         control_in: plugin

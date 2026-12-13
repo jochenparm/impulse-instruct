@@ -231,7 +231,8 @@ unsafe extern "C" fn connect_key(handle: LV2_Handle, port: u32, data: *mut c_voi
     // SAFETY: the host passes the handle from instantiate.
     let instance = unsafe { &mut *handle.cast::<Instance>() };
     match port {
-        0..=3 => instance.in_key[port as usize] = data.cast(),
+        // The descriptor lists the right main/key pair first.
+        0..=3 => instance.in_key[(port ^ 2) as usize] = data.cast(),
         4..=5 => instance.out[port as usize - 4] = data.cast(),
         6 => instance.controls[GAIN] = data.cast(),
         _ => {}
