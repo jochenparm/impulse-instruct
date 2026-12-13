@@ -580,8 +580,13 @@ impl Handle {
     ) -> Result<u64, String> {
         let content = &next.initial;
         let rev = expected.unwrap_or_else(|| self.0.conductor.view().session.project.rev);
+        let mut project = content.project.clone();
+        next.journal.media.set_rate(self.0.sample_rate);
+        next.journal
+            .media
+            .hydrate(&mut project, &next.journal.status().dir);
         let session = crate::command::Session {
-            project: content.project.clone(),
+            project,
             perf: content.perf.clone(),
         };
         let recovered = next
@@ -591,7 +596,7 @@ impl Handle {
                 crate::conductor::history::ProjectHistory::from_saved(
                     saved,
                     crate::conductor::history::Snapshot::new(
-                        content.project.clone(),
+                        session.project.clone(),
                         content.states.clone(),
                     ),
                 )

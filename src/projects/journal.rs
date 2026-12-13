@@ -148,6 +148,7 @@ impl Default for JournalOpts {
 /// Non-blocking handle to the background journal thread.
 #[derive(Clone)]
 pub struct JournalHandle {
+    pub(super) media: Arc<super::media::Pool>,
     tx: Sender<JournalEvent>,
     status: Arc<RwLock<JournalStatus>>,
     recovered: Arc<OnceLock<Option<Arc<Recovered>>>>,
@@ -202,7 +203,9 @@ impl Journal {
         let (done_tx, done) = bounded::<()>(0);
         let recovered = Arc::new(OnceLock::new());
         let cancelled = Arc::new(AtomicBool::new(false));
+        let media = Arc::new(super::media::Pool::default());
         let mut worker = Worker {
+            media: media.clone(),
             pending_steps: Default::default(),
             live_step: None,
             resume: Resume::Automatic,
@@ -247,6 +250,7 @@ impl Journal {
             })
             .map_err(|e| format!("failed to spawn journal thread: {e}"))?;
         Ok(JournalHandle {
+            media,
             tx,
             status,
             recovered,
@@ -385,6 +389,7 @@ fn dormant_handle(dir: PathBuf, reason: String) -> JournalHandle {
         ..JournalStatus::default()
     }));
     JournalHandle {
+        media: Arc::default(),
         tx,
         status,
         recovered: Arc::new(OnceLock::new()),
@@ -419,6 +424,7 @@ struct QueuedStep {
 }
 
 struct Worker {
+    media: Arc<super::media::Pool>,
     pending_steps: std::collections::VecDeque<QueuedWrite>,
     live_step: Option<u64>,
     resume: Resume,
@@ -638,7 +644,13 @@ impl Worker {
                 }
                 JournalEvent::LoadStep(id, done) => {
                     done(if self.history_enabled {
-                        self.catalog.snapshot(&self.git, id).map_err(String::from)
+                        self.catalog
+                            .snapshot(&self.git, id)
+                            .map(|mut snapshot| {
+                                self.media.hydrate(&mut snapshot.project, &self.git.dir);
+                                snapshot
+                            })
+                            .map_err(String::from)
                     } else {
                         Err("Project history is unavailable".into())
                     });

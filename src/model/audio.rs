@@ -16,6 +16,7 @@ pub struct Pcm {
     pub sample_rate: u32,
     pub samples: Vec<[f32; 2]>,
     pub peaks: Peaks,
+    pub(crate) original: Option<Arc<Pcm>>,
 }
 
 impl Pcm {
@@ -23,6 +24,7 @@ impl Pcm {
         Self {
             sample_rate,
             peaks: Peaks::new(&samples),
+            original: None,
             samples,
         }
     }
