@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use super::{PPQ, bar_ticks};
 
 /// A time signature from a bar of the song on.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 pub struct MeterChange {
     /// The bar it starts, counted from 1 (bar 1 has the project's time
     /// signature): of the song chain, or of the timeline while it plays.
@@ -24,7 +24,7 @@ pub struct MeterChange {
 /// looped song does, and each pass has the bars of that stretch of the
 /// song; a bar line falls where a pass begins. Bar indices here count from
 /// 0 and run on through the passes.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Hash)]
 pub struct Meter<'a> {
     pub num: u8,
     pub den: u8,
@@ -46,7 +46,7 @@ struct Stretch {
 /// The passes of a looped song, worked out once: it wraps from song
 /// position `to` back to `from`; the bars of the first pass (from the song's
 /// start) and of each later one, and the song's bar `from` lies in.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Hash)]
 pub struct Cycle {
     from: u64,
     to: u64,
