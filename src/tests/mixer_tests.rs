@@ -141,6 +141,61 @@ fn sidechains_follow_their_insert_and_cannot_close_a_send_loop() {
 }
 
 #[test]
+fn sidechain_choices_match_routing_through_nested_groups_and_returns() {
+    let outer = TrackId(3);
+    let bus = BusId(4);
+    let s = user(
+        session(),
+        vec![
+            Command::GroupTracks {
+                tracks: vec![TRACK],
+                name: "Keys".into(),
+            },
+            Command::GroupTracks {
+                tracks: vec![TrackId(2)],
+                name: "Band".into(),
+            },
+            Command::AddBus {
+                name: "Hall".into(),
+            },
+            Command::SetSend {
+                track: outer,
+                bus,
+                level: Some(0.),
+            },
+            Command::AddTrack {
+                name: "Bass".into(),
+                role: None,
+            },
+        ],
+    )
+    .session;
+    let strips: Vec<_> = s.project.strips().map(|(strip, _)| strip).collect();
+    let inserts = strips
+        .iter()
+        .map(|&strip| add_insert(strip, "gate", None))
+        .collect();
+    let s = user(s, inserts).session;
+    let bass = StripRef::Track { track: TrackId(5) };
+    let gate = s.project.inserts(bass).unwrap()[0].id;
+    for enabled in [false, true] {
+        let s = user(s.clone(), vec![key(gate, StripRef::Bus { bus }, enabled)]).session;
+        for (target, inserts) in s.project.strips() {
+            let insert = inserts[0].id;
+            let choices = s.project.key_sources(insert);
+            for &source in &strips {
+                let allowed = run(s.clone(), Author::Api, vec![key(insert, source, true)]).is_ok();
+                assert_eq!(
+                    choices.contains(&source),
+                    allowed,
+                    "{source:?} -> {target:?}, return enabled: {enabled}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn grouping_and_source_removal_respect_the_full_key_path() {
     let track = StripRef::Track { track: TRACK };
     let other = TrackId(2);
