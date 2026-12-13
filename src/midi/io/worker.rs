@@ -158,10 +158,20 @@ fn start(
                 Ok(out) => out,
                 Err(e) => {
                     log::warn!("MIDI unavailable: {e}");
+                    let (taps, _drained) = rtrb::RingBuffer::new(1);
+                    let mut routing = Routing::new(taps, handle.clone());
                     loop {
                         while events.pop().is_ok() {}
-                        publish_offline(&shared, &handle.view().session.project);
-                        std::thread::sleep(Duration::from_millis(50));
+                        let view = handle.view();
+                        if routing.epoch != view.epoch() {
+                            routing.take = None;
+                            routing.takes = 0;
+                            routing.epoch = view.epoch();
+                            shared.recording.show(None, 0);
+                        }
+                        routing.follow_recording(&view);
+                        publish_offline(&shared, &view.session.project);
+                        std::thread::sleep(Duration::from_millis(10));
                     }
                 }
             };

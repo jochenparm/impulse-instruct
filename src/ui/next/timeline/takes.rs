@@ -359,6 +359,10 @@ pub(super) fn paint(
     let wave = source
         .as_ref()
         .and_then(|a| super::super::waveform::Waveform::new(a, clip.len));
+    let timing = comp
+        .timing
+        .as_ref()
+        .map(|clock| (clock, clock.seconds(f64::from(clip.len))));
     let (low, high) = pass.map_or_else(|| pitch_range(comp), |(_, range)| range);
     let y = |pitch: u8| {
         let row = if take.is_some() {
@@ -404,9 +408,11 @@ pub(super) fn paint(
                 false,
                 |x| {
                     let tick = axis.at(x) - origin;
-                    comp.timing.as_ref().map_or_else(
+                    timing.map_or_else(
                         || tick / f64::from(clip.len),
-                        |clock| clock.fraction(tick, clip.len),
+                        |(clock, duration)| {
+                            clock.seconds(tick.clamp(0., f64::from(clip.len))) / duration
+                        },
                     )
                 },
             );

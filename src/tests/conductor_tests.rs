@@ -361,6 +361,47 @@ fn a_refused_transaction_changes_nothing_and_says_why() {
 }
 
 #[test]
+fn recording_refuses_an_unavailable_audio_source_before_transport_starts() {
+    use crate::model::{AudioInput, InputMonitor};
+    let (handle, _ports) = started();
+    let track = TrackId(2);
+    let send = |cmds| {
+        handle
+            .submit(tx(Author::User, At::Now, cmds))
+            .recv_timeout(WAIT)
+            .unwrap()
+    };
+    send(vec![
+        Command::AddAudioTrack {
+            name: "Vocals".into(),
+            role: None,
+        },
+        Command::SetAudioInput {
+            track,
+            input: Some(AudioInput {
+                device: "unavailable".into(),
+                channel: 1,
+                stereo: false,
+                monitor: InputMonitor::Off,
+            }),
+        },
+        Command::ArmTrack { track, armed: true },
+    ])
+    .unwrap();
+    let refused = send(vec![Command::RecordTimeline {
+        start: Some(Default::default()),
+    }])
+    .unwrap_err();
+    assert!(
+        matches!(refused, Refusal::Invalid(ref why) if why.contains("Vocals") && why.contains("audio input")),
+        "{refused:?}"
+    );
+    let view = handle.view();
+    assert!(!view.session.perf.playing);
+    assert!(view.session.perf.timeline_pass.is_none());
+}
+
+#[test]
 fn an_audio_input_change_invalidates_an_older_channel_edit_on_the_same_track() {
     use crate::model::{AudioInput, InputMonitor};
     let (handle, _ports) = started();

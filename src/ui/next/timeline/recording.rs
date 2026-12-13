@@ -188,6 +188,10 @@ impl LaneFrame<'_> {
                 origin,
                 end,
                 notes,
+                peaks: draft
+                    .as_ref()
+                    .and_then(|d| d.peaks.get(&track.id))
+                    .map_or(&[][..], Vec::as_slice),
             };
             let tint = if live { METER_CLIP } else { color };
             block.paint(ui, axis, lane, tint);
@@ -212,6 +216,7 @@ struct Strip<'a> {
     origin: u64,
     end: u64,
     notes: &'a [DraftNote],
+    peaks: &'a [crate::midi::record::Peak],
 }
 
 impl Strip<'_> {
@@ -229,6 +234,18 @@ impl Strip<'_> {
             Stroke::new(STROKE_WIDTH, color),
             StrokeKind::Inside,
         );
+        for peak in self.peaks {
+            if peak.at < self.origin || peak.at > self.end {
+                continue;
+            }
+            let radius = (peak.level.min(1.) * rect.height() * 0.45).max(HAIRLINE);
+            let center = rect.center().y;
+            paint.vline(
+                axis.x(at(peak.at)),
+                (center - radius)..=(center + radius),
+                Stroke::new(STROKE_WIDTH, color),
+            );
+        }
         let (low, high) = self
             .notes
             .iter()

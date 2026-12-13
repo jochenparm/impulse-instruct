@@ -24,17 +24,6 @@ pub(super) fn apply(
     if perf.audition.is_some() {
         return invalid("stop auditioning the take before changing recording controls");
     }
-    if matches!(
-        cmd,
-        Command::RecordScene { scene: Some(_) } | Command::RecordTimeline { start: Some(_) }
-    ) && perf
-        .arming
-        .tracks
-        .iter()
-        .any(|id| perf.arming.audio.contains_key(id))
-    {
-        return invalid("audio input monitoring is available, but this pass can only record MIDI");
-    }
     if matches!(cmd, Command::RecordScene { scene: None }) {
         perf.scene_pass = None;
         return Ok(());

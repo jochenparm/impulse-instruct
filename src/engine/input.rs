@@ -1,5 +1,6 @@
 //! Open each chosen device once off the audio thread. Its callback fans out
 //! the selected channels. Only the live output consumes monitor samples.
+pub(crate) mod capture;
 use super::{MixPlan, device, mix::Input};
 use crate::{
     conductor::{Handle, View},
@@ -38,6 +39,22 @@ impl Inputs {
         self.devices.read().unwrap().clone()
     }
 
+    pub(crate) fn recording(
+        &self,
+        track: &Track,
+        source: &AudioInput,
+    ) -> Result<Arc<capture::Tape>, String> {
+        let status = self
+            .status(track, source)
+            .ok_or_else(|| format!("{}: wait for the audio input to open", track.name))?;
+        if let Some(err) = status.error() {
+            return Err(format!("{}: {err}", track.name));
+        }
+        status
+            .tape
+            .ok_or_else(|| format!("{}: audio input is not armed", track.name))
+    }
+
     pub fn status(&self, track: &Track, source: &AudioInput) -> Option<Status> {
         self.active
             .read()
@@ -53,6 +70,7 @@ pub struct Status {
     owner: Arc<()>,
     source: AudioInput,
     meter: Arc<Meter>,
+    pub(crate) tape: Option<Arc<capture::Tape>>,
     error: Option<String>,
 }
 
@@ -93,6 +111,7 @@ struct Route {
     owner: Arc<()>,
     source: AudioInput,
     listen: bool,
+    armed: bool,
 }
 
 impl PartialEq for Route {
@@ -102,6 +121,7 @@ impl PartialEq for Route {
             && Arc::ptr_eq(&self.owner, &other.owner)
             && self.source == other.source
             && self.listen == other.listen
+            && self.armed == other.armed
     }
 }
 
@@ -120,6 +140,7 @@ fn routes(view: &View) -> Vec<Route> {
                 owner: track.allocation.clone(),
                 source: source.clone(),
                 listen,
+                armed,
             })
         })
         .collect()
@@ -129,6 +150,7 @@ struct Sink {
     channel: [usize; 2],
     meter: Arc<Meter>,
     samples: Option<Producer<[f32; 2]>>,
+    capture: Option<capture::Writer>,
 }
 
 struct Feed {
@@ -210,13 +232,15 @@ impl Callback {
         f32: FromSample<T>,
     {
         let data = data.as_slice::<T>().expect("configured input format");
+        let now = std::time::Instant::now();
+        let captured = now.checked_sub(latency).unwrap_or(now);
         for send in &mut self.outputs {
             let mut peak = 0f32;
             let mut missed = false;
             send.meter
                 .period
                 .store((data.len() / self.channels) as u32, Ordering::Relaxed);
-            for frame in data.chunks_exact(self.channels) {
+            let samples = data.chunks_exact(self.channels).map(|frame| {
                 let pair = send.channel.map(|i| {
                     let s = f32::from_sample(frame[i]);
                     if s.is_finite() { s } else { 0. }
@@ -225,6 +249,12 @@ impl Callback {
                 if let Some(tx) = &mut send.samples {
                     missed |= tx.push(pair).is_err();
                 }
+                pair
+            });
+            if let Some(writer) = &mut send.capture {
+                writer.write(captured, samples);
+            } else {
+                samples.for_each(drop);
             }
             if missed {
                 send.meter.overrun.store(true, Ordering::Release);
@@ -349,7 +379,9 @@ fn connect(
             });
             send
         });
+        let (capture, tape) = route.armed.then(|| capture::channel(rate)).unzip();
         devices.entry(&source.device).or_default().push(Sink {
+            capture,
             channel: [left, left + usize::from(source.stereo)],
             meter: meter.clone(),
             samples,
@@ -360,6 +392,7 @@ fn connect(
                 owner: route.owner.clone(),
                 source: source.clone(),
                 meter,
+                tape,
                 error: None,
             },
         );
@@ -414,6 +447,11 @@ pub(super) fn start(handle: Handle, rate: u32) -> Player {
                     && let Some(feeds) = pending.take()
                 {
                     let _ = send.push(feeds);
+                }
+                for status in inputs.active.read().unwrap().values() {
+                    if let Some(tape) = &status.tape {
+                        tape.trim();
+                    }
                 }
                 if refresh {
                     *inputs.devices.write().unwrap() = Arc::new(device::input_devices());
