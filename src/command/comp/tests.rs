@@ -681,6 +681,7 @@ fn audio_takes_share_one_reversible_edit_and_use_half_open_source_ranges() {
     use crate::model::{TakeId, audio::MediaRef};
     let pass = |v: f32| MediaRef::recorded(48000, vec![[v, -v]; 10]).unwrap();
     let command = |takes| Command::RecordAudioTakes {
+        timing: None,
         track: TRACK,
         name: "Lead".into(),
         len: 4,
@@ -755,4 +756,96 @@ fn audio_takes_share_one_reversible_edit_and_use_half_open_source_ranges() {
         .is_err()
     );
     assert!(apply(track(), &command(vec![newest]), &Author::User, 0).is_err());
+}
+
+fn audio_passes() -> Session {
+    let tracks = Command::AddAudioTrack {
+        name: "Voice".into(),
+        role: None,
+    };
+    let pass = |v: f32| crate::model::audio::MediaRef::recorded(48000, vec![[v, -v]; 10]).unwrap();
+    let record = Command::RecordAudioTakes {
+        timing: None,
+        track: TRACK,
+        name: "Lead".into(),
+        len: 4,
+        takes: vec![pass(0.25), pass(0.75)],
+    };
+    apply_tx(Session::default(), &transaction(vec![tracks, record]), 0)
+        .unwrap()
+        .session
+}
+
+#[test]
+fn no_edit_can_promote_a_missing_audio_take() {
+    use std::sync::Arc;
+    let mut s = audio_passes();
+    let track = Arc::make_mut(&mut s.project.tracks[0]);
+    let c = Arc::make_mut(&mut track.clips[0]);
+    Arc::make_mut(c.comp.as_mut().unwrap()).takes[0]
+        .audio
+        .as_mut()
+        .unwrap()
+        .pcm = None;
+    assert!(apply(s.clone(), &delete(2), &Author::User, 0).is_err());
+    assert!(apply(s.clone(), &pick(1, 1, 2), &Author::User, 0).is_err());
+    assert!(apply(s.clone(), &hear(Some(1)), &Author::User, 0).is_err());
+    assert!(apply(s, &delete(1), &Author::User, 0).is_ok());
+}
+
+#[test]
+fn audition_uses_the_original_audio_take_before_clip_edits() {
+    use crate::sequencer::render::compile_playback;
+    use std::sync::Arc;
+    let mut s = apply(audio_passes(), &hear(Some(1)), &Author::User, 0)
+        .unwrap()
+        .0;
+    let original = compile_playback(&s.project, &s.perf, None).tracks[0]
+        .audio
+        .clone();
+    assert!(original.is_some());
+    let track = Arc::make_mut(&mut s.project.tracks[0]);
+    let clip = Arc::make_mut(&mut track.clips[0]);
+    let audio = Arc::make_mut(clip.audio.as_mut().unwrap());
+    audio.reverse = true;
+    audio.start = 1;
+    assert_eq!(
+        original,
+        compile_playback(&s.project, &s.perf, None).tracks[0].audio
+    );
+}
+
+#[test]
+fn cuts_keep_the_recorded_timing_across_a_ramp_even_if_the_song_tempo_changes() {
+    use crate::model::{TempoChange, audio::TakeTiming};
+    use std::sync::Arc;
+    let mut s = audio_passes();
+    s.project.tempo.bpm = 120.;
+    s.project.tempo_changes = vec![TempoChange {
+        tick: 4,
+        bpm: 30.,
+        ramp: true,
+    }];
+    let timing = TakeTiming::at(&s.project, 0, 4);
+    let at = (timing.fraction(2., 4) * 10.).round() as usize;
+    assert_eq!(at, 3);
+    let track = Arc::make_mut(&mut s.project.tracks[0]);
+    let c = Arc::make_mut(&mut track.clips[0]);
+    Arc::make_mut(c.comp.as_mut().unwrap()).timing = Some(timing);
+    s.project.tempo_changes.clear();
+    let s = edit(s, pick(1, 0, 2));
+    let samples = &s
+        .project
+        .clip(CLIP)
+        .unwrap()
+        .1
+        .audio
+        .as_ref()
+        .unwrap()
+        .media
+        .pcm()
+        .unwrap()
+        .samples;
+    assert_eq!(samples[at - 1], [0.25, -0.25]);
+    assert_eq!(samples[at], [0.75, -0.75]);
 }

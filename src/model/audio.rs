@@ -159,6 +159,53 @@ impl MediaRef {
     }
 }
 
+/// The part of the tempo map that was heard while this audio was recorded.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct TakeTiming {
+    pub bpm: f64,
+    pub changes: Vec<super::TempoChange>,
+}
+
+impl TakeTiming {
+    pub(crate) fn at(project: &super::Project, start: u32, len: u32) -> Self {
+        let map = &project.tempo_changes;
+        let bpm = super::tempo::tempo_at(map, project.tempo.bpm, f64::from(start));
+        let mut changes = Vec::new();
+        for change in map.iter().filter(|c| c.tick > start) {
+            let tick = change.tick - start;
+            if tick >= len && !change.ramp {
+                break;
+            }
+            changes.push(super::TempoChange { tick, ..*change });
+            if tick >= len {
+                break;
+            }
+        }
+        Self { bpm, changes }
+    }
+
+    pub(crate) fn seconds(&self, ticks: f64) -> f64 {
+        super::tempo::seconds_between(&self.changes, self.bpm, 0., ticks)
+    }
+
+    pub(crate) fn fraction(&self, at: f64, len: u32) -> f64 {
+        self.seconds(at.clamp(0., f64::from(len))) / self.seconds(f64::from(len))
+    }
+
+    pub(crate) fn valid(&self) -> bool {
+        (20.0..=400.0).contains(&self.bpm)
+            && self
+                .changes
+                .iter()
+                .all(|c| c.tick > 0 && (20.0..=400.0).contains(&c.bpm))
+            && self
+                .changes
+                .iter()
+                .map(|c| c.tick)
+                .is_sorted_by(|a, b| a < b)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Fade {
     pub ticks: u32,

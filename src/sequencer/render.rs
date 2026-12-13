@@ -121,7 +121,7 @@ pub fn compile_playback(
                 let t = clip.comp.as_ref()?.take(id)?;
                 let audio = if let Some(source) = &t.audio {
                     let mut solo = clip.as_ref().clone();
-                    Arc::make_mut(solo.audio.as_mut()?).media = source.clone();
+                    solo.audio = Some(Arc::new(crate::model::AudioClip::new(source.clone())));
                     audio::Source::for_clip(owner, &solo)
                 } else {
                     None
