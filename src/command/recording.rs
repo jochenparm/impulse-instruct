@@ -1,0 +1,130 @@
+//! Only a musician can choose inputs or start and end a pass.
+use super::{
+    Author, Command, Performance, Project, Refusal, TrackId, invalid, writable, writable_track,
+};
+use crate::model::{PPQ, ScenePass, Slot};
+use std::sync::Arc;
+
+fn recording_inputs<'a>(
+    project: &Project,
+    perf: &'a mut Performance,
+    author: &Author,
+    track: TrackId,
+) -> Result<&'a mut crate::model::Arming, Refusal> {
+    writable_track(project, author, track)?;
+    if let Some(id) = perf.record.take() {
+        perf.arming.tracks.insert(id);
+    }
+    Ok(&mut perf.arming)
+}
+
+pub(super) fn apply(
+    project: &Project,
+    perf: &mut Performance,
+    cmd: &Command,
+    author: &Author,
+    at_tick: u64,
+) -> Result<(), Refusal> {
+    if author.automated() {
+        return invalid("only the user may arm or disarm a track or control recording");
+    }
+    if matches!(cmd, Command::RecordScene { scene: None }) {
+        perf.scene_pass = None;
+        return Ok(());
+    }
+    if perf.scene_pass.is_some() || (perf.recording() && !matches!(cmd, Command::Record { .. })) {
+        return invalid("stop the current take before changing recording inputs");
+    }
+    match cmd {
+        Command::Record { track } => {
+            if let Some(track) = track {
+                writable_track(project, author, *track)?;
+            }
+            perf.record = *track;
+            perf.arming.tracks.clear();
+        }
+        Command::ArmTrack { track, armed } => {
+            let arming = recording_inputs(project, perf, author, *track)?;
+            if *armed {
+                arming.tracks.insert(*track);
+            } else {
+                arming.tracks.remove(track);
+            }
+        }
+        Command::SetRecordInput { track, input } => {
+            use crate::model::{RecordInput, routing::MAX_NAME};
+            let arming = recording_inputs(project, perf, author, *track)?;
+            if let RecordInput::Port { name } = input
+                && (name.trim().is_empty() || name.len() > MAX_NAME)
+            {
+                return invalid(format!(
+                    "a MIDI input needs a name of 1 to {MAX_NAME} bytes"
+                ));
+            }
+            arming.inputs.insert(*track, input.clone());
+        }
+
+        Command::SetRecordSettings { settings } => {
+            if settings
+                .grid
+                .is_some_and(|grid| grid == 0 || grid > 4 * PPQ)
+            {
+                return invalid("choose an input grid from one tick to a whole note");
+            }
+            perf.arming.settings = *settings;
+        }
+        Command::RecordScene { scene: Some(scene) } => {
+            let row = project.scene(*scene).ok_or(Refusal::NoScene(*scene))?;
+            if !perf.has_armed() {
+                return invalid("arm at least one track before recording");
+            }
+            if let Some(id) = perf.record.take() {
+                perf.arming.tracks.insert(id);
+            }
+            let mut slots = std::collections::BTreeMap::new();
+            for id in perf.arming.tracks.iter().copied() {
+                let track = writable_track(project, author, id)?;
+                let playing = if let Some(&clip) = row.clips.get(&id) {
+                    writable(project, author, track, Some(clip))?;
+                    let Some(active) = perf
+                        .active
+                        .get(&id)
+                        .filter(|a| a.clip == clip && perf.playing)
+                    else {
+                        return invalid(format!(
+                            "launch {}’s clip first or choose an empty slot",
+                            track.name
+                        ));
+                    };
+                    let (_, source) = project.clip(clip).ok_or(Refusal::NoClip(clip))?;
+                    Some((source.clone(), active.launch))
+                } else {
+                    None
+                };
+                slots.insert(
+                    id,
+                    Slot {
+                        owner: track.allocation.clone(),
+                        playing,
+                    },
+                );
+            }
+            for (id, slot) in &slots {
+                perf.take_over(*id);
+                if slot.playing.is_none() {
+                    perf.active.remove(id);
+                }
+            }
+            perf.scene_pass = Some(Arc::new(ScenePass {
+                scene: *scene,
+                start: at_tick,
+                settings: perf.arming.settings,
+                allocation: row.allocation.clone(),
+                slots,
+            }));
+            perf.playing = true;
+        }
+        _ => unreachable!(),
+    }
+    Ok(())
+}

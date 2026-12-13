@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use crate::command::{At, Author, Command, MAX_CLIP_TICKS, NoteSpec, Session, Transaction};
 use crate::conductor::{Anchor, ClockStatus};
-use crate::midi::record::{Recording, Take};
+use crate::midi::record::{FinishedPass, Pass, Recording, Take};
 use crate::model::{MidiLane, MidiPoint, MidiShape, TrackId, routing::Msg};
 
 const BAR: u32 = 3_840;
@@ -203,12 +203,16 @@ fn expression_and_notes_share_one_take_origin_and_record_as_steps() {
     }
 }
 
-fn pressure_take() -> Recording {
-    let mut take = Take::new(TrackId(0));
+fn pressure_take(source: &Session) -> FinishedPass {
+    let mut session = source.clone();
+    session.perf.record = Some(TrackId(0));
+    session.perf.playing = true;
+    let mut take = Pass::begin(&session).unwrap();
     for (channel, value) in [(0, 12), (1, 120)] {
-        take.record(0.0, Msg::ChannelPressure { channel, value });
+        take.record(TrackId(0), 0.0, Msg::ChannelPressure { channel, value });
     }
     take.record(
+        TrackId(0),
         f64::from(MAX_CLIP_TICKS),
         Msg::ChannelPressure {
             channel: 0,
@@ -240,8 +244,7 @@ fn a_controller_only_take_allocates_its_own_clip_at_commit_and_undo_removes_it_a
         role: None,
     });
     let source = handle.view();
-    let owner = source.session.project.tracks[0].allocation.clone();
-    let take = pressure_take();
+    let take = pressure_take(&source.session);
     // This earlier edit consumes the ID observed when the take finished.
     submit(Command::AddClip {
         track: TrackId(0),
@@ -251,7 +254,7 @@ fn a_controller_only_take_allocates_its_own_clip_at_commit_and_undo_removes_it_a
         launch: None,
     });
     handle
-        .record_take(source.epoch(), owner, 1, take)
+        .record_take(source.epoch(), 1, take)
         .recv_timeout(wait)
         .unwrap()
         .unwrap();
@@ -299,14 +302,285 @@ fn a_late_take_cannot_land_on_a_reused_track_number() {
     };
     add("Keys");
     let source = handle.view();
-    let owner = source.session.project.tracks[0].allocation.clone();
     handle.undo().recv_timeout(wait).unwrap().unwrap();
     add("Strings");
     let replacement = handle.view();
     assert_eq!(replacement.session.project.tracks[0].id, TrackId(0));
-    let reply = handle.record_take(source.epoch(), owner, 1, pressure_take());
+    let reply = handle.record_take(source.epoch(), 1, pressure_take(&source.session));
     assert!(reply.recv_timeout(wait).unwrap().is_err());
     let after = handle.view();
     assert_eq!(after.session.project.rev, replacement.session.project.rev);
     assert!(after.session.project.tracks[0].clips.is_empty());
+}
+
+fn keys(name: &str) -> Command {
+    Command::AddTrack {
+        name: name.into(),
+        role: None,
+    }
+}
+
+fn attack(key: u8) -> Msg {
+    Msg::NoteOn {
+        channel: 0,
+        key,
+        velocity: 100,
+    }
+}
+
+#[test]
+fn one_scene_pass_keeps_leading_silence_and_undo_leaves_the_other_player_alone() {
+    use crate::model::{RecordSettings, SceneId};
+    let (handle, _ports, _) = crate::conductor::spawn(Session::default(), Box::new(|_| true));
+    let wait = Duration::from_secs(2);
+    let submit = |author, cmds| {
+        handle
+            .submit(Transaction {
+                author,
+                label: "Edit".into(),
+                at: At::Now,
+                cmds,
+            })
+            .recv_timeout(wait)
+            .unwrap()
+    };
+    let scene = SceneId(3);
+    let [a, b, c] = [TrackId(0), TrackId(1), TrackId(2)];
+    submit(
+        Author::User,
+        vec![
+            keys("Bass"),
+            keys("Lead"),
+            keys("Keys"),
+            Command::AddScene {
+                name: "Build".into(),
+            },
+        ],
+    )
+    .unwrap();
+    let start = Command::RecordScene { scene: Some(scene) };
+    assert!(submit(Author::User, vec![start.clone()]).is_err());
+    let settings = Command::SetRecordSettings {
+        settings: RecordSettings {
+            grid: Some(240),
+            replace: false,
+        },
+    };
+    submit(
+        Author::User,
+        vec![
+            Command::ArmTrack {
+                track: a,
+                armed: true,
+            },
+            Command::ArmTrack {
+                track: b,
+                armed: true,
+            },
+            settings.clone(),
+        ],
+    )
+    .unwrap();
+    for author in [Author::Mcp, Author::Agent("Producer".into())] {
+        assert!(submit(author.clone(), vec![start.clone()]).is_err());
+        assert!(submit(author, vec![settings.clone()]).is_err());
+    }
+    submit(Author::User, vec![start]).unwrap();
+    let view = handle.view();
+    let mut pass = Pass::begin(&view.session).unwrap();
+    for cmd in [
+        Command::Stop,
+        Command::RecordScene { scene: None },
+        Command::LaunchScene { scene },
+        Command::RemoveScene { scene },
+    ] {
+        assert!(submit(Author::Mcp, vec![cmd]).is_err());
+    }
+    pass.record(a, -0.5, attack(30));
+    pass.record(a, 236., attack(36));
+    pass.record(b, BAR as f64 + 270., attack(64));
+    pass.record(c, 20., attack(80));
+    pass.record(
+        b,
+        4820.,
+        Msg::ChannelPressure {
+            channel: 0,
+            value: 49,
+        },
+    );
+    submit(
+        Author::Agent("Producer".into()),
+        vec![
+            Command::AddClip {
+                track: c,
+                name: None,
+                bars: None,
+                notes: None,
+                launch: None,
+            },
+            Command::SetSceneClip {
+                scene,
+                track: c,
+                clip: Some(crate::model::ClipId(4)),
+            },
+        ],
+    )
+    .unwrap();
+    assert!(
+        handle.undo().recv_timeout(wait).unwrap().is_none(),
+        "history moved under the active take"
+    );
+    assert!(pass.active(&handle.view().session));
+    submit(Author::User, vec![Command::Stop]).unwrap();
+    let finished = pass.finish(5000., four()).unwrap();
+    handle
+        .record_take(view.epoch(), 1, finished.clone())
+        .recv_timeout(wait)
+        .unwrap()
+        .unwrap();
+    let after = handle.view();
+    // A delayed duplicate must not fill a slot somebody already took.
+    assert!(
+        handle
+            .record_take(view.epoch(), 2, finished)
+            .recv_timeout(wait)
+            .unwrap()
+            .is_err()
+    );
+    assert_eq!(handle.view().session.project.rev, after.session.project.rev);
+    use crate::projects::{
+        file::Content,
+        folder::{files, read},
+    };
+    let content = Content::of(&after.session.project, &after.session.perf, Vec::new());
+    let saved = files(&content).unwrap();
+    let reopened = read(&saved).unwrap();
+    assert_eq!(content, reopened);
+    assert!(!reopened.perf.has_armed());
+    assert!(reopened.perf.scene_pass.is_none());
+    let project = &after.session.project;
+    let row = project.scene(scene).unwrap();
+    assert_eq!(row.clips.len(), 3);
+    for (id, key, start) in [(a, 36, 240), (b, 64, BAR + 240)] {
+        let (owner, clip) = project.clip(row.clips[&id]).unwrap();
+        assert_eq!(owner.id, id);
+        assert_eq!(clip.len, 2 * BAR);
+        assert_eq!(clip.notes.len(), 1);
+        assert_eq!((clip.notes[0].pitch, clip.notes[0].start), (key, start));
+    }
+    assert_eq!(
+        project.clip(row.clips[&b]).unwrap().1.midi[0].point.tick,
+        4820
+    );
+    assert_eq!(
+        handle.undo().recv_timeout(wait).unwrap().as_deref(),
+        Some("Record")
+    );
+    let undone = handle.view();
+    assert_eq!(
+        undone.session.project.scene(scene).unwrap().clips,
+        [(c, crate::model::ClipId(4))].into()
+    );
+    assert!(undone.session.project.track(a).unwrap().clips.is_empty());
+    assert!(undone.session.project.track(b).unwrap().clips.is_empty());
+    assert!(undone.session.perf.armed(b));
+    assert_eq!(
+        handle.redo().recv_timeout(wait).unwrap().as_deref(),
+        Some("Record")
+    );
+    let redone = handle.view();
+    assert_eq!(
+        Content::of(&redone.session.project, &redone.session.perf, Vec::new()),
+        reopened
+    );
+}
+
+#[test]
+fn a_playing_clip_wraps_overdubs_and_replace_clears_its_old_expression() {
+    use crate::command::apply;
+    use crate::model::{ClipId, RecordSettings, SceneId};
+    let track = TrackId(0);
+    let clip = ClipId(1);
+    let scene = SceneId(2);
+    let mut base = Session::default();
+    let lane = MidiLane::PitchBend;
+    for cmd in [
+        keys("Lead"),
+        Command::AddClip {
+            track,
+            name: None,
+            bars: None,
+            notes: Some(vec![note(0, 120, 60, 90)]),
+            launch: None,
+        },
+        Command::SetMidiLane {
+            clip,
+            lane,
+            points: vec![MidiPoint::new(0, 200, MidiShape::Step)],
+            allow_tail: false,
+        },
+        Command::AddScene {
+            name: "Build".into(),
+        },
+        Command::SetSceneClip {
+            scene,
+            track,
+            clip: Some(clip),
+        },
+        Command::ArmTrack { track, armed: true },
+    ] {
+        base = apply(base, &cmd, &Author::User, 0).unwrap().0;
+    }
+    let record = Command::RecordScene { scene: Some(scene) };
+    assert!(apply(base.clone(), &record, &Author::User, 0).is_err());
+    for replace in [false, true] {
+        let mut s = base.clone();
+        let launch = 300;
+        let start = launch + u64::from(BAR);
+        for (tick, cmd) in [
+            (launch, Command::LaunchScene { scene }),
+            (
+                launch,
+                Command::SetRecordSettings {
+                    settings: RecordSettings {
+                        replace,
+                        grid: None,
+                    },
+                },
+            ),
+            (start, record.clone()),
+        ] {
+            s = apply(s, &cmd, &Author::User, tick).unwrap().0;
+        }
+        let mut pass = Pass::begin(&s).unwrap();
+        assert!(
+            apply(
+                s.clone(),
+                &Command::WriteNotes {
+                    clip,
+                    notes: vec![]
+                },
+                &Author::Mcp,
+                start
+            )
+            .is_err()
+        );
+        pass.record(track, start as f64 + 2. * f64::from(BAR) + 30., attack(64));
+        let end = start + 2 * u64::from(BAR) + 200;
+        let finished = pass.finish(end as f64, four()).unwrap();
+        s = apply(s, &Command::RecordScene { scene: None }, &Author::User, end)
+            .unwrap()
+            .0;
+        assert!(s.perf.playing);
+        assert!(!s.perf.recording());
+        let next = crate::command::apply_tx(s, &finished.into_edit(2, 3).1, end)
+            .unwrap()
+            .session;
+        let (_, part) = next.project.clip(clip).unwrap();
+        assert_eq!(part.len, BAR);
+        assert_eq!(part.notes.len(), if replace { 1 } else { 2 });
+        assert_eq!(part.midi.is_empty(), replace);
+        let last = part.notes.last().unwrap();
+        assert_eq!((last.pitch, last.start, last.len), (64, 30, 170));
+    }
 }

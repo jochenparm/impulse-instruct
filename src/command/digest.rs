@@ -536,6 +536,11 @@ pub fn describe(cmd: &Command, project: &Project) -> String {
             Some(track) => format!("armed {} for recording", track_name(*track)),
             None => "stopped recording".into(),
         },
+        Command::SetRecordSettings { .. } => "set recording options".into(),
+        Command::RecordScene { scene } => match scene {
+            Some(id) => format!("started recording scene {}", id.0),
+            None => "finished recording".into(),
+        },
         Command::ArmTrack { track, armed } => {
             let action = if *armed { "armed" } else { "disarmed" };
             format!("{action} {}", track_name(*track))

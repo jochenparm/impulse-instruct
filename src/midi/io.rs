@@ -24,7 +24,7 @@ use rtrb::Producer;
 use super::clock_sync::{Follower, Sender as ClockSender};
 use super::device_monitor::PortProfile;
 use super::monitor::{Dir, Flow, NamedTap, PortNames, TRACK_CLIENT, Tap};
-use super::record::Take;
+use super::record::Pass;
 use super::router::{End, Key, LearnTarget, PortInfo, RouterStatus, Table, VirtualPort};
 use super::rules::Held;
 use super::seq::{Addr, Client, Message};
@@ -331,7 +331,7 @@ struct Routing {
     learning: Option<(u64, LearnTarget)>,
     /// What is being recorded, and where the song was last heard.
     epoch: u64,
-    take: Option<(Arc<()>, Take)>,
+    take: Option<Pass>,
     take_end: f64,
     takes: u32,
     /// The conductor's answer to the last take's clip, until it comes.
@@ -905,12 +905,11 @@ impl Routing {
     }
 
     fn record(&mut self, to: &End, msg: Msg, when: Instant) {
-        if let (End::Track(track), Some((_, take))) = (to, self.take.as_mut())
-            && take.track == *track
+        if let (End::Track(track), Some(take)) = (to, self.take.as_mut())
             && self.shared.metronome.accepts(when)
             && let Some(anchor) = self.shared.clock.anchor()
         {
-            take.record(anchor.tick_at(when), msg);
+            take.record(*track, anchor.tick_at(when), msg);
         }
     }
 
@@ -928,30 +927,28 @@ impl Routing {
     /// Start a take when the song plays with a track armed, and turn it
     /// into a clip when the song stops or the arming changes.
     fn follow_take(&mut self, view: &View) {
-        let playing = view.session.perf.playing;
-        let recording = view
-            .session
-            .perf
-            .record
-            .filter(|_| playing)
-            .and_then(|id| view.session.project.track(id));
-        if let Some(anchor) = self.shared.clock.anchor().filter(|_| playing) {
+        if let Some(anchor) = self
+            .shared
+            .clock
+            .anchor()
+            .filter(|_| view.session.perf.playing)
+        {
             self.take_end = anchor.tick_at(Instant::now());
         }
-        if let (Some((owner, take)), Some(track)) = (&self.take, recording)
-            && take.track == track.id
-            && Arc::ptr_eq(owner, &track.allocation)
+        if self
+            .take
+            .as_ref()
+            .is_some_and(|take| take.active(&view.session))
         {
             return;
         }
-        if let Some((owner, take)) = self.take.take() {
-            let grid = view.bars(self.take_end);
-            if let Some(clip) = take.finish(self.take_end, grid) {
-                self.takes += 1;
-                self.landing = Some(self.handle.record_take(self.epoch, owner, self.takes, clip));
-            }
+        if let Some(take) = self.take.take()
+            && let Some(pass) = take.finish(self.take_end, view.bars(self.take_end))
+        {
+            self.takes += 1;
+            self.landing = Some(self.handle.record_take(self.epoch, self.takes, pass));
         }
-        self.take = recording.map(|t| (t.allocation.clone(), Take::new(t.id)));
+        self.take = Pass::begin(&view.session);
     }
 
     fn send(&mut self, client: &Client, to: &End, msg: Msg) {
