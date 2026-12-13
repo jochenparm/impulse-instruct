@@ -247,6 +247,7 @@ pub(super) fn playback(take: &Take, pass: &TimelinePass, now: u64) -> Option<Vec
                 len,
                 duration: Some(len),
                 offset: 0,
+                audio: None,
                 notes: spec.materialize_notes(len).ok()?.into(),
                 midi: MidiEvent::lanes(&spec.midi).into(),
                 automation: Default::default(),

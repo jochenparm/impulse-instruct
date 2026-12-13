@@ -40,7 +40,7 @@ use crate::audio::limiter::{SAFETY, StereoLimiter};
 use crate::clock::Timed;
 use crate::conductor::{Anchor, ClockMsg, ClockPorts, Shared};
 use crate::model::PPQ;
-use crate::sequencer::render::{Events, PlaybackSnapshot, RenderState, bpm_at, render_with_live};
+use crate::sequencer::render::{Events, PlaybackSnapshot, RenderState, bpm_at, render_into};
 
 /// Share of a block's period the engine waits for the chains.
 pub const DEADLINE: f64 = 0.85;
@@ -395,14 +395,25 @@ impl Engine {
         let was_playing = self.state.playing;
         let epoch = self.state.epoch_at_block_start(cur, next);
         self.events.set_mix_plan(self.plan.epoch);
-        let switched = render_with_live(
-            cur,
-            next,
+        let plan = &mut *self.plan;
+        for strip in &mut plan.strips {
+            strip.input.clear(frames);
+        }
+        let switched = render_into(
+            (cur, next),
             &mut self.state,
             frames as u32,
             sr,
             &mut self.events,
             self.clock.live_for_block(epoch),
+            &mut |piece| {
+                if piece.epoch() == plan.epoch
+                    && let Some(&index) = plan.audio.get(&piece.track())
+                    && let mix::Input::Audio(voice) = &mut plan.strips[index].input
+                {
+                    voice.write(piece, start_sample, frames, sr as u32);
+                }
+            },
         );
         if was_playing && !self.state.playing {
             self.shared
@@ -507,9 +518,6 @@ impl Engine {
         }
         let pcm = &mut self.pcm;
         let parallel = self.parallel;
-        for strip in strips.iter_mut() {
-            strip.input.clear(frames);
-        }
         use routing::{Key, Node};
         for layer in layers.iter() {
             if parallel {

@@ -479,6 +479,9 @@ pub fn mix_plan(project: &Project, running: &[Running], taps: &Taps, fed: &Feeds
                     return Some((t, Some(chain), latency, Input::Instrument));
                 }
                 Some(_) => Input::Instrument,
+                None if t.is_audio() => {
+                    Input::Audio(crate::sequencer::render::audio::Voice::new(MAX_FRAMES))
+                }
                 None if t.is_group() => Input::Group([vec![0.; MAX_FRAMES], vec![0.; MAX_FRAMES]]),
                 None => Input::External(fed.get(&t.id)?.clone()),
             };
@@ -530,7 +533,7 @@ pub fn mix_plan(project: &Project, running: &[Running], taps: &Taps, fed: &Feeds
     let track_latency = routing.tracks;
     let master_latency = master.as_ref().map_or(0, |m| m.1);
     let latency = routing.master + master_latency;
-    let strips = tracks
+    let strips: Vec<Strip> = tracks
         .into_iter()
         .map(|(t, mut chain, _, input)| {
             let mut pre_sends = Vec::new();
@@ -609,6 +612,12 @@ pub fn mix_plan(project: &Project, running: &[Running], taps: &Taps, fed: &Feeds
     MixPlan {
         lifetime: Arc::default(),
         positions: Default::default(),
+        audio: strips
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| matches!(s.input, Input::Audio(_)))
+            .map(|(i, s)| (s.track, i))
+            .collect(),
         strips,
         layers: routing.layers,
         keys,
@@ -2054,7 +2063,7 @@ fn project_slots<'p>(project: &'p Project, fed: Option<&Feeds>) -> BTreeMap<Slot
                 (strip, plugin, Some(instrument.instance())),
             );
             inserts(&mut wanted, strip, &t.inserts);
-        } else if t.is_group() || fed.is_none_or(|fed| fed.contains_key(&t.id)) {
+        } else if !t.is_midi() || fed.is_none_or(|fed| fed.contains_key(&t.id)) {
             // Folder snapshots include dormant MIDI effects. An audio feed
             // without an instrument only wakes the track's audio effects.
             let first = if fed.is_some() {
@@ -3704,6 +3713,7 @@ fn plan_inputs(
             t.id,
             Arc::as_ptr(&t.allocation),
             t.is_group(),
+            t.is_audio(),
             t.parent,
             t.instrument.as_ref().map(|i| i.bypass),
             t.mix.solo,

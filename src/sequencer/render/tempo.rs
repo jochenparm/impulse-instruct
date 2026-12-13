@@ -35,6 +35,25 @@ pub fn pace_at(snap: &PlaybackSnapshot, tick: f64, sample_rate: f64) -> Pace {
 pub fn samples_between(snap: &PlaybackSnapshot, from: f64, to: f64, sample_rate: f64) -> f64 {
     let mut at = from;
     let mut samples = 0.0;
+    let mut to = to;
+    // Chasing a clip after a seek must not walk every previous repeat.
+    if let Some(song) = snap.song.as_ref().filter(|s| s.looped)
+        && !snap.tempo_changes.is_empty()
+    {
+        let period = (song.length - song.loop_from) as f64;
+        let first = (song.start + song.length) as f64;
+        let repeats = ((to - from.max(first)) / period).floor();
+        if repeats > 0.0 {
+            let duration = crate::model::tempo::seconds_between(
+                &snap.tempo_changes,
+                snap.tempo.bpm,
+                song.loop_from as f64,
+                song.length as f64,
+            );
+            samples = repeats * duration * sample_rate;
+            to -= repeats * period;
+        }
+    }
     while at < to {
         let end = next_tempo_change(snap, at)
             .filter(|&next| next > at)
@@ -58,10 +77,11 @@ pub(super) fn next_tempo_change(snap: &PlaybackSnapshot, tick: f64) -> Option<f6
     };
     let next = snap
         .tempo_changes
-        .iter()
-        .map(|c| f64::from(c.tick))
-        .find(|&at| at > position)
-        .map(|at| tick + (at - position));
+        .partition_point(|c| f64::from(c.tick) <= position);
+    let next = snap
+        .tempo_changes
+        .get(next)
+        .map(|c| tick + (f64::from(c.tick) - position));
     match (next, ends) {
         (Some(next), Some(ends)) => Some(next.min(ends)),
         (next, ends) => next.or(ends),

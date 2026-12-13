@@ -2,6 +2,7 @@
 //! lines that keep every path equally late, and how one chain of plugins
 //! runs for one block.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -22,7 +23,7 @@ use super::routing::{Key, Node};
 use super::{StripStatus, automation};
 use crate::model::routing::Msg;
 use crate::model::{BusId, InsertId, TrackId};
-use crate::sequencer::render::{EventKind, OutEvent};
+use crate::sequencer::render::{EventKind, OutEvent, audio::Voice};
 
 fn align_input(
     delay: &mut automation::Lag<[f32; 2]>,
@@ -124,14 +125,18 @@ pub(super) enum Input {
     Instrument,
     External(Arc<PcmRing>),
     Group([Vec<f32>; 2]),
+    Audio(Voice),
 }
 
 impl Input {
     pub fn clear(&mut self, frames: usize) {
-        if let Self::Group(sum) = self {
-            for side in sum {
-                side[..frames].fill(0.);
-            }
+        let channels = match self {
+            Self::Group(sum) => sum,
+            Self::Audio(voice) => &mut voice.samples,
+            _ => return,
+        };
+        for side in channels {
+            side[..frames].fill(0.);
         }
     }
 
@@ -142,7 +147,10 @@ impl Input {
                 ring.read_into(mono);
                 Some([mono, mono])
             }
-            Self::Group([l, r]) => Some([&l[..mono.len()], &r[..mono.len()]]),
+            Self::Group([l, r])
+            | Self::Audio(Voice {
+                samples: [l, r], ..
+            }) => Some([&l[..mono.len()], &r[..mono.len()]]),
         }
     }
 }
@@ -325,6 +333,7 @@ pub struct MixPlan {
     pub(super) lifetime: Arc<()>,
     pub(super) positions: automation::Positions,
     pub strips: Vec<Strip>,
+    pub(super) audio: BTreeMap<TrackId, usize>,
     /// Each layer can run in parallel once the preceding layers have finished.
     pub(super) layers: Vec<Vec<Node>>,
     pub(super) keys: Vec<Key>,
@@ -344,6 +353,7 @@ impl Default for MixPlan {
             lifetime: Arc::default(),
             positions: Default::default(),
             strips: Vec::new(),
+            audio: BTreeMap::new(),
             layers: Vec::new(),
             keys: Vec::new(),
             buses: Vec::new(),
@@ -386,6 +396,9 @@ impl MixPlan {
             let Some(before) = old.strips.iter_mut().find(|o| o.track == strip.track) else {
                 continue;
             };
+            if let (Input::Audio(new), Input::Audio(old)) = (&mut strip.input, &before.input) {
+                new.adopt(old);
+            }
             if let Some(new) = &mut strip.chain {
                 new.adopt(before.chain.as_mut());
                 // A release through a changed MIDI path may reach a different
