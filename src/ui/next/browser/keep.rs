@@ -8,12 +8,22 @@ use egui::Ui;
 
 pub(super) struct SoundDraft {
     instance: InsertInstance,
-    pub(super) open: bool,
+    open: bool,
     name: String,
     tags: String,
 }
 
 impl Browser {
+    // Discard a replaced instrument's draft before reserving space for its fields.
+    pub(super) fn keep_open(&mut self, track: Option<&Track>) -> bool {
+        self.save = self.save.take().filter(|draft| {
+            track
+                .and_then(|t| t.instrument.as_ref())
+                .is_some_and(|i| i.instance() == draft.instance)
+        });
+        self.save.as_ref().is_some_and(|draft| draft.open)
+    }
+
     pub(super) fn keep_button(&mut self, ui: &mut Ui, epoch: u64, instrument: &Instrument) {
         let instance = instrument.instance();
         let open = self
@@ -50,7 +60,7 @@ impl Browser {
         busy: bool,
     ) {
         let Some(draft) = &mut self.save else { return };
-        // Reinstalling the same plugin can leave both the track and the plugin key unchanged.
+        // The destination chooser above the fields can change the track in this frame.
         let Some(instrument) = track
             .instrument
             .as_ref()
@@ -59,9 +69,6 @@ impl Browser {
             self.save = None;
             return;
         };
-        if !draft.open {
-            return;
-        }
         for (id, name, value) in [
             ("browser.save.name", "Sound name", &mut draft.name),
             (

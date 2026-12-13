@@ -234,8 +234,8 @@ pub(super) fn show(
     // example, a just-created track gains its destination and Load buttons).
     // Only opening an editor deliberately gives the inspector more height.
     let available = (ui.available_height() - ui.spacing().item_spacing.y).max(0.0);
-    let editor = browser.save.as_ref().is_some_and(|draft| draft.open)
-        || matches!(browser.selected, Some((Group::Files, _)));
+    let keep_open = browser.keep_open(detail::target_track(project, selection.focus));
+    let editor = keep_open || matches!(browser.selected, Some((Group::Files, _)));
     let inspector = browser.selected.is_some()
         || editor
         || !browser.message.is_empty()
@@ -269,7 +269,7 @@ pub(super) fn show(
             .show(ui, |ui| {
                 super::style::inner_card().show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
-                    details.show(ui, browser);
+                    details.show(ui, browser, keep_open);
                     if !browser.message.is_empty() {
                         ui.label(&browser.message);
                     }

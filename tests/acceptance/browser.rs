@@ -296,6 +296,7 @@ fn ci_next_browser_sound_library() {
         let (_, v, _) = step02::live_and_assumed(a, "gain")?;
         step02::same(v, 0.25).then_some(())
     });
+    let collapsed_top = app.by_id("browser.actions.viewport").bounds.unwrap()[1];
     app.click(&app.by_id("browser.save.form"));
     app.click(&app.by_id("browser.save.name"));
     app.type_text("Round sub");
@@ -325,18 +326,22 @@ fn ci_next_browser_sound_library() {
         let (_, v, _) = step02::live_and_assumed(a, "gain")?;
         step02::same(v, 0.8).then_some(())
     });
+    app.by_id("browser.save.name");
     app.click(&app.by_id("browser.load"));
     app.until("the kept state restored the gain", 15.0, |a| {
         let (_, v, _) = step02::live_and_assumed(a, "gain")?;
         step02::same(v, 0.25).then_some(())
     });
-    if app.tree().by_id("browser.save.name").is_some() {
-        app.click(&app.by_id("browser.save.form"));
-    }
-    app.until("the keep fields close", 5.0, |a| {
-        a.tree().by_id("browser.save.name").is_none().then_some(())
+    let preview = app.until("the replaced instrument's keep fields close", 5.0, |a| {
+        let tree = a.tree();
+        tree.by_id("browser.save.name").is_none().then_some(())?;
+        assert_eq!(
+            tree.by_id("browser.actions.viewport")?.bounds?[1],
+            collapsed_top
+        );
+        tree.by_id("browser.preview").cloned()
     });
-    app.click(&app.by_id("browser.preview"));
+    app.click(&preview);
     app.by_id("browser.waveform");
     search(&app, "");
     app.click(&app.by_id("browser.group.effects"));
