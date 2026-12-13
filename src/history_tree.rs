@@ -218,6 +218,10 @@ impl<T> HistoryTree<T> {
         Ok(tree)
     }
 
+    pub(crate) fn next_id(&self) -> u64 {
+        self.next_id
+    }
+
     /// A landed change: a new child of the cursor, which moves to it. When
     /// the cursor had children already this is a new branch; redo from the
     /// parent now goes here. Returns the new step's id, never used before.

@@ -188,6 +188,58 @@ fn ci_next_history_sound() {
 }
 
 #[test]
+#[ignore = "opens a native plugin window on a private display and loads a cold history step"]
+fn ci_next_history_cold_editor() {
+    use crate::step02::{add_track, held, load_instrument, open_editor};
+
+    let app = App::start(Opts::default());
+    add_track(&app);
+    load_instrument(&app, "KM Test Sine");
+    open_editor(&app);
+    let title = "Track 1: KM Test Sine";
+    let editor = app.plugin_window(title);
+    app.until_painted(&editor, (0, 0), editor.size);
+    let pid = || {
+        app.get("/api/engine").1["strips"][0]["pid"]
+            .as_u64()
+            .unwrap()
+    };
+    let helper = pid();
+    command(&app, json!({"cmd":"set_tempo","bpm":91}));
+    let destination = history(&app)["current"].clone();
+    for i in 0..200 {
+        command(&app, json!({"cmd":"set_tempo","bpm":100 + i % 40}));
+    }
+    command(&app, json!({"cmd":"set_tempo","bpm":166}));
+    // Let the writer reach the last edit before timing the single Go To request.
+    let path = app.dir.join("data/projects/Untitled/project.json");
+    app.until("the final tempo in the project folder", 120.0, |_| {
+        let project: Value = serde_json::from_slice(&std::fs::read(&path).ok()?).ok()?;
+        (project["tempo"]["bpm"] == 166.0).then_some(())
+    });
+    assert!(
+        steps(&history(&app))
+            .iter()
+            .any(|s| s["id"] == destination && s["has_snapshot"] == false)
+    );
+    let (status, reply) = app.post("/api/history/goto", json!({"step": destination}));
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(state(&app)["tempo"]["bpm"], 91.0);
+    assert_eq!(pid(), helper);
+    assert_eq!(app.plugin_window(title).id, editor.id);
+    app.drag_in(&editor, (4, 32), (188, 0));
+    app.until("the first native edit on the restored step", 10.0, |a| {
+        (held(a)["1"] == 0.75).then_some(())
+    });
+    let tree = history(&app);
+    assert!(
+        steps(&tree)
+            .iter()
+            .any(|s| s["id"] == tree["current"] && s["parent"] == destination)
+    );
+}
+
+#[test]
 #[ignore = "runs the real window on a private display and reopens its project"]
 fn ci_next_history_restart_keeps_the_branch() {
     let app = App::start(Opts::default());
