@@ -60,6 +60,8 @@ Choose **MIDI** beside the piano-roll tools to show two lanes below velocity. Pi
 
 For clip automation, select **Automation** in the Clip editor, then choose an instrument or insert parameter. Click the graph to place or select a point, adjust its tick and value, and choose **Apply point**. Values use the plugin's own units. Each edit is one undo step. Saved lanes remain editable when the plugin is offline.
 
+Timeline automation follows absolute song ticks through gaps and loops. An enabled lane takes precedence over the same parameter's clip envelope. Disable it or launch a live clip or Scene on that track to hear the clip envelope again. **Back to Timeline** restores the track lanes.
+
 To transpose notes or add an arpeggiator, select a track and choose a plugin marked **MIDI** under **Effects** in the Browser. You can also drag it onto the track or its device chain. Each block passes through the MIDI effects, the instrument and then the audio effects. A MIDI effect waits for an instrument on that track. Bypassing or reordering MIDI effects releases held notes.
 
 Open **Studio → Mixer routing** to add up to seven inserts to a track, bus or the master. MIDI and audio effects share the seven slots on a track. Buses and the master take audio effects only. Track sends feed buses after the fader by default. Choose **Pre** on a send to feed it before volume and pan. The mixer compensates for plugin latency across each path. Choose **Reload** on a crashed instrument’s card in **Devices** to restore its last sound.
@@ -226,6 +228,10 @@ On by default at `http://127.0.0.1:8765` (`--port`, `--no-api`). Requests from a
 Connect an MCP client using Streamable HTTP at `http://127.0.0.1:8765/mcp`. Editing tools take named arguments. Arming and recording are musician controls. Neither MCP clients nor band members can arm a track, start or stop a take, or switch projects while a track is armed. During this time, use the window for Undo, Redo and Go To. You can still arm a track through HTTP or OSC with `record`. `get_project` reads the arrangement and performance. `list_projects`, `open_project`, `new_project`, `checkpoint_project`, `duplicate_project` and `rename_project` work by name; a refusal comes back with its reason. `get_log` accepts a revision in `since`. Use `apply_transaction` with `label`, `cmds` and optional `at` to group changes in one undo step; give it the `epoch` from `get_project` to have it refused once another project is open. Its default is the next bar during playback. A refused operation returns the conductor's reason as a tool error.
 
 Use `set_send_tap` with `{"track":0,"bus":2,"tap":"pre"}` to change an existing send. Choose `"post"` for the default. Changing the level with `set_send` preserves this choice.
+
+Use `set_timeline_automation` to replace one lane. For example, `{"track":0,"target":{"kind":"volume"},"points":[{"tick":0,"value":0},{"tick":3840,"value":1}]}` fades in over four quarter notes. The lane holds its first and last values beyond the points. Each point can set `curve` from −1 (slow start) through 0 (straight) to 1 (fast start).
+
+Volume and `{"kind":"send","bus":2}` use linear levels from 0 to 2. Pan ranges from −1 to 1. For a plugin use `{"kind":"parameter","id":7}` with values in plugin units. Add `"insert":4` inside the target for insert 4. Set `enabled` or `mode` (`read`, `write`, `latch` or `touch`) without points to keep the current line. An empty points array removes it.
 
 For a musician's MIDI controller, send these commands to `POST /api/cmd/<name>` or over OSC. Recording choices last for the current project session.
 
