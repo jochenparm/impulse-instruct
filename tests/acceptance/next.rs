@@ -284,8 +284,11 @@ fn ci_window_menus_and_shortcuts() {
     app.type_text("library");
     app.until("only matching shortcuts remain", 5.0, |app| {
         let tree = app.tree();
-        (tree.by_id("help.view.library").is_some() && tree.by_id("help.edit.undo").is_none())
-            .then_some(())
+        (tree.by_id("help.view.library").is_some()
+            && tree.by_id("help.view.library_search").is_some()
+            && tree.by_id("help.view.search").is_some()
+            && tree.by_id("help.edit.undo").is_none())
+        .then_some(())
     });
     app.until(
         "the filtered sheet shrinks below its stationary search field",
@@ -301,6 +304,7 @@ fn ci_window_menus_and_shortcuts() {
         ("Ctrl+K", "help.view.ask"),
         ("push-to-talk", "help.view.talk"),
         ("F9", "help.view.talk"),
+        ("Ctrl+F", "help.view.library_search"),
         ("Search the library", "help.view.search"),
         ("Slash", "help.view.search"),
         ("/", "help.view.search"),

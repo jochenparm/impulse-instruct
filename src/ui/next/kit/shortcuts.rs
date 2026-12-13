@@ -156,6 +156,30 @@ pub(crate) struct Binding {
 }
 
 impl Binding {
+    /// egui's consume_shortcut accepts extra Shift and Alt modifiers.
+    /// Match each key event exactly, as the menu shortcut dispatcher does.
+    pub fn consume_exact(self, input: &mut egui::InputState) -> bool {
+        let mut matched = false;
+        input.events.retain(|event| {
+            let Event::Key {
+                key,
+                modifiers,
+                pressed: true,
+                repeat,
+                ..
+            } = event
+            else {
+                return true;
+            };
+            if self.key.logical_key == *key && modifiers.matches_exact(self.key.modifiers) {
+                matched |= !repeat;
+                return false;
+            }
+            true
+        });
+        matched
+    }
+
     pub fn keycap(self, ctx: &Context) -> String {
         if self.key.modifiers.is_none() {
             self.key.logical_key.symbol_or_name().into()
@@ -175,6 +199,11 @@ pub(crate) const TALK: Binding = Binding {
     label: "Push-to-talk (hold)",
     key: KeyboardShortcut::new(Modifiers::NONE, Key::F9),
 };
+pub(crate) const LIBRARY_SEARCH: Binding = Binding {
+    id: "view.library_search",
+    label: "Open and search the library",
+    key: KeyboardShortcut::new(CMD, Key::F),
+};
 pub(crate) const SEARCH: Binding = Binding {
     id: "view.search",
     label: "Search the library (while open)",
@@ -190,7 +219,7 @@ pub(crate) fn bindings(group: &str) -> impl Iterator<Item = Binding> {
         })
     });
     menu.chain(
-        [ASK, TALK, SEARCH]
+        [ASK, TALK, LIBRARY_SEARCH, SEARCH]
             .into_iter()
             .filter(move |_| group == "View"),
     )
