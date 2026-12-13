@@ -1,63 +1,41 @@
-//! The MIDI monitor, for the window to mount: what came in and went out,
-//! newest last, filtered by direction and kind; statistics per port (an
-//! incoming clock's tempo and jitter, notes left hanging); capture to a
-//! file; panic; which track records; and the controllers bound to plugin
-//! parameters.
+//! MIDI monitor. Capture stores the individual messages. Pausing, filtering
+//! and folding runs change only the window's view of them.
+mod filters;
+mod log;
+mod ports;
+mod rows;
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
 
-use egui::{ComboBox, Grid, RichText, ScrollArea, Ui};
+use egui::{RichText, ScrollArea, Ui};
 
-use crate::command::Command;
-use crate::conductor::Handle;
+use crate::conductor::{Handle, View};
 use crate::midi::io::MidiRequest;
-use crate::midi::monitor::{Dir, Filter, PortStats, Record, TRACK_CLIENT};
+use crate::midi::monitor::{Dir, Filter, Observed, PortStats, Record, TRACK_CLIENT};
 use crate::midi::router::RouterStatus;
 use crate::model::Project;
-use crate::model::routing::{Kind, Msg};
+use crate::model::routing::Msg;
 use crate::ui::{
-    next::{kit, tokens},
+    next::{kit, kit::icon::Icon, style, tokens},
     probe,
 };
 
-/// Records the panel keeps on screen.
+type Port = (i32, i32);
+type Ports = BTreeMap<Port, String>;
+
 const SHOWN: usize = 500;
-/// How often the statistics are worked out again.
 const STATS_EVERY: Duration = Duration::from_millis(500);
 
-/// The kinds the filter offers, and their labels.
-const KINDS: [(Kind, &str); 6] = [
-    (Kind::Note, "Notes"),
-    (Kind::Control, "Controllers"),
-    (Kind::PitchBend, "Bends"),
-    (Kind::Program, "Programs"),
-    (Kind::Clock, "Clock"),
-    (Kind::Transport, "Transport"),
-];
-
+#[derive(Default)]
 pub struct MonitorPanel {
     shown: VecDeque<Record>,
     since: u64,
     paused: bool,
-    dir: Option<Dir>,
-    kinds: [bool; KINDS.len()],
+    filters: filters::Filters,
     stats: Vec<PortStats>,
     counted: Option<Instant>,
-}
-
-impl Default for MonitorPanel {
-    fn default() -> Self {
-        MonitorPanel {
-            shown: VecDeque::new(),
-            since: 0,
-            paused: false,
-            dir: None,
-            kinds: [true; KINDS.len()],
-            stats: Vec::new(),
-            counted: None,
-        }
-    }
+    error: Option<String>,
 }
 
 const NAMES: [&str; 12] = [
@@ -169,250 +147,131 @@ fn event_row(
 }
 
 impl MonitorPanel {
-    fn filter(&self) -> Filter {
-        let kinds: Vec<Kind> = KINDS
-            .iter()
-            .zip(self.kinds)
-            .filter(|(_, on)| *on)
-            .map(|((kind, _), _)| *kind)
-            .collect();
-        let mut filter = Filter {
-            dir: self.dir,
-            ..Filter::default()
-        };
-        if kinds.len() < KINDS.len() {
-            filter.when.kinds = Some(kinds);
-        }
-        filter
-    }
-
-    /// Start over from the newest records the filter keeps.
-    fn refilter(&mut self) {
-        self.shown.clear();
-        self.since = 0;
-    }
-
-    pub(super) fn show(&mut self, ui: &mut Ui, project: &Project, handle: &Handle) {
+    /// The Studio header lays out the action buttons from right to left.
+    pub(super) fn actions(&mut self, ui: &mut Ui, handle: &Handle, epoch: u64) {
         let shared = handle.shared();
-        let status = shared.routing();
-        ui.heading("MIDI monitor");
-        self.controls(ui, project, handle);
-        if !self.paused {
-            let new = shared.monitor.since(self.since, &self.filter(), SHOWN);
-            if let Some(last) = new.last() {
-                self.since = last.seq;
-            }
-            self.shown.extend(new);
-            while self.shown.len() > SHOWN {
-                self.shown.pop_front();
-            }
+        let panic = kit::icon_action(ui, "midi.panic", "Panic", Icon::Panic);
+        if kit::clicked_on(&panic, epoch) {
+            self.error = shared.midi(MidiRequest::Panic).err();
         }
-        let events = ScrollArea::vertical()
-            .id_salt("midi_monitor_log")
-            .max_height(240.0)
-            .stick_to_bottom(true);
-        events.auto_shrink([false, false]).show(ui, |ui| {
-            Grid::new("studio_monitor_events")
-                .num_columns(4)
-                .striped(true)
-                .spacing(egui::vec2(tokens::SPACE_LG, tokens::SPACE_XS))
-                .show(ui, |ui| {
-                    for (label, id) in [
-                        ("Time (s)", "time"),
-                        ("Direction", "direction"),
-                        ("Port / track", "port"),
-                        ("Message", "message"),
-                    ] {
-                        probe::identify(&ui.strong(label), &format!("monitor.events.{id}"));
-                    }
-                    ui.end_row();
-                    for r in &self.shown {
-                        let (time, way, port, message) = event_row(r, &status, project);
-                        ui.monospace(&time);
-                        ui.label(way);
-                        ui.label(&port);
-                        let full = format!("{time} {way} {port} {message}");
-                        let cell = ui.monospace(&message).accessible_name(full);
-                        probe::identify(&cell, &format!("monitor.event.{}", r.seq));
-                        ui.end_row();
-                    }
-                });
-            if self.shown.is_empty() {
-                ui.weak("No matching events");
-            }
-        });
+        let clear = kit::icon_action(ui, "monitor.clear", "Clear", Icon::Clear);
+        if kit::clicked_on(&clear, epoch) {
+            shared.monitor.clear();
+            self.shown.clear();
+            self.stats.clear();
+            self.counted = None;
+        }
+        let capturing = shared.monitor.capturing();
+        let label = if capturing.is_some() {
+            "Stop capture"
+        } else {
+            "Capture"
+        };
+        let capture = kit::icon_button(
+            ui,
+            "monitor.capture",
+            label,
+            Icon::Capture,
+            capturing.is_some(),
+        )
+        .on_hover_text("Capture to a file (JSON lines)");
+        if kit::clicked_on(&capture, (epoch, capturing.clone())) {
+            let file = capturing.is_none().then(|| {
+                let stamp = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_millis());
+                crate::paths::data_dir()
+                    .join("captures")
+                    .join(format!("midi-{stamp}.jsonl"))
+            });
+            self.error = shared.monitor.capture(file).err();
+        }
+        let label = if self.paused { "Resume" } else { "Pause" };
+        let pause = kit::icon_button(
+            ui,
+            "monitor.pause",
+            label,
+            if self.paused { Icon::Play } else { Icon::Pause },
+            self.paused,
+        );
+        if kit::clicked_on(&pause, (epoch, self.paused)) {
+            self.paused = !self.paused;
+        }
+    }
+
+    fn refresh(&mut self, handle: &Handle) {
+        if self.paused {
+            return;
+        }
+        let monitor = &handle.shared().monitor;
+        let new = monitor.since(self.since, &Filter::default(), SHOWN);
+        if let Some(last) = new.last() {
+            self.since = last.seq;
+            self.shown.extend(new);
+            self.shown.drain(..self.shown.len().saturating_sub(SHOWN));
+        }
         if self.counted.is_none_or(|at| at.elapsed() >= STATS_EVERY) {
-            self.stats = shared.monitor.stats();
+            self.stats = monitor.stats();
             self.counted = Some(Instant::now());
         }
-        self.statistics(ui, &status, project);
-        self.bindings(ui, project, handle);
     }
 
-    fn controls(&mut self, ui: &mut Ui, project: &Project, handle: &Handle) {
-        let shared = handle.shared();
-        ui.horizontal_wrapped(|ui| {
-            let pause = if self.paused { "Resume" } else { "Pause" };
-            if kit::button(ui, "monitor.pause", pause).clicked() {
-                self.paused = !self.paused;
-            }
-            if kit::button(ui, "monitor.clear", "Clear").clicked() {
-                shared.monitor.clear();
-                self.refilter();
-            }
-            let capturing = shared.monitor.capturing();
-            let capture = if capturing.is_some() {
-                "Stop capture"
-            } else {
-                "Capture"
-            };
-            if kit::button(ui, "monitor.capture", capture).clicked() {
-                let file = capturing.is_none().then(|| {
-                    let stamp = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map_or(0, |d| d.as_secs());
-                    crate::paths::data_dir()
-                        .join("captures")
-                        .join(format!("midi-{stamp}.jsonl"))
-                });
-                if let Err(why) = shared.monitor.capture(file) {
-                    log::warn!("MIDI capture: {why}");
-                }
-            }
-            if let Some(file) = &capturing {
-                probe::identify(
-                    &ui.label(
-                        RichText::new(file.display().to_string())
-                            .small()
-                            .color(ui.visuals().weak_text_color()),
-                    ),
-                    "monitor.capture.path",
+    /// Returns true when the user asks to learn a controller on Devices.
+    pub(super) fn show(&mut self, ui: &mut Ui, view: &View, handle: &Handle) -> bool {
+        self.refresh(handle);
+        let status = handle.shared().routing();
+        let project = &view.session.project;
+        let names = self.port_names(&status, project);
+        let width = ui.available_width();
+        let wide = width >= tokens::MONITOR_LOG_MIN + tokens::MONITOR_SIDEBAR + tokens::SPACE_MD;
+        let mut learn = false;
+        ui.spacing_mut().item_spacing.y = tokens::SPACE_SM;
+        if let Some(why) = &self.error {
+            ui.colored_label(tokens::METER_HOT, why);
+        }
+        if let Some(path) = handle.shared().monitor.capturing() {
+            let label = path.display().to_string();
+            let shown = ui.add(egui::Label::new(RichText::new(&label).small()).truncate());
+            probe::identify(&shown, "monitor.capture.path");
+            shown.on_hover_text(label);
+        }
+        let log = |panel: &mut Self, ui: &mut Ui| {
+            panel.filters.show(ui, &names);
+            panel.log(ui, &status, project);
+        };
+        if wide {
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = tokens::SPACE_MD;
+                let layout = egui::Layout::top_down(egui::Align::Min);
+                let size = egui::vec2(
+                    width - tokens::MONITOR_SIDEBAR - tokens::SPACE_MD,
+                    ui.available_height(),
                 );
-            }
-            if kit::button(ui, "midi.panic", "Panic").clicked()
-                && let Err(why) = shared.midi(MidiRequest::Panic)
-            {
-                log::warn!("MIDI: {why}");
-            }
-            let armed = handle.view().session.perf.record;
-            let name = |id| {
-                project
-                    .track(id)
-                    .map_or("?".to_string(), |t| t.name.clone())
-            };
-            let shown = armed.map_or_else(
-                || "Record: off".to_string(),
-                |t| format!("Record: {}", name(t)),
-            );
-            let arm = ComboBox::from_id_salt("record_arm")
-                .selected_text(shown)
-                .show_ui(ui, |ui| {
-                    let mut choice = armed;
-                    probe::identify(
-                        &ui.selectable_value(&mut choice, None, "Off"),
-                        "midi.record-arm.off",
-                    );
-                    for t in &project.tracks {
-                        probe::identify(
-                            &ui.selectable_value(&mut choice, Some(t.id), &t.name),
-                            &format!("midi.record-arm.{}", t.id.0),
-                        );
-                    }
-                    if choice != armed {
-                        handle.user("Arm recording", Command::Record { track: choice });
-                    }
+                ui.allocate_ui_with_layout(size, layout, |ui| {
+                    ui.set_width(size.x);
+                    log(self, ui);
                 });
-            probe::identify(&arm.response, "midi.record-arm");
-        });
-        ui.horizontal_wrapped(|ui| {
-            let mut changed = false;
-            for (dir, label, id) in [
-                (None, "Both ways", "both"),
-                (Some(Dir::In), "In", "in"),
-                (Some(Dir::Out), "Out", "out"),
-            ] {
-                changed |= probe::identified(
-                    ui.selectable_value(&mut self.dir, dir, label),
-                    &format!("monitor.filter.direction.{id}"),
-                )
-                .changed();
-            }
-            ui.add_space(8.0);
-            for ((_, label), on) in KINDS.iter().zip(self.kinds.iter_mut()) {
-                changed |= probe::identified(
-                    ui.checkbox(on, *label),
-                    &format!("monitor.filter.kind.{}", label.to_ascii_lowercase()),
-                )
-                .changed();
-            }
-            if changed {
-                self.refilter();
-            }
-        });
-    }
-
-    fn statistics(&self, ui: &mut Ui, status: &RouterStatus, project: &Project) {
-        if self.stats.is_empty() {
-            return;
-        }
-        Grid::new("midi_stats").striped(true).show(ui, |ui| {
-            for s in &self.stats {
-                let way = match s.dir {
-                    Dir::In => "in",
-                    Dir::Out => "out",
-                };
-                ui.label(format!(
-                    "{way} {}",
-                    port_name(status, project, s.client, s.port)
-                ));
-                ui.label(format!("{} messages", s.messages));
-                match s.clock {
-                    Some(c) => ui.label(format!(
-                        "clock {:.1} BPM, jitter {:.2} ms (worst {:.2})",
-                        c.bpm, c.jitter_ms, c.worst_ms
-                    )),
-                    None => ui.label(""),
-                };
-                let hanging: Vec<String> = s
-                    .hanging
-                    .iter()
-                    .map(|h| format!("{} ch{}", key_name(h.key), h.channel + 1))
-                    .collect();
-                match hanging.is_empty() {
-                    true => ui.label(""),
-                    false => ui.label(
-                        RichText::new(format!("hanging: {}", hanging.join(", ")))
-                            .color(ui.visuals().warn_fg_color),
-                    ),
-                };
-                ui.end_row();
-            }
-        });
-    }
-
-    fn bindings(&self, ui: &mut Ui, project: &Project, handle: &Handle) {
-        if project.bindings.is_empty() {
-            return;
-        }
-        ui.heading("Controllers");
-        for b in &project.bindings {
-            ui.horizontal(|ui| {
-                let track = project
-                    .track(b.track)
-                    .map_or_else(|| b.track.to_string(), |t| t.name.clone());
-                let of = match b.target.insert {
-                    Some(insert) => format!("{insert} on {track}"),
-                    None => track,
-                };
-                ui.label(format!(
-                    "{} → parameter {} of {of}",
-                    b.from.label(),
-                    b.target.id
-                ));
-                if kit::button(ui, &format!("controller.{}.remove", b.id.0), "Remove").clicked() {
-                    handle.user("Remove controller", Command::Unbind { binding: b.id });
-                }
+                ui.allocate_ui_with_layout(ui.available_size(), layout, |ui| {
+                    ScrollArea::vertical()
+                        .id_salt("monitor.sidebar")
+                        .show(ui, |ui| {
+                            learn = self.sidebar(ui, view, handle, &names);
+                        });
+                });
             });
+        } else {
+            let info =
+                egui::CollapsingHeader::new("Ports, held notes and controllers").show(ui, |ui| {
+                    ScrollArea::vertical()
+                        .id_salt("monitor.details")
+                        .max_height(ui.available_height() * 0.5)
+                        .show(ui, |ui| {
+                            learn = self.sidebar(ui, view, handle, &names);
+                        });
+                });
+            probe::identify(&info.header_response, "monitor.details");
+            log(self, ui);
         }
+        learn
     }
 }

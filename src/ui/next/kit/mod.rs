@@ -232,6 +232,100 @@ pub fn pill(ui: &mut Ui, id: &str, name: &str, selected: bool) -> Response {
     selection(ui, id, name, egui::RichText::new(name), selected)
 }
 
+/// One icon and its label form a single tab stop, also in icon-only mode.
+pub fn segment(
+    ui: &mut Ui,
+    id: &str,
+    name: &str,
+    icon: Icon,
+    selected: bool,
+    labelled: bool,
+) -> Response {
+    let ink = if selected {
+        tokens::TEXT
+    } else {
+        tokens::TEXT_MUTED
+    };
+    let mut job = egui::text::LayoutJob::default();
+    let mut append = |text: egui::RichText| {
+        text.color(ink).append_to(
+            &mut job,
+            ui.style(),
+            egui::FontSelection::Style(egui::TextStyle::Button),
+            egui::Align::Center,
+        );
+    };
+    append(icon.text());
+    if labelled {
+        append(egui::RichText::new(format!(" {name}")));
+    }
+    let button = Button::new(job)
+        .selected(selected)
+        .fill(if selected {
+            tokens::CONTROL
+        } else {
+            tokens::GROUND
+        })
+        .stroke(Stroke::NONE)
+        .min_size(Vec2::splat(tokens::BUTTON_HEIGHT));
+    ui.scope(|ui| {
+        if !labelled {
+            ui.spacing_mut().button_padding = Vec2::ZERO;
+        }
+        press(ui, id, name, button, tokens::RADIUS_PILL).on_hover_text(name)
+    })
+    .inner
+}
+
+/// A checked filter is raised. An unchecked filter stays visible as an outline.
+pub fn filter_chip(ui: &mut Ui, id: &str, name: &str, on: bool, icon: Option<Icon>) -> Response {
+    let (ink, fill, border) = if on {
+        (tokens::TEXT, tokens::CONTROL, Stroke::NONE)
+    } else {
+        (
+            tokens::TEXT_MUTED,
+            tokens::PANEL,
+            Stroke::new(tokens::HAIRLINE, tokens::LINE_STRONG),
+        )
+    };
+    let text = egui::RichText::new(name).small().color(ink);
+    let button = match icon {
+        Some(i) => Button::new((i.text().size(tokens::CAPTION).color(ink), text)),
+        None => Button::new(text),
+    }
+    .selected(on)
+    .fill(fill)
+    .stroke(border)
+    .min_size(vec2(tokens::SPACE_XL, tokens::HISTORY_CHIP_HEIGHT));
+    press(ui, id, name, button, tokens::RADIUS_PILL)
+}
+
+pub fn more_filters(ui: &mut Ui) -> Response {
+    named(ui, "monitor.filter.more", "More filters", |ui| {
+        let response = ui.add_sized(
+            Vec2::splat(tokens::BUTTON_HEIGHT),
+            Button::new(Icon::Add.text()).frame(false),
+        );
+        let centre = response.rect.center();
+        let radius = response.rect.height() * 0.5 - tokens::HAIRLINE;
+        let ring: Vec<_> = (0..=48)
+            .map(|i| centre + Vec2::angled(std::f32::consts::TAU * i as f32 / 48.0) * radius)
+            .collect();
+        let color = if response.has_focus() || response.hovered() {
+            tokens::TEXT
+        } else {
+            tokens::LINE_STRONG
+        };
+        ui.painter().extend(Shape::dashed_line(
+            &ring,
+            Stroke::new(tokens::HAIRLINE, color),
+            tokens::SPACE_XS,
+            tokens::SPACE_XS,
+        ));
+        response.on_hover_text("More filters")
+    })
+}
+
 fn selection(ui: &mut Ui, id: &str, name: &str, text: egui::RichText, selected: bool) -> Response {
     let (ink, fill) = if selected {
         (tokens::GROUND, tokens::TEXT)

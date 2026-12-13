@@ -195,9 +195,14 @@ fn play_and_record(opts: Opts, instrument: &str) {
     assert!(notes[0]["start"].as_u64().unwrap() < notes[1]["start"].as_u64().unwrap());
 
     // Read the incoming rows in the real monitor. The outgoing rows name the track.
-    app.click(&app.by_id("monitor.filter.direction.in"));
+    app.click(&app.by_id("monitor.filter.direction.out"));
     app.until("incoming notes visible in the monitor", 5.0, |app| {
         let tree = app.tree();
+        if tree.by_id("monitor.filter.direction.in")?.toggled != Some(true)
+            || tree.by_id("monitor.filter.direction.out")?.toggled != Some(false)
+        {
+            return None;
+        }
         let labels: Vec<_> = tree
             .nodes
             .iter()

@@ -61,7 +61,7 @@ pub(super) fn panel() -> Frame {
 }
 
 /// An inset group on a panel card.
-pub(super) fn inner_card() -> Frame {
+pub(in crate::ui) fn inner_card() -> Frame {
     Frame::new()
         .fill(RAISED)
         .corner_radius(RADIUS_INNER)
