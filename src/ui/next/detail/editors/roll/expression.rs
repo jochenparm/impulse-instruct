@@ -293,7 +293,9 @@ impl Graph {
             .iter()
             .copied()
             .filter(|p| p.tick < self.len)
-            .map(|p| (p, self.position(p).distance(pos)))
+            .map(|p| (p, self.position(p)))
+            .filter(|(_, center)| self.area.contains(*center))
+            .map(|(p, center)| (p, center.distance(pos)))
             .filter(|(_, d)| *d <= RADIUS * 2.0)
             .min_by(|a, b| a.1.total_cmp(&b.1))
             .map(|(p, _)| p)
@@ -470,6 +472,20 @@ mod tests {
             if lane == MidiLane::PitchBend {
                 assert_eq!(points[0].value, 0);
             }
+        }
+    }
+
+    #[test]
+    fn only_visible_midi_points_can_be_picked_at_the_edges() {
+        let mut g = graph(CUTOFF);
+        g.axis.first = 120.0;
+        g.axis.span = 480.0;
+        for (edge, hidden) in [(120, 119), (600, 601)] {
+            let point = MidiPoint::new(edge, 64, MidiShape::Step);
+            let outside = MidiPoint::new(hidden, 64, MidiShape::Step);
+            let pos = g.position(point);
+            assert_eq!(g.hit(&[outside], pos), None);
+            assert_eq!(g.hit(&[point], pos), Some(point));
         }
     }
 
