@@ -11,7 +11,7 @@ use crate::{
     api::engine::EngineApi,
     command::{At, Author, Command, Transaction},
     conductor::{Handle, View},
-    library::{self, Job},
+    library::{self, Destination, Job},
     llm::styles::StyleCatalog,
     model::{Project, StripRef, Track, TrackId},
     ui::{
@@ -27,35 +27,6 @@ pub(super) struct Details<'a> {
     pub selection: &'a mut EditSelection,
     pub projects: &'a mut Projects,
     pub view: &'a Arc<View>,
-}
-
-// Undo can free a track number. Keep the allocation alive from the painted
-// button through release, without treating a rename as a different track.
-#[derive(Clone)]
-struct Destination {
-    id: TrackId,
-    allocation: Arc<()>,
-}
-
-impl Destination {
-    fn new(track: &Track) -> Self {
-        Self {
-            id: track.id,
-            allocation: track.allocation.clone(),
-        }
-    }
-
-    fn matches(&self, project: &Project) -> bool {
-        project
-            .track(self.id)
-            .is_some_and(|track| Arc::ptr_eq(&self.allocation, &track.allocation))
-    }
-}
-
-impl PartialEq for Destination {
-    fn eq(&self, other: &Self) -> bool {
-        self.id == other.id && Arc::ptr_eq(&self.allocation, &other.allocation)
-    }
 }
 
 impl Details<'_> {
@@ -163,12 +134,11 @@ impl Details<'_> {
                     if self.load_clicked(&load, track, item) {
                         select_loaded_track(self.selection, track.id);
                         browser.message = format!("Loading {}…", item.name);
-                        browser.loading = Some(library::load(
+                        browser.loading = Some(Destination::new(track).load(
                             self.handle,
                             self.engine.supervisor.as_ref(),
                             &self.engine.data_dir,
                             self.view.epoch(),
-                            track.id,
                             &item.key,
                         ));
                     }

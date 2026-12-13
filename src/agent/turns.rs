@@ -367,7 +367,7 @@ pub fn take_turn(
                         sound,
                     } = effect
                         && instance.is_none()
-                        && done.installed_instruments.contains(track)
+                        && done.installed_instruments.contains_key(track)
                         && let Some(instrument) = done
                             .committed_tracks
                             .iter()

@@ -140,6 +140,111 @@ fn a_sound_goes_onto_its_track_afresh_in_one_step_the_user_can_undo() {
 }
 
 #[test]
+fn a_delayed_load_cannot_assign_a_sound_to_a_recycled_track() {
+    let Some(rig) = sine_rig() else { return };
+    let add = || {
+        rig.submit(vec![Command::AddTrack {
+            name: "Second".into(),
+            role: None,
+        }])
+    };
+    let [Created::Track(track)] = add().created[..] else {
+        panic!("no second track")
+    };
+    let shown = rig.handle.view();
+    let target = library::Destination::new(shown.session.project.track(track).unwrap());
+    let home = home("new-track");
+    let id = Sounds::at(&home)
+        .save(&quiet_sine("you"), &sine_state(0.25, 0.0))
+        .unwrap();
+    // The chosen file may still be loading when the user replaces the track.
+    rig.handle
+        .undo()
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap()
+        .unwrap();
+    assert_eq!(add().created, [Created::Track(track)]);
+    let before = rig.handle.view();
+    let job = target.load(
+        &rig.handle,
+        Some(&rig.supervisor),
+        &home,
+        shown.epoch(),
+        &id,
+    );
+    let error = job.wait(Duration::from_secs(10)).unwrap().unwrap_err();
+    assert!(error.contains("destination track changed"), "{error}");
+    let after = rig.handle.view();
+    assert_eq!(before.session.project.rev, after.session.project.rev);
+    assert_eq!(before.history_cursor, after.history_cursor);
+    assert!(after.session.project.instrument(track).is_none());
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn a_sound_and_a_preset_belong_only_to_the_instrument_in_the_installation_receipt() {
+    use crate::agent::sounds::Source;
+    let Some(rig) = sine_rig() else { return };
+    let track = TrackId(0);
+    let slot = SlotKey::Instrument { track };
+    let epoch = rig.handle.view().epoch();
+    let quiet = rig
+        .supervisor
+        .slot_presets(slot)
+        .unwrap()
+        .into_iter()
+        .find(|p| p.name == "Quiet")
+        .unwrap();
+    let install = || {
+        rig.submit(vec![
+            Command::SetInstrument {
+                track,
+                plugin: None,
+            },
+            Command::SetInstrument {
+                track,
+                plugin: Some(SINE.into()),
+            },
+        ])
+    };
+    let original = install();
+    let initial = sine_state(0.5, 0.0);
+    assert_eq!(rig.supervisor.slot_state(slot).unwrap(), initial);
+    let replacement = install();
+    assert_eq!(rig.supervisor.slot_state(slot).unwrap(), initial);
+    assert_ne!(
+        original.installed_instruments[&track],
+        replacement.installed_instruments[&track]
+    );
+    let quiet_state = sine_state(0.25, 0.0);
+    let before = rig.handle.view();
+    for change in [
+        Source::State(quiet_state.clone()),
+        Source::Preset(quiet.id.clone()),
+    ] {
+        let rejected = library::apply_sound(&rig.supervisor, epoch, track, SINE, &original, change);
+        assert!(rejected.is_err(), "{rejected:?}");
+        assert_eq!(rig.supervisor.slot_state(slot).unwrap(), initial);
+        assert_eq!(
+            rig.handle.view().session.project.rev,
+            before.session.project.rev
+        );
+        assert_eq!(rig.handle.view().history_cursor, before.history_cursor);
+    }
+    rig.submit(vec![Command::SetTempo { bpm: 99.0 }]);
+    library::apply_sound(
+        &rig.supervisor,
+        epoch,
+        track,
+        SINE,
+        &replacement,
+        Source::Preset(quiet.id),
+    )
+    .unwrap();
+    assert_eq!(rig.supervisor.slot_state(slot).unwrap(), quiet_state);
+}
+
+#[test]
 fn a_sound_change_waits_only_for_controls_on_its_own_instrument() {
     let Some(mut rig) = sine_rig() else { return };
     let first = TrackId(0);

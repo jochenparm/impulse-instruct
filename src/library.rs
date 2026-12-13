@@ -15,8 +15,8 @@ use crate::command::{At, Author, Command, Transaction};
 use crate::conductor;
 use crate::engine::bounce::{Patch, render_phrase};
 use crate::engine::registry::Registry;
-use crate::engine::supervisor::Supervisor;
-use crate::model::TrackId;
+use crate::engine::supervisor::{PluginChange, Supervisor};
+use crate::model::{Project, Track, TrackId};
 
 /// How long a sound's plugin may take to start.
 const PLUGIN_START: Duration = Duration::from_secs(15);
@@ -108,6 +108,35 @@ fn lock<T>(cell: &Mutex<T>) -> MutexGuard<'_, T> {
     cell.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+// Undo can free a track number. Keep the allocation alive from the painted
+// button through a file read and the conductor commit. A rename is harmless.
+#[derive(Clone)]
+pub(crate) struct Destination {
+    id: TrackId,
+    allocation: Arc<()>,
+}
+
+impl Destination {
+    pub(crate) fn new(track: &Track) -> Self {
+        Self {
+            id: track.id,
+            allocation: track.allocation.clone(),
+        }
+    }
+
+    pub(crate) fn matches(&self, project: &Project) -> bool {
+        project
+            .track(self.id)
+            .is_some_and(|track| Arc::ptr_eq(&self.allocation, &track.allocation))
+    }
+}
+
+impl PartialEq for Destination {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id && Arc::ptr_eq(&self.allocation, &other.allocation)
+    }
+}
+
 /// Put the sound `id` into the instrument on `track` of the project of
 /// `epoch` (the one the window showed when the user chose the sound), as
 /// the user.  The sound's plugin goes onto the track afresh first, one step
@@ -122,12 +151,33 @@ pub fn load(
     track: TrackId,
     id: &str,
 ) -> Job {
-    let (conductor, supervisor) = (conductor.clone(), supervisor.cloned());
-    let (home, id): (PathBuf, String) = (home.into(), id.into());
-    Job::spawn("load sound", move || {
-        let supervisor = supervisor.ok_or("the app runs without an audio device")?;
-        load_now(&conductor, &supervisor, &home, epoch, track, &id)
-    })
+    let view = conductor.view();
+    let Some(track) = view.session.project.track(track) else {
+        let job = Job::default();
+        job.end(Err(format!("{track} no longer exists")));
+        return job;
+    };
+    Destination::new(track).load(conductor, supervisor, home, epoch, id)
+}
+
+impl Destination {
+    /// The Browser supplies the track it displayed, even if a newer view is
+    /// already available by the time the worker starts.
+    pub(crate) fn load(
+        self,
+        conductor: &conductor::Handle,
+        supervisor: Option<&Supervisor>,
+        home: &Path,
+        epoch: u64,
+        id: &str,
+    ) -> Job {
+        let (conductor, supervisor) = (conductor.clone(), supervisor.cloned());
+        let (home, id): (PathBuf, String) = (home.into(), id.into());
+        Job::spawn("load sound", move || {
+            let supervisor = supervisor.ok_or("the app runs without an audio device")?;
+            load_now(&conductor, &supervisor, &home, epoch, self, &id)
+        })
+    }
 }
 
 fn load_now(
@@ -135,9 +185,10 @@ fn load_now(
     supervisor: &Supervisor,
     home: &Path,
     epoch: u64,
-    track: TrackId,
+    destination: Destination,
     id: &str,
 ) -> Result<(), String> {
+    let track = destination.id;
     let (sound, source) = Sounds::at(home).find(id)?;
     let plugin = sound.plugin;
     let afresh = Transaction {
@@ -155,15 +206,40 @@ fn load_now(
             },
         ],
     };
-    let answer = conductor.submit_in(epoch, afresh).recv();
-    answer
+    let done = conductor
+        .submit_checked(
+            epoch,
+            afresh,
+            "The destination track changed. Choose a track again.",
+            move |project| destination.matches(project),
+        )
+        .recv()
         .map_err(|_| "the conductor has stopped".to_string())?
         .map_err(|refusal| refusal.to_string())?;
     crate::agent::wait_for_instrument(conductor, track, &plugin, PLUGIN_START)?;
-    match source {
-        Source::State(state) => supervisor.set_state_for(track, &plugin, state, Some(epoch)),
-        Source::Preset(preset) => supervisor.load_preset_for(track, &plugin, &preset, Some(epoch)),
-    }
+    apply_sound(supervisor, epoch, track, &plugin, &done, source)
+}
+
+/// Finish the load using the installation receipt. A same-name instrument
+/// seen after the wait may already belong to a newer request.
+pub(crate) fn apply_sound(
+    supervisor: &Supervisor,
+    epoch: u64,
+    track: TrackId,
+    plugin: &str,
+    done: &conductor::Done,
+    source: Source,
+) -> Result<(), String> {
+    let instance = done
+        .installed_instruments
+        .get(&track)
+        .cloned()
+        .ok_or("The sound's instrument was not installed.")?;
+    let change = match source {
+        Source::State(state) => PluginChange::State(state),
+        Source::Preset(preset) => PluginChange::Preset(preset),
+    };
+    supervisor.change_instrument(track, plugin, Some(epoch), Some(instance), change)
 }
 
 /// What the browser shows and plays of a sound.

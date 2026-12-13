@@ -15,7 +15,7 @@ pub(crate) mod history;
 
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
@@ -79,13 +79,18 @@ pub struct Done {
     pub landing_bar: Option<u64>,
     /// Agent follow-ups and checked track creation bind to the installed allocations.
     pub(crate) committed_tracks: Vec<Arc<Track>>,
-    /// Tracks whose instrument allocation was created by this transaction.
-    pub(crate) installed_instruments: BTreeSet<TrackId>,
+    /// The actual allocations created here. A later view may already show a
+    /// replacement on the same track, even with an identical plugin key.
+    pub(crate) installed_instruments: BTreeMap<TrackId, InsertInstance>,
 }
 
 // A replayed SetInstrument can keep a matching plugin installed by another writer.
 // Only the projects on either side of the actual commit distinguish that case.
-fn installed_instruments(tx: &Transaction, before: &Project, after: &Project) -> BTreeSet<TrackId> {
+fn installed_instruments(
+    tx: &Transaction,
+    before: &Project,
+    after: &Project,
+) -> BTreeMap<TrackId, InsertInstance> {
     tx.cmds
         .iter()
         .filter_map(|cmd| {
@@ -96,7 +101,7 @@ fn installed_instruments(tx: &Transaction, before: &Project, after: &Project) ->
             before
                 .instrument(*track)
                 .is_none_or(|old| old.instance() != current.instance())
-                .then_some(*track)
+                .then(|| (*track, current.instance()))
         })
         .collect()
 }
@@ -3140,11 +3145,11 @@ impl Conductor {
                 } else {
                     Vec::new()
                 },
-                installed_instruments: if expect.is_some() {
-                    installed_instruments(&tx, &before.project, &self.session.project)
-                } else {
-                    BTreeSet::new()
-                },
+                installed_instruments: installed_instruments(
+                    &tx,
+                    &before.project,
+                    &self.session.project,
+                ),
                 added_note: match tx.cmds.as_slice() {
                     [Command::AddNotes { clip, notes }] if notes.len() == 1 => self
                         .session
