@@ -91,6 +91,8 @@ pub struct Strip {
     /// Its instrument and inserts; `None` for sound from outside the
     /// plugins with no insert running.
     pub chain: Option<ChainPlan>,
+    /// Mute and solo apply before delay compensation, independently of the fader.
+    pub audible: bool,
     /// Left and right linear gains after the chain (fader and pan).
     pub gains: [f32; 2],
     /// Each send names a bus's place in [`MixPlan::buses`] and a linear level.
