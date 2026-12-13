@@ -15,7 +15,9 @@ pub(super) fn show(
     open: Option<&crate::ui::next::context::Open>,
 ) {
     let track_id = track.id.0;
-    if named(ui.button("Add clip"), &format!("track.{track_id}.clip.add")).clicked() {
+    if !track.is_group()
+        && named(ui.button("Add clip"), &format!("track.{track_id}.clip.add")).clicked()
+    {
         frame.create_clip(track, create::Destination::Unassigned, open);
         ui.close();
     }
@@ -84,7 +86,11 @@ pub(super) fn show(
         });
     }
     if named(
-        ui.button("Remove track"),
+        ui.button(if track.is_group() {
+            "Remove group and its devices, keep tracks"
+        } else {
+            "Remove track"
+        }),
         &format!("track.{track_id}.remove"),
     )
     .clicked()

@@ -387,6 +387,38 @@ impl Timeline {
     }
 }
 
+pub(super) fn summary(ui: &Ui, axis: Axis, group: &Track, members: &[Arc<Track>]) {
+    if !ui.is_rect_visible(axis.rect) {
+        return;
+    }
+    let paint = ui.painter_at(axis.rect);
+    paint.rect_filled(
+        axis.rect,
+        RADIUS_SMALL,
+        TRACKS[usize::from(group.color)].1.gamma_multiply(0.08),
+    );
+    let leaves = members.iter().filter(|t| !t.is_group());
+    let count = leaves.clone().count();
+    if count == 0 {
+        return;
+    }
+    let pitch = ((axis.rect.height() - SPACE_SM) / count as f32).min(SPACE_MD);
+    let mut y = axis.rect.center().y - pitch * count as f32 / 2.;
+    for member in leaves {
+        let row = Rect::from_min_size(
+            pos2(axis.rect.left(), y),
+            vec2(axis.rect.width(), (pitch - HAIRLINE).max(HAIRLINE)),
+        );
+        let ink = TRACKS[usize::from(member.color)].1;
+        for p in &member.timeline {
+            if let Some(rect) = interval(axis, row, f64::from(p.start), f64::from(p.end())) {
+                paint.rect_filled(rect.shrink2(egui::Vec2::X * HAIRLINE), RADIUS_MARKER, ink);
+            }
+        }
+        y += pitch;
+    }
+}
+
 pub(super) fn track_header(
     timeline: &mut Timeline,
     ui: &mut Ui,
@@ -395,6 +427,8 @@ pub(super) fn track_header(
     button: &Response,
     frame: &LaneFrame<'_>,
     source: Option<&takes::Source>,
+    groups: &mut super::super::groups::Groups,
+    order: &super::super::groups::Rows<'_>,
 ) {
     let rect = button.rect;
     let card = rect
@@ -416,10 +450,28 @@ pub(super) fn track_header(
         );
     }
     let top = card.top() + SPACE_SM;
-    let swatch = Rect::from_min_size(
-        pos2(card.left() + SPACE_SM, top + HAIRLINE),
-        egui::Vec2::splat(SPACE_MD),
-    );
+    let left = card.left() + SPACE_SM;
+    let depth = order.tree[&track.id]
+        .depth
+        .min(((card.center().x - left) / SPACE_SM) as usize);
+    let mut margin = left + depth as f32 * SPACE_SM;
+    let mut parent = track.parent;
+    for level in (0..depth).rev() {
+        let Some(id) = parent else { break };
+        let ancestor = &frame.project.tracks[order.tree[&id].range.start];
+        paint.vline(
+            left + level as f32 * SPACE_SM,
+            card.y_range(),
+            Stroke::new(STROKE_WIDTH, TRACKS[usize::from(ancestor.color)].1),
+        );
+        parent = ancestor.parent;
+    }
+    if track.is_group() {
+        let fold = rect.with_min_x(margin).with_max_x(margin + SPACE_LG);
+        groups.chevron(ui, track, fold, &format!("timeline.track.{}", track.id.0));
+        margin = fold.right() + SPACE_XS;
+    }
+    let swatch = Rect::from_min_size(pos2(margin, top + HAIRLINE), egui::Vec2::splat(SPACE_MD));
     paint.rect_filled(swatch, RADIUS_MARKER, TRACKS[usize::from(track.color)].1);
     let name = Rect::from_min_max(
         pos2(swatch.right() + SPACE_XS, top),
@@ -428,6 +480,7 @@ pub(super) fn track_header(
     label(&paint, name, &track.name, TEXT);
     let clips = track.clips.len();
     let caption = match source {
+        None if track.is_group() => order.summary(track),
         Some(source) => source.caption(),
         None if frame
             .view

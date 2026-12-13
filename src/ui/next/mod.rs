@@ -8,6 +8,7 @@ mod context;
 mod detail;
 pub(crate) mod devices;
 mod gallery;
+mod groups;
 mod history;
 pub mod kit;
 mod layout;
@@ -53,6 +54,7 @@ struct Workspace {
     engine: EngineApi,
     agent: agent::Handle,
     selection: selection::EditSelection,
+    groups: groups::Groups,
     clipboard: clipboard::Clipboard,
     editors: detail::Editors,
     gallery: gallery::Gallery,
@@ -97,6 +99,7 @@ impl Shell {
                 engine,
                 agent,
                 selection: Default::default(),
+                groups: Default::default(),
                 clipboard: Default::default(),
                 editors: detail::Editors::default(),
                 gallery: gallery::Gallery::default(),
@@ -185,6 +188,7 @@ impl eframe::App for Shell {
             self.epoch = view.epoch();
             self.workspace.handle = self.workspace.handle.in_epoch(self.epoch);
             self.workspace.selection.clear();
+            self.workspace.groups = Default::default();
             self.last_detail_target = None;
             self.workspace.clipboard.reset_feedback();
             self.notes = Default::default();
@@ -280,6 +284,11 @@ impl eframe::App for Shell {
         self.sheet.show(root.ctx());
         self.notes.show(root.ctx(), &mut self.workspace, &view);
         self.workspace.clipboard.finish(root.ctx());
+        self.workspace.groups.finish(
+            root.ctx(),
+            &self.workspace.handle,
+            &mut self.workspace.selection,
+        );
         if let Some(projects) = projects {
             self.projects.show_dialog(root.ctx(), &projects, self.epoch);
         }

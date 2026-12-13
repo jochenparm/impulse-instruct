@@ -345,8 +345,9 @@ pub(super) fn show(
         &project.scenes,
         pending.map(|_| state.cache.future_rows.as_slice()),
     );
+    let order = workspace.groups.rows(project);
     let columns = with_previews(
-        &project.tracks,
+        &order.tracks,
         pending.map(|_| state.cache.future_columns.as_slice()),
     );
     let n = columns.len();
@@ -384,6 +385,12 @@ pub(super) fn show(
                     if !ui.is_rect_visible(rect) {
                         continue;
                     }
+                    if track.is_group() && ti < order.tracks.len() {
+                        if ri < project.scenes.len() {
+                            cells::group(ui, rect, scene, track, &frame, order.members(track));
+                        }
+                        continue;
+                    }
                     if let Some((response, cell)) = cells::draw(
                         ui,
                         rect,
@@ -418,7 +425,10 @@ pub(super) fn show(
                     }
                 }
             }
-            for ti in tracks.clone().take_while(|&i| i < project.tracks.len()) {
+            for ti in tracks.clone().take_while(|&i| i < order.tracks.len()) {
+                if columns[ti].is_group() {
+                    continue;
+                }
                 let rect = Rect::from_min_size(
                     origin + vec2(ti as f32 * pitch, rows.len() as f32 * row),
                     vec2(t::SCENE_TRACK_WIDTH, t::CLIP_HEIGHT),
@@ -499,7 +509,7 @@ pub(super) fn show(
         if let Some(at) = frame
             .queued_at
             .as_ref()
-            .filter(|_| ti >= project.tracks.len())
+            .filter(|_| ti >= order.tracks.len())
         {
             named(
                 header.label(format!("{} · {at}", track.name)),
@@ -507,17 +517,36 @@ pub(super) fn show(
             );
             continue;
         }
-        let selected = matches!(workspace.selection.focus,Selection::Track(id)|Selection::Clip(id,_) if id==track.id);
+        let selected = workspace.selection.highlights(track.id);
         let head = heading.with_max_y(top - t::SPACE_XS);
+        let head = if track.is_group() {
+            let fold = head.with_max_x(head.left() + t::BUTTON_HEIGHT);
+            workspace
+                .groups
+                .chevron(&header, track, fold, &format!("track.{}", track.id.0));
+            head.with_min_x(fold.right())
+        } else {
+            head
+        };
         let chip = track_header(&header, head, track, selected, &frame, &mut select);
-        if chip.clicked() {
-            select = Some(Selection::Track(track.id));
+        if kit::clicked_on(
+            &chip,
+            (frame_view.epoch(), crate::library::Destination::new(track)),
+        ) {
+            workspace.selection.header(&header, track);
+            window.detail = true;
         }
     }
+    order.brackets(
+        &child(ui, "group-brackets", right, right),
+        pos2(origin.x, avail.top()),
+        pitch,
+    );
     state.plugins.show(
         ui,
         track_drop::Frame {
             project,
+            visible: &order.tracks,
             epoch: frame_view.epoch(),
             handle: &workspace.handle,
             registry: &workspace.engine.registry,
@@ -682,6 +711,7 @@ mod tests {
             engine,
             agent,
             selection: Default::default(),
+            groups: Default::default(),
             clipboard: Default::default(),
             gallery: Default::default(),
             studio: Default::default(),

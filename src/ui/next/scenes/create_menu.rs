@@ -18,7 +18,7 @@ fn empty_slot(project: &Project, selection: &EditSelection) -> Option<(TrackId, 
         return None;
     };
     (selection.focus == Selection::Track(track)
-        && project.track(track).is_some()
+        && !project.track(track)?.is_group()
         && !project.scene(scene)?.clips.contains_key(&track))
     .then_some((track, scene))
 }

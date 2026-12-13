@@ -77,6 +77,7 @@ pub(super) enum Origin {
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct EditSelection {
+    headers: Vec<(TrackId, crate::library::Destination)>,
     pub origin: Option<Origin>,
     pub focus: Selection,
     pub items: Items,
@@ -88,6 +89,7 @@ pub(super) struct EditSelection {
 impl PartialEq for EditSelection {
     fn eq(&self, other: &Self) -> bool {
         self.origin == other.origin
+            && self.headers == other.headers
             && self.focus == other.focus
             && self.items == other.items
             && self.cursor == other.cursor
@@ -103,6 +105,7 @@ impl EditSelection {
     }
 
     fn new_choice(&mut self) {
+        self.headers.clear();
         self.choice = self.choice.wrapping_add(1);
     }
 
@@ -129,6 +132,13 @@ impl EditSelection {
     /// Reconcile the shared selection with the project displayed in this frame.
     /// Timeline can keep an optimistic placement selection until its edit is acknowledged.
     pub fn retain_live_items(&mut self, project: &Project, prune_placements: bool) {
+        if self
+            .headers
+            .iter()
+            .any(|(_, target)| !target.matches(project))
+        {
+            self.reconcile(Self::clear);
+        }
         match &self.items {
             Items::Clips(_) => self.retain_live_cells(project),
             Items::Placements(placements) if prune_placements => {
@@ -193,6 +203,46 @@ impl EditSelection {
     pub fn track(&mut self, track: TrackId) {
         self.clear();
         self.focus = Selection::Track(track);
+    }
+
+    pub fn header(&mut self, ui: &egui::Ui, track: &crate::model::Track) {
+        let extend = ui.input(|i| i.modifiers.shift || i.modifiers.command);
+        self.choose_header(track, extend);
+    }
+
+    pub fn choose_header(&mut self, track: &crate::model::Track, extend: bool) {
+        let selected = std::mem::take(&mut self.headers);
+        self.clear();
+        if extend {
+            self.headers = selected;
+        }
+        if let Some(i) = self.headers.iter().position(|(id, _)| *id == track.id) {
+            self.headers.remove(i);
+        } else {
+            self.headers
+                .push((track.id, crate::library::Destination::new(track)));
+        }
+        self.focus = self
+            .headers
+            .last()
+            .map_or(Selection::None, |(id, _)| Selection::Track(*id));
+    }
+
+    pub fn highlights(&self, id: TrackId) -> bool {
+        self.focused_track() == Some(id) || self.headers.iter().any(|(t, _)| *t == id)
+    }
+
+    pub fn group_targets(&self, project: &Project) -> Option<Vec<TrackId>> {
+        if !matches!(self.focus, Selection::Track(_)) {
+            return None;
+        }
+        let parent = project.track(self.headers.first()?.0)?.parent;
+        self.headers
+            .iter()
+            .map(|(id, d)| {
+                (d.matches(project) && project.track(*id)?.parent == parent).then_some(*id)
+            })
+            .collect()
     }
 
     pub fn scene_cursor(&mut self, track: TrackId, scene: SceneId) {

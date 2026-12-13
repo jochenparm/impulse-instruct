@@ -47,6 +47,153 @@ fn bounds(node: &Node) -> [f64; 4] {
 
 #[test]
 #[ignore = "drives the scene grid and mixer on a virtual display: scripts/acceptance.sh"]
+fn ci_next_group_tracks() {
+    let app = App::start(Opts {
+        no_audio: true,
+        private_midi: true,
+        ..Opts::default()
+    });
+    let tracks = create(
+        &app,
+        ["Kick", "Hats", "Bass", "Keys"]
+            .into_iter()
+            .map(|name| json!({"cmd":"add_track","name":name}))
+            .collect(),
+        "track",
+    );
+    let [kick, hats, bass, keys] = tracks[..] else {
+        panic!()
+    };
+    let scene = create(
+        &app,
+        vec![json!({"cmd":"add_scene","name":"Opening"})],
+        "scene",
+    )[0];
+    let clips = create(
+        &app,
+        tracks
+            .iter()
+            .enumerate()
+            .map(|(i, &t)| clip(t, "Part", i))
+            .collect(),
+        "clip",
+    );
+    let mut setup = vec![];
+    for (i, &track) in tracks.iter().enumerate() {
+        setup.push(assign(scene, track, clips[i]));
+        setup.push(json!({"cmd":"place_clip","clip":clips[i],"start":960*i,"len":3840}));
+        setup.push(json!({"cmd":"set_track_color","track":track,"color":i}));
+    }
+    command(&app, json!({"cmds":setup}));
+    let select = |t| app.by_id(&format!("track.{t}.select"));
+    let group = |a, b| {
+        app.click(&select(a));
+        app.click_with(&select(b), "ctrl");
+        app.key("ctrl+g");
+        app.until("both selected tracks share a group", 5., |app| {
+            let p = app.get("/api/project").1;
+            let ts = p["project"]["tracks"].as_array()?;
+            let parent = |t: u64| ts.iter().find(|row| row["id"] == t)?["parent"].as_u64();
+            let id = parent(a)?;
+            (parent(b) == Some(id) && app.tree().by_id(&format!("track.{id}.fold")).is_some())
+                .then_some(id)
+        })
+    };
+    let drums = group(kick, hats);
+    command(
+        &app,
+        json!({"cmds":[
+            {"cmd":"rename_track","track":drums,"name":"Drums"},
+            {"cmd":"add_insert","strip":{"kind":"track","track":drums},"plugin":"clap:kapellmeister.test.delay"}
+        ]}),
+    );
+    let rhythm = group(drums, bass);
+    command(
+        &app,
+        json!({"cmd":"rename_track","track":rhythm,"name":"Rhythm"}),
+    );
+    app.click(&app.by_id(&format!("scenes.group.{scene}.{drums}")));
+    app.until("the group launches its members alone", 5., |app| {
+        (playing(app, kick, clips[0])
+            && playing(app, hats, clips[1])
+            && !playing(app, bass, clips[2]))
+        .then_some(())
+    });
+    let toggle = |id: &str, hidden, mixer| {
+        app.click(&app.by_id(id));
+        app.until("folded track visibility", 5., |app| {
+            let tree = app.tree();
+            let base = if mixer { "mixer." } else { "" };
+            (tree.by_id(&format!("{base}track.{kick}.select")).is_none() == hidden
+                && tree.by_id(&format!("{base}track.{keys}.select")).is_some())
+            .then_some(())
+        });
+    };
+    toggle(&format!("track.{drums}.fold"), true, false);
+    app.mixer();
+    app.until("mixer follows the folded group", 5., |app| {
+        let tree = app.tree();
+        (tree.by_id(&format!("mixer.track.{kick}.select")).is_none()
+            && tree.by_id(&format!("mixer.track.{drums}.arm")).is_none()
+            && tree.by_id(&format!("mixer.track.{bass}.arm")).is_some())
+        .then_some(())
+    });
+    app.shot("groups-scenes");
+    let output = format!("mixer.track.{keys}.output");
+    app.click(&app.by_id(&output));
+    app.click(&app.by_id(&format!("{output}.{drums}")));
+    app.until("routing to a folded group hides the track", 5., |app| {
+        let project = app.get("/api/project").1;
+        let rows = project["project"]["tracks"].as_array()?;
+        (rows.iter().find(|t| t["id"] == keys)?["parent"] == drums
+            && app.tree().by_id(&output).is_none())
+        .then_some(())
+    });
+    app.key("ctrl+z");
+    app.by_id(&output);
+    let devices = format!("mixer.track.{drums}.devices");
+    app.by_id(&devices);
+    app.click(&app.by_id("menu.view"));
+    app.click(&app.by_id("menu.view.mixer_devices"));
+    app.until("View can hide the device row", 5., |app| {
+        let tree = app.tree();
+        (tree.by_id(&devices).is_none() && tree.by_id(&output).is_some()).then_some(())
+    });
+    app.key("Tab");
+    app.by_id(&format!("timeline.track.{drums}.fold"));
+    toggle(&format!("mixer.track.{drums}.fold"), false, true);
+    app.by_id(&format!("mixer.track.{kick}.select"));
+    app.shot("groups-timeline");
+    toggle(&format!("timeline.track.{rhythm}.fold"), true, true);
+    app.resize(800, 500);
+    app.by_id(&format!("timeline.track.{rhythm}.fold"));
+    app.shot("groups-minimum");
+    app.key("ctrl+alt+m");
+    app.until("group summary with the mixer closed", 5., |app| {
+        let tree = app.tree();
+        (tree.by_id("panel.mixer.resize").is_none()
+            && tree
+                .by_id(&format!("timeline.track.{rhythm}.fold"))
+                .is_some())
+        .then_some(())
+    });
+    app.shot("groups-lanes-minimum");
+    app.key("ctrl+z");
+    app.until("Undo outer rename", 5., |app| {
+        let p = app.get("/api/project").1;
+        (p["project"]["tracks"][0]["name"] == "Group").then_some(())
+    });
+    app.key("ctrl+z");
+    app.until("one Undo removes only the outer group", 5., |app| {
+        let project = app.get("/api/project").1;
+        let tracks = project["project"]["tracks"].as_array()?;
+        (tracks.len() == 5 && tracks[0]["id"] == drums && tracks[1]["parent"] == drums)
+            .then_some(())
+    });
+}
+
+#[test]
+#[ignore = "drives the scene grid and mixer on a virtual display: scripts/acceptance.sh"]
 fn ci_next_scenes() {
     let app = App::start(Opts::default());
     let names = ["Kick", "Hats", "Bass", "Chords", "Lead", "Voice"];

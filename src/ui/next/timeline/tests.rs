@@ -36,6 +36,7 @@ fn headers_agree_on_the_frame_that_selects_a_track_or_placement() {
         engine,
         agent,
         selection: Default::default(),
+        groups: Default::default(),
         clipboard: Default::default(),
         gallery: Default::default(),
         studio: Default::default(),

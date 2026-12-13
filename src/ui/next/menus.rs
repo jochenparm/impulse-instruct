@@ -165,6 +165,14 @@ impl Shell {
                     && self.workspace.placement_plan(view, action).is_some()
             }
             Action::Create(item) => self.workspace.can_create(item, self.window.view, view),
+            Action::Group => {
+                self.window.view.supports_detail()
+                    && self
+                        .workspace
+                        .selection
+                        .group_targets(view.project_at(self.workspace.handle.clock().1))
+                        .is_some()
+            }
             Action::Copy => self.workspace.can_copy_selection(view),
             Action::Paste => self.workspace.can_paste_selection(view),
             Action::Undo => view.undo.is_some(),
@@ -259,6 +267,7 @@ impl Shell {
             Action::Undo => drop(handle.undo()),
             Action::Redo => drop(handle.redo()),
             Action::Create(item) => self.workspace.create(ctx, view, item),
+            Action::Group => self.workspace.group_tracks(view),
             Action::PlayStop => {
                 if view.session.perf.playing {
                     handle.user("Stop", Command::Stop);
@@ -346,7 +355,7 @@ impl Shell {
                         let button =
                             entry.button(ui, self.available(entry.action, view, projects), "menu");
                         let clicked = match entry.action {
-                            Action::Split | Action::Join | Action::Duplicate => {
+                            Action::Split | Action::Join | Action::Duplicate | Action::Group => {
                                 let project = view.project_at(self.workspace.handle.clock().1);
                                 kit::clicked_on(
                                     &button,
@@ -363,6 +372,13 @@ impl Shell {
                         if clicked {
                             ui.close();
                             self.perform(&ctx, entry.action, view, projects);
+                        }
+                    }
+                    if group == "View" {
+                        let button = ui.checkbox(&mut self.window.mixer_devices, "Mixer devices");
+                        probe::identify(&button, "menu.view.mixer_devices");
+                        if button.changed() {
+                            ui.close();
                         }
                     }
                     if group == "Edit"
