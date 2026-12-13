@@ -134,3 +134,89 @@ fn ci_create_from_scene_row() {
     assert_eq!(second["scenes"][0], scene["scenes"][0]);
     assert_eq!(second["scenes"][1]["clips"], json!({"1":3}));
 }
+
+#[test]
+#[ignore = "uses both Create menus and the track, scene and clip shortcuts"]
+fn ci_create_menu_and_keys() {
+    let app = App::start(Opts::default());
+    let click = |id| app.click(&app.by_id(id));
+    app.resize(800, 500);
+    let launch = app.by_id("scenes.quantize");
+    let [x, y, right, bottom] = launch.bounds.unwrap();
+    let [_, tab_top, tab_end, tab_bottom] = app.by_id("view.studio").bounds.unwrap();
+    assert!(x > tab_end && y < tab_bottom && bottom > tab_top && right <= 800.0);
+    assert_eq!(launch.value.as_deref(), Some("1 bar"));
+    app.shot("create-compact");
+    app.click(&launch);
+    click("scenes.quantize.now");
+    app.until("the launch chooser shows Now", 5.0, |a| {
+        (a.tree().by_id("scenes.quantize")?.value.as_deref() == Some("Now")).then_some(())
+    });
+    app.fullscreen();
+    click("scenes.quantize");
+    click("scenes.quantize.bar");
+    app.until("one bar selected", 5.0, |a| {
+        (a.tree().by_id("scenes.quantize")?.value.as_deref() == Some("1 bar")).then_some(())
+    });
+    app.right_click(&app.by_id("scenes.grid"));
+    assert!(app.by_id("context.create.clip").disabled);
+    for id in [
+        "context.create.return",
+        "context.create.scene",
+        "create.player",
+        "song.chain",
+    ] {
+        assert!(!app.by_id(id).disabled);
+    }
+    app.shot("create-on-grid");
+    click("context.create.track");
+    app.by_id("track.0.select");
+    app.key("ctrl+shift+t");
+    app.by_id("track.1.select");
+    app.key("ctrl+alt+t");
+    app.until("the return track", 5.0, |a| {
+        (project(a)["buses"][0]["name"] == "Return 1").then_some(())
+    });
+    app.key("ctrl+i");
+    let slot = "scenes.cell.3.1.select";
+    click(slot);
+    app.until("the selected empty slot", 5.0, |a| {
+        (a.tree().by_id(slot)?.toggled == Some(true)).then_some(())
+    });
+    let before = project(&app);
+    app.key("ctrl+shift+m");
+    let after = verify(&app, &before, 1, slot, 3840);
+    assert_eq!(after["scenes"][0]["clips"], json!({"1":4}));
+
+    app.until("Undo empties the slot", 5.0, |a| {
+        let t = a.tree();
+        (t.by_id("scenes.cell.3.1.launch").is_none() && t.by_id(slot).is_some()).then_some(())
+    });
+    click(slot);
+    click("menu.create");
+    for id in [
+        "menu.create.clip",
+        "menu.create.track",
+        "menu.create.return",
+        "menu.create.scene",
+        "create.player",
+        "song.chain",
+    ] {
+        assert!(!app.by_id(id).disabled);
+    }
+    app.shot("create-in-menu-bar");
+    click("menu.create.clip");
+    app.by_id("scenes.cell.3.1.launch");
+    assert_eq!(project(&app), after);
+    click("menu.create");
+    assert!(app.by_id("menu.create.clip").disabled);
+    app.hover(&app.by_id("create.player"));
+    click("band.hire.name");
+    app.type_text("Keys");
+    click("band.hire.track.1");
+    click("band.hire.submit");
+    app.until("the chosen player owns only Track 2", 5.0, |a| {
+        let p = project(a);
+        (p["tracks"][1]["owner"] == "Keys" && p["tracks"][0]["owner"].is_null()).then_some(())
+    });
+}

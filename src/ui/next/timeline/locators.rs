@@ -181,7 +181,8 @@ impl Timeline {
                 ui.close();
                 return;
             }
-            let entry = super::super::kit::shortcuts::Action::AddLocator.entry();
+            use super::super::kit::shortcuts::{Action, Create};
+            let entry = Action::Create(Create::Locator).entry();
             if kit::button(ui, "timeline.marker.add", entry.label)
                 .on_hover_text(entry.tip(ui.ctx()))
                 .clicked()

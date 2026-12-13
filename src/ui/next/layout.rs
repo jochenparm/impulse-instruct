@@ -194,6 +194,9 @@ pub(super) fn show(
                     state.view = view;
                 }
             }
+            if active == View::Scenes {
+                scenes::launch_picker(ui, frame_view.epoch());
+            }
             if active == View::Studio {
                 studio::header(ui, workspace, frame_view);
             }

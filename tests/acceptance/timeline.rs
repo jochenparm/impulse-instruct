@@ -135,7 +135,7 @@ fn ci_next_timeline_drag() {
     let app = App::start(Opts::default());
     let bar = 3840;
     app.click(&app.by_id("view.timeline"));
-    // Both Scenes and Timeline expose track.add, at different positions.
+    // Wait for the Timeline panel to take over from Scenes.
     let add_track = app.until("the Timeline add-track button", 5.0, |app| {
         let tree = app.tree();
         let button = tree.by_id("track.add")?;

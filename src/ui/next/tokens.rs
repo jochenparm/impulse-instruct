@@ -89,6 +89,8 @@ pub const MONITOR_CHANNEL: f32 = 48.0;
 pub const MONITOR_PORT: f32 = 168.0;
 pub const SHORTCUT_SHEET_WIDTH: f32 = 1000.0;
 pub const SHORTCUT_COLUMN_WIDTH: f32 = 345.0;
+pub const SHORTCUT_ROW_HEIGHT: f32 = 28.0;
+pub const LAUNCH_WIDTH: f32 = 88.0;
 pub const SHORTCUT_SCRIM: Color32 = Color32::from_black_alpha(170);
 pub const ASK_WIDTH: f32 = 540.0;
 /// The ask line's least width: hold-to-talk, a cancel and a field to type in.

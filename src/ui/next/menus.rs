@@ -106,6 +106,8 @@ impl ShortcutSheet {
         super::style::inner_card().show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.strong(name);
+            // These are labels and keycaps, so they don't need a full button hit area.
+            ui.spacing_mut().interact_size.y = tokens::SHORTCUT_ROW_HEIGHT;
             for (entry, keys) in rows {
                 ui.horizontal(|ui| {
                     let label = ui.label(entry.label);
@@ -162,7 +164,7 @@ impl Shell {
                 self.window.view == View::Timeline
                     && self.workspace.placement_plan(view, action).is_some()
             }
-            Action::AddLocator => self.window.view == View::Timeline,
+            Action::Create(item) => self.workspace.can_create(item, self.window.view, view),
             Action::Copy => self.workspace.can_copy_selection(view),
             Action::Paste => self.workspace.can_paste_selection(view),
             Action::Undo => view.undo.is_some(),
@@ -193,7 +195,6 @@ impl Shell {
             return;
         }
         let handle = &self.workspace.handle;
-        let project = &view.session.project;
         match action {
             Action::New | Action::Open | Action::Checkpoint | Action::DuplicateProject => {
                 if let Some(projects) = projects {
@@ -257,23 +258,7 @@ impl Shell {
             ),
             Action::Undo => drop(handle.undo()),
             Action::Redo => drop(handle.redo()),
-            Action::AddTrack => handle.user(
-                "Add track",
-                Command::AddTrack {
-                    name: format!("Track {}", project.tracks.len() + 1),
-                    role: None,
-                },
-            ),
-            Action::AddLocator => self
-                .workspace
-                .timeline
-                .add_at_cursor(handle, view.project_at(handle.clock().1)),
-            Action::AddScene => handle.user(
-                "Add scene",
-                Command::AddScene {
-                    name: format!("Scene {}", project.scenes.len() + 1),
-                },
-            ),
+            Action::Create(item) => self.workspace.create(ctx, view, item),
             Action::PlayStop => {
                 if view.session.perf.playing {
                     handle.user("Stop", Command::Stop);
@@ -350,6 +335,11 @@ impl Shell {
         egui::MenuBar::new().ui(ui, |ui| {
             for group in shortcuts::GROUPS {
                 let menu = ui.menu_button(group, |ui| {
+                    if group == "Create" {
+                        self.workspace
+                            .create_menu(ui, self.window.view, view, "menu");
+                        return;
+                    }
                     for entry in shortcuts::entries()
                         .filter(|e| e.group == group && !matches!(e.action, Action::Notes(_)))
                     {

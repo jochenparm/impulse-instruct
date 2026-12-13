@@ -56,29 +56,22 @@ fn ci_next_scenes() {
         "track",
     );
     let first = format!("track.{}.select", tracks[0]);
-    // Adding the first track moves the tile one column to the right.
-    let mut previous = None;
-    let ([left, _, right, _], tile) =
-        app.until("the add tile settles beside the first track", 5.0, |app| {
-            let tree = app.tree();
-            let header = tree.by_id(&first)?.bounds?;
-            let tile = tree.by_id("scenes.track.add")?;
-            let layout = (header, tile.bounds?);
-            let (last, before) = previous.replace((tree.frame, layout))?;
-            (!tile.disabled && tree.frame > last && layout == before)
-                .then(|| (header, tile.clone()))
-        });
-    let pitch = bounds(&tile)[0] - left;
-    assert!(
-        (164.0..=188.0).contains(&pitch),
-        "one-track column pitch {pitch}"
-    );
-    assert!(right <= bounds(&tile)[0], "the add tile overlaps the track");
-    app.click(&tile);
-    let hats = app.until("the add tile creates a second track", 5.0, |app| {
+    let [left, _, right, _] = bounds(&app.by_id(&first));
+    let tree = app.tree();
+    assert!(tree.by_id("scenes.track.add").is_none());
+    assert!(tree.by_id("track.add").is_none());
+    assert!(tree.by_id("song.chain").is_none());
+    app.click(&app.by_id("menu.create"));
+    app.click(&app.by_id("menu.create.track"));
+    let hats = app.until("Create adds a second track", 5.0, |app| {
         let project = app.get("/api/project").1;
         project["project"]["tracks"].as_array()?.get(1)?["id"].as_u64()
     });
+    let next = bounds(&app.by_id(&format!("track.{hats}.select")));
+    let pitch = next[0] - left;
+    assert!((164.0..=188.0).contains(&pitch), "column pitch {pitch}");
+    assert!(right <= next[0], "the new track overlaps the original");
+    assert!(((right - left) - (next[2] - next[0])).abs() <= 2.0);
     command(
         &app,
         json!({"cmd":"rename_track","track":hats,"name":names[1]}),

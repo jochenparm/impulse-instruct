@@ -99,7 +99,7 @@ pub(super) fn screens(app: &App, instrument: &str) -> (String, u64) {
             "Scenes & song",
             "scenes-song",
             &["view.scenes"],
-            "song.chain",
+            "scenes.quantize",
         ),
         ("Timeline", "timeline", &["view.timeline"], &placement),
         (
