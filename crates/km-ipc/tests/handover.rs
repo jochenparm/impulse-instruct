@@ -155,6 +155,29 @@ fn a_file_that_is_not_a_chain_is_refused() {
 }
 
 #[test]
+fn resuming_a_cycle_waits_for_the_insert_and_never_restarts_a_busy_chain() {
+    use km_ipc::handover::resume_cycle;
+    let (chain, _fd) = Chain::create().unwrap();
+    chain.stages[0].next.store(TAIL, Ordering::Relaxed);
+    chain.stages[1].next.store(TAIL, Ordering::Relaxed);
+    assert!(!resume_cycle(&chain, 0, 1));
+    for cycle in 1..=4 {
+        start_cycle(&chain, cycle, 0);
+        assert!(!resume_cycle(&chain, cycle, 1));
+        stage_done(&chain, 0, cycle);
+        assert!(chain_idle(&chain, cycle));
+        assert!(resume_cycle(&chain, cycle, 1));
+        assert_eq!(chain.stages[1].go.load(Ordering::Acquire), cycle);
+        assert!(!finish_cycle(&chain, cycle, NO_SPIN, Some(Instant::now())));
+        assert!(!resume_cycle(&chain, cycle, 1));
+        stage_done(&chain, 1, cycle);
+        assert!(chain_idle(&chain, cycle));
+        assert!(!resume_cycle(&chain, cycle, 1));
+        assert!(chain_idle(&chain, cycle));
+    }
+}
+
+#[test]
 fn two_stages_run_in_order_inside_one_cycle() {
     let (chain, _fd) = Chain::create().unwrap();
     let chain = Arc::new(chain);

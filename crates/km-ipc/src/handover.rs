@@ -87,6 +87,24 @@ pub fn start_cycle(chain: &ChainShm, cycle: u32, first: usize) {
     stamp_and_wake(&chain.stages[first].go, cycle);
 }
 
+/// Continue a completed instrument segment through its audio inserts.
+/// The callback has aligned the signal and still owns the idle chain.
+/// Clear the first completion before waking the next stage, so waiting
+/// for the same cycle cannot accept the instrument's earlier result.
+pub fn resume_cycle(chain: &ChainShm, cycle: u32, first: usize) -> bool {
+    if cycle == 0
+        || chain.stages[first].go.load(Ordering::Acquire) == cycle
+        || chain
+            .done
+            .compare_exchange(cycle, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+    {
+        return false;
+    }
+    start_cycle(chain, cycle, first);
+    true
+}
+
 /// Wait for the chain to finish `cycle`.  `false` means the deadline passed
 /// first: play silence for this chain and do not start another cycle on it
 /// yet.
