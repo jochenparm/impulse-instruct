@@ -250,21 +250,13 @@ impl Routing {
                     }
                     let here = |(from, to): &(Spot, Spot)| *from == r.spot && *to == c.spot;
                     let found = spots.iter().position(here).map(|at| &routes[at]);
-                    let mark = match found {
-                        Some(route) if route.enabled => "●",
-                        Some(_) => "○",
-                        None => "·",
-                    };
-                    let hint = match found {
-                        Some(_) => "Remove this route",
-                        None => "Route this row to this column",
-                    };
-                    let name = format!("{hint}: {} to {}", r.label, c.label);
-                    let cell = ui
-                        .small_button(mark)
-                        .accessible_name(&name)
-                        .on_hover_text(name);
-                    probe::identify(&cell, &format!("route.{}.{}", r.end, c.end));
+                    let cell = kit::route_button(
+                        ui,
+                        &format!("route.{}.{}", r.end, c.end),
+                        &r.label,
+                        &c.label,
+                        found.map(|route| route.enabled),
+                    );
                     if cell.clicked() {
                         match found {
                             Some(route) => self.remove(route.id, routes, handle),
