@@ -1,6 +1,7 @@
 //! KM Test Delay: a CLAP effect for the delay compensation and insert
 //! tests.  It delays its input by exactly [`LATENCY`] frames, reports that
 //! latency, and scales its output by `gain` (id 1, 0..=2, default 1).
+//! Each channel ducks by the absolute sidechain level before the delay.
 
 use std::io::{Read as _, Write as _};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -120,8 +121,8 @@ pub struct MainThread<'a> {
 impl<'a> PluginMainThread<'a, Shared> for MainThread<'a> {}
 
 impl PluginAudioPortsImpl for MainThread<'_> {
-    fn count(&self, _is_input: bool) -> u32 {
-        1
+    fn count(&self, is_input: bool) -> u32 {
+        if is_input { 2 } else { 1 }
     }
 
     fn get(&self, index: u32, is_input: bool, writer: &mut AudioPortInfoWriter) {
@@ -131,6 +132,15 @@ impl PluginAudioPortsImpl for MainThread<'_> {
                 name: if is_input { b"in" } else { b"out" },
                 channel_count: 2,
                 flags: AudioPortFlags::IS_MAIN,
+                port_type: Some(AudioPortType::STEREO),
+                in_place_pair: None,
+            });
+        } else if index == 1 && is_input {
+            writer.set(&AudioPortInfo {
+                id: ClapId::new(1),
+                name: b"Sidechain",
+                channel_count: 2,
+                flags: AudioPortFlags::empty(),
                 port_type: Some(AudioPortType::STEREO),
                 in_place_pair: None,
             });
@@ -230,9 +240,19 @@ impl<'a> PluginAudioProcessor<'a, Shared, MainThread<'a>> for Processor<'a> {
         mut audio: Audio,
         events: Events,
     ) -> Result<ProcessStatus, PluginError> {
-        let mut port = audio
-            .port_pair(0)
+        let mut ports = audio.port_pairs();
+        let mut port = ports
+            .next()
             .ok_or(PluginError::Message("no audio port pair"))?;
+        let key = ports.next();
+        let side = key
+            .as_ref()
+            .and_then(|p| p.input())
+            .ok_or(PluginError::Message("no key port"))?;
+        let key = side
+            .channels()?
+            .into_f32()
+            .ok_or(PluginError::Message("key is not 32-bit"))?;
         let frames = port.frames_count() as usize;
         let mut at = self.at;
         // Between two events nothing changes: each batch runs whole.
@@ -250,11 +270,18 @@ impl<'a> PluginAudioProcessor<'a, Shared, MainThread<'a>> for Processor<'a> {
                 .channels()?
                 .into_f32()
                 .ok_or(PluginError::Message("audio is not 32-bit"))?;
-            for (line, pair) in self.lines.iter_mut().zip(channels.iter_mut()) {
+            for ((line, pair), side) in self
+                .lines
+                .iter_mut()
+                .zip(channels.iter_mut())
+                .zip(key.iter())
+            {
                 let mut pos = at;
+                let mut frame = start;
                 let mut step = |input: f32| {
                     let out = line[pos] * gain;
-                    line[pos] = input;
+                    line[pos] = input * (1. - side[frame].abs().min(1.));
+                    frame += 1;
                     pos = (pos + 1) % LATENCY;
                     out
                 };
