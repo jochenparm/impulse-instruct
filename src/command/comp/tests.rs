@@ -216,7 +216,7 @@ fn switching_passes_and_returning_to_the_comp_releases_notes_and_sustain() {
     use crate::sequencer::render::{
         EventKind, Events, RenderState, compile_playback, render_block,
     };
-    let mut held = take(60, 0);
+    let mut held = take(60, 4000);
     held.midi.push(MidiEvent {
         lane: MidiLane::Control { controller: 64 },
         point: MidiPoint::new(0, 127, MidiShape::Step),
@@ -257,6 +257,7 @@ fn switching_passes_and_returning_to_the_comp_releases_notes_and_sustain() {
         } else {
             // BeforeBar replaces the current snapshot before a pending edit.
             render_block(&next, None, &mut state, 250, 48_000., &mut events);
+            assert_eq!(bends(&events), [0], "the plain comp must be in tune");
         }
         assert!(
             events
@@ -277,6 +278,93 @@ fn switching_passes_and_returning_to_the_comp_releases_notes_and_sustain() {
         snap = next;
     }
     assert_eq!(snap.tracks[0].notes[0].pitch, 64);
+}
+
+fn bends(events: &crate::sequencer::render::Events) -> Vec<i16> {
+    use crate::{model::routing::Msg, sequencer::render::EventKind};
+    events
+        .as_slice()
+        .iter()
+        .filter_map(|e| {
+            if let EventKind::Expression(x) = e.kind
+                && let Msg::PitchBend { value, .. } = x.message()
+            {
+                return Some(value);
+            }
+            None
+        })
+        .collect()
+}
+
+#[test]
+fn stopping_audition_returns_the_wheel_to_the_musician() {
+    use crate::{
+        model::routing::Msg,
+        sequencer::render::{
+            EventKind, Events, OutEvent, RenderState, compile_playback, render_block,
+            render_with_live,
+        },
+    };
+    let wheel = |value| {
+        (
+            0,
+            OutEvent {
+                frame: 0,
+                track: TRACK,
+                kind: EventKind::from_midi(Msg::PitchBend { channel: 3, value }).unwrap(),
+            },
+        )
+    };
+    for (bend, before, during, expected) in [
+        (-456, None, None, vec![0]),
+        (-456, Some(1024), None, vec![1024]),
+        (0, Some(1024), None, vec![1024]),
+        (-456, None, Some(1234), vec![]),
+    ] {
+        let a = apply_tx(
+            track(),
+            &transaction(vec![record(vec![take(60, bend)]), hear(Some(1))]),
+            0,
+        )
+        .unwrap()
+        .session;
+        let snap = compile_playback(&a.project, &a.perf, None);
+        let mut state = RenderState::default();
+        let mut out = Events::with_capacity(64);
+        render_with_live(
+            &snap,
+            None,
+            &mut state,
+            250,
+            48_000.,
+            &mut out,
+            before.into_iter().map(wheel),
+        );
+        state.play_from(0.);
+        render_block(&snap, None, &mut state, 250, 48_000., &mut out);
+        assert_eq!(bends(&out), [bend]);
+        render_with_live(
+            &snap,
+            None,
+            &mut state,
+            250,
+            48_000.,
+            &mut out,
+            during.into_iter().map(wheel),
+        );
+        state.stop();
+        // A held note has priority in a full block. Restore any wheel on the next one.
+        let mut small = Events::with_capacity(1);
+        render_block(&snap, None, &mut state, 250, 48_000., &mut small);
+        assert!(matches!(
+            small.as_slice()[0].kind,
+            EventKind::NoteOff { pitch: 60 }
+        ));
+        render_block(&snap, None, &mut state, 250, 48_000., &mut out);
+        assert_eq!(bends(&out), expected);
+        render_block(&snap, None, &mut state, 250, 48_000., &mut out);
+        assert!(bends(&out).is_empty());
+    }
 }
 
 fn pick(take: u32, from: u32, to: u32) -> Command {

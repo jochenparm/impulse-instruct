@@ -44,6 +44,7 @@ struct Patch {
 
 pub(super) struct State {
     pub(super) pedals: Pedals,
+    pub(super) wheels: super::wheels::Wheels,
     patches: Vec<(TrackId, Patch)>,
     first_frame: u32,
 }
@@ -52,6 +53,7 @@ impl Default for State {
     fn default() -> Self {
         Self {
             pedals: Pedals::default(),
+            wheels: Default::default(),
             patches: Vec::with_capacity(MAX_SOUNDING),
             first_frame: 0,
         }
@@ -61,6 +63,7 @@ impl Default for State {
 impl State {
     pub(super) fn new_project(&mut self, previous: u64, frame: u32, out: &mut Events) {
         self.pedals.retire(previous, frame, out);
+        self.wheels.clear();
         self.first_frame = frame;
         self.locate();
     }
@@ -154,6 +157,7 @@ impl State {
         let room = out.list.capacity() - out.list.len();
         out.list
             .retain(|entry| self.keep(entry, &mut out.controls, room, &mut out.dropped));
+        self.wheels.finish(out, self.first_frame);
         if !out.controls.is_empty() {
             out.list.append(&mut out.controls);
             Queued::sort_wire(&mut out.list);

@@ -14,6 +14,7 @@ mod modulation;
 mod ordering;
 mod pedals;
 mod tempo;
+mod wheels;
 
 use ordering::Queued;
 use tempo::next_tempo_change;
@@ -1198,6 +1199,7 @@ fn render_span(
     // A bar preview can also replace the current snapshot directly. Compare
     // with what sounded, since different takes can share a clip and launch.
     if state.audition != snap.audition {
+        state.midi.wheels.cut(span.frame);
         state.audition = snap.audition;
         for i in (0..state.sounding.len()).rev() {
             note_off(state, i, span.frame, out);
@@ -1335,6 +1337,9 @@ pub fn render_with_live(
         release_changed(cur, state, state.tick().max(0.0) as u64, 0, out);
     }
     if !state.playing {
+        if state.audition.take().is_some() {
+            state.midi.wheels.cut(0);
+        }
         let snap = next.unwrap_or(cur);
         if next.is_some() {
             modulation::release(cur, next, 0, out);
