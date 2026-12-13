@@ -162,6 +162,11 @@ pub fn start(device: Option<&str>) -> Result<Capture, String> {
 }
 
 impl Capture {
+    #[cfg(test)]
+    pub(crate) fn recorded(&self) -> std::time::Duration {
+        std::time::Duration::from_secs_f64(self.reader.slots() as f64 / f64::from(self.rate))
+    }
+
     /// Peak amplitude in the last 50 ms of input.
     pub fn level(&self) -> f32 {
         if self.fault.load(Ordering::Relaxed) {

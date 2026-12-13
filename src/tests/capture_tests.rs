@@ -53,15 +53,15 @@ fn wave_uses_the_device_rate_and_clips_to_signed_pcm16() {
 #[test]
 #[ignore = "requires a virtual input playing a 440 Hz tone, selected through KM_TEST_MIC"]
 fn record_a_tone_from_the_selected_input_and_close_it() {
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
     let device = std::env::var("KM_TEST_MIC").expect("set KM_TEST_MIC to the test input");
     let capture = capture::start(Some(&device)).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(8);
-    while capture.level() < 0.02 {
-        assert!(Instant::now() < deadline, "no tone on the test input");
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    std::thread::sleep(Duration::from_millis(250));
+    let wait = Duration::from_secs(8);
+    super::wait_until("a tone on the test input", wait, || capture.level() >= 0.02);
+    let end = capture.recorded() + Duration::from_millis(250);
+    super::wait_until("a quarter second of audio", wait, || {
+        capture.recorded() >= end
+    });
     let take = capture.stop();
     let first = take.samples.iter().position(|v| v.abs() > 0.02).unwrap();
     let tone = &take.samples[first..];

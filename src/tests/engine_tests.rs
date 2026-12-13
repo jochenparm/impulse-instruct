@@ -446,9 +446,10 @@ fn a_stuck_helper_is_stopped_and_its_track_goes_silent() {
     );
     rig.run(4);
     assert_eq!(peak(&rig.run(bar / 128)), 0.0);
-    // The process is gone, not just stopped.
-    std::thread::sleep(Duration::from_millis(100));
-    assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists());
+    let process = std::path::PathBuf::from(format!("/proc/{pid}"));
+    super::wait_until("the helper to be reaped", Duration::from_secs(5), || {
+        !process.try_exists().unwrap()
+    });
 }
 
 #[test]

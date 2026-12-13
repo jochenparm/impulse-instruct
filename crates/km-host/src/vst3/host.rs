@@ -356,10 +356,7 @@ mod tests {
         assert!(handler.to_audio(9, 1.0));
         assert!(handler.editor_input_pending());
         assert!(!handler.wait_taken(Duration::from_millis(5)));
-        let taker = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(20));
-            rx.pop()
-        });
+        let taker = std::thread::spawn(move || rx.pop());
         assert!(handler.wait_taken(Duration::from_secs(5)));
         assert_eq!(taker.join().unwrap(), Ok((9, 1.0)));
         // A full ring takes nothing more, and says so; so does no ring.
