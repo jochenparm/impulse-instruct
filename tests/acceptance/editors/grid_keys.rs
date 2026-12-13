@@ -55,6 +55,11 @@ fn ci_edit_notes_by_grid() {
     expected[0]["len"] = json!(570);
     expected[1]["len"] = json!(360);
     landed(&expected, "Resize notes");
+    let strip = app.tree();
+    assert!(strip.nodes.iter().any(|n| {
+        n.name() == Some("you: 2 note edits") && n.value.as_deref() == Some("your step, current")
+    }));
+    app.shot("grouped-note-edits");
     app.key("ctrl+z");
     expected[0]["len"] = json!(450);
     expected[1]["len"] = json!(240);

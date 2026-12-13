@@ -25,6 +25,38 @@ fn ci_next_top_bar() {
             .map(|n| json!({"cmd": "add_scene", "name": n})),
     );
     command(&app, json!({"label": "Set up the night", "cmds": cmds}));
+    app.until("setup is undoable without a chip", 5.0, |app| {
+        let tree = app.tree();
+        let undo = tree.by_id("history.undo")?.name()?;
+        (undo.contains("Set up the night")
+            && tree.by_id("history.older").is_some()
+            && !tree.nodes.iter().any(|n| {
+                n.id.as_deref()
+                    .is_some_and(|id| id.starts_with("history.step."))
+            }))
+        .then_some(())
+    });
+    app.shot("top-bar-fresh");
+    app.click(&app.by_id("history.older"));
+    app.until("the complete history includes setup", 5.0, |app| {
+        app.tree()
+            .nodes
+            .iter()
+            .any(|n| {
+                n.id.as_deref()
+                    .is_some_and(|id| id.starts_with("history.older."))
+                    && n.name() == Some("API: Set up the night")
+            })
+            .then_some(())
+    });
+    app.key("Escape");
+    app.until("history menu closed", 5.0, |app| {
+        (!app.tree().nodes.iter().any(|n| {
+            n.id.as_deref()
+                .is_some_and(|id| id.starts_with("history.older."))
+        }))
+        .then_some(())
+    });
     for (track, color) in [0, 2, 7, 6, 8, 10].into_iter().enumerate() {
         command(
             &app,
@@ -111,6 +143,17 @@ fn ci_next_top_bar() {
     assert!(
         talk[0] >= right && talk[2] <= 800.0,
         "hold-to-talk at {talk:?}"
+    );
+    let current = tree
+        .nodes
+        .iter()
+        .find(|n| n.value.as_deref() == Some("agent step, current"))
+        .and_then(|n| n.bounds)
+        .expect("current edit visible at minimum width");
+    assert!(bounds("history.older")[2] < current[0]);
+    assert!(
+        current[2] < bounds("spend.session")[0],
+        "current edit at {current:?}"
     );
     // The meter pair stays whole beside the line: its denominator is a
     // picker of usable size that ends before the gap ahead of the line (24
