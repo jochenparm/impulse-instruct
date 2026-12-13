@@ -176,6 +176,20 @@ impl AudioClip {
 
     /// The exact region of the rate-converted buffer owned by this trim.
     pub fn region(&self, rate: u32) -> std::ops::Range<usize> {
-        self.media.at_rate(self.start, rate)..self.media.at_rate(self.end, rate)
+        let start = self.media.at_rate(self.start, rate);
+        let end = self.media.at_rate(self.end, rate);
+        if start != end || self.start >= self.end {
+            return start..end;
+        }
+        // Both edges rounded to the same boundary. Keep the output frame
+        // containing the midpoint, including trims at the very end.
+        let midpoint = (u128::from(self.start) + u128::from(self.end)) * u128::from(rate)
+            / (2 * u128::from(self.media.sample_rate.max(1)));
+        let last = self
+            .media
+            .at_rate(self.media.frames, rate)
+            .saturating_sub(1);
+        let frame = usize::try_from(midpoint).unwrap_or(last).min(last);
+        frame..frame + 1
     }
 }

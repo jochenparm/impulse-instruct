@@ -210,6 +210,43 @@ fn native_one_shots_fade_in_playback_order_and_leave_no_repeated_data() {
 }
 
 #[test]
+fn short_audio_trims_always_reach_the_decoded_buffer() {
+    use crate::model::audio::Pcm;
+    for (trim, expected) in [(0..1, 0..1), (3..4, 0..1), (4..5, 1..2), (39..40, 9..10)] {
+        let mut session = audio_song(false);
+        let track = Arc::make_mut(&mut session.project.tracks[0]);
+        let audio = Arc::make_mut(Arc::make_mut(&mut track.clips[0]).audio.as_mut().unwrap());
+        audio.media.sample_rate = 192_000;
+        audio.media.frames = 40;
+        audio.media.pcm = Some(Arc::new(Pcm::new(
+            RATE,
+            (1..=10).map(|i| [i as f32 / 16.; 2]).collect(),
+        )));
+        audio.start = trim.start;
+        audio.end = trim.end;
+        assert_eq!(
+            audio.region(192_000),
+            trim.start as usize..trim.end as usize
+        );
+        assert_eq!(audio.region(RATE), expected);
+        assert_eq!(
+            rendered_audio(&session, 0., 8, 8),
+            vec![(expected.start + 1) as f32 / 32.; 8]
+        );
+    }
+    let mut session = audio_song(false);
+    let track = Arc::make_mut(&mut session.project.tracks[0]);
+    let audio = Arc::make_mut(Arc::make_mut(&mut track.clips[0]).audio.as_mut().unwrap());
+    for (native, output, edge) in [(44_100, 48_000, 54), (48_000, 44_100, 46)] {
+        audio.media.sample_rate = native;
+        (audio.start, audio.end) = (0, 50);
+        assert_eq!(audio.region(output), 0..edge);
+        (audio.start, audio.end) = (50, 100);
+        assert_eq!(audio.region(output).start, edge);
+    }
+}
+
+#[test]
 fn an_export_at_the_source_rate_uses_the_original_recording() {
     let mut device = audio_song(false);
     device.project = crate::projects::media::at_rate(&device.project, 44_100).unwrap();
