@@ -4,8 +4,8 @@ use super::*;
 use crate::{
     conductor::BusMixEdit,
     engine::supervisor::{Level, ListenPoint},
-    model::{Bus, Send},
-    ui::mixer_routing::{pan_rail, submit_send_level},
+    model::{Bus, Send, SendTap},
+    ui::mixer_routing::{SendSlot, pan_rail, submit_send_level},
 };
 use egui::{PointerButton, RichText, Sense};
 
@@ -14,7 +14,7 @@ enum Owner {
     Master,
     Allocation(Arc<()>),
     Track(Arc<Track>),
-    FreeSend(Arc<Track>, Arc<()>),
+    FreeSend(SendSlot),
 }
 
 impl PartialEq for Owner {
@@ -23,7 +23,7 @@ impl PartialEq for Owner {
             (Self::Master, Self::Master) => true,
             (Self::Allocation(a), Self::Allocation(b)) => Arc::ptr_eq(a, b),
             (Self::Track(a), Self::Track(b)) => Arc::ptr_eq(a, b),
-            (Self::FreeSend(a, b), Self::FreeSend(c, d)) => Arc::ptr_eq(a, c) && Arc::ptr_eq(b, d),
+            (Self::FreeSend(a), Self::FreeSend(b)) => a == b,
             _ => false,
         }
     }
@@ -264,7 +264,7 @@ impl Mixer<'_> {
                 // Each section has the same height on all strips, including ones with no sends.
                 let has_buses = !self.project.buses.is_empty();
                 let top = if has_buses {
-                    t::SPACE_XL + t::CAPTION + t::SPACE_SM
+                    t::SPACE_XL + t::CAPTION + t::SPACE_SM + t::SPACE_XL + t::SPACE_XS
                 } else {
                     t::SPACE_XL
                 };
@@ -305,8 +305,22 @@ impl Mixer<'_> {
                                 .iter()
                                 .find(|p| p.key == insert.plugin)
                                 .map_or(insert.plugin.as_str(), |p| p.desc.name.as_str());
-                            first.label(name);
+                            first.add(egui::Label::new(name).truncate());
                         }
+                        let sends = self
+                            .project
+                            .tracks
+                            .iter()
+                            .flat_map(|tr| &tr.sends)
+                            .filter(|s| s.bus == b.id);
+                        let count = sends.clone().count();
+                        let pre = sends.filter(|s| s.tap == SendTap::Pre).count();
+                        let label = if count == 1 { "send" } else { "sends" };
+                        let sources = first.label(
+                            RichText::new(format!("{count} {label} in · {pre} Pre"))
+                                .size(t::CAPTION),
+                        );
+                        named(sources, &format!("{base}.sources"));
                     }
                     Channel::Master => {
                         if let Some(stats) = &self.workspace.engine.stats {
@@ -485,45 +499,58 @@ impl Mixer<'_> {
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     for bus in &self.project.buses {
-                        let send = tr.sends.iter().find(|s| s.bus == bus.id);
-                        let current = send.map_or(0.0, |s| s.level) * 0.5;
-                        let owner = send.map_or_else(
-                            || Owner::FreeSend(tr.clone(), bus.allocation.clone()),
-                            |s| Owner::Allocation(s.allocation.clone()),
-                        );
                         let id = format!("mixer.track.{}.send.{}.level", tr.id.0, bus.id.0);
-                        if let Some(value) = ui
-                            .push_id(&id, |ui| {
-                                self.edits.adjust(ui, current, owner, |ui, v| {
-                                    kit::parameter_knob(
-                                        ui,
-                                        &id,
-                                        &bus.name,
-                                        v,
-                                        accent,
-                                        kit::KnobFace {
-                                            compact: true,
-                                            ..Default::default()
-                                        },
-                                    )
-                                    .on_hover_text(format!(
-                                        "{} to {}: {:.0}%",
-                                        tr.name,
-                                        bus.name,
-                                        *v * 200.0
-                                    ))
-                                })
-                            })
-                            .inner
-                        {
-                            self.send_level(tr, bus, send, value * 2.0);
-                        }
+                        ui.push_id(&id, |ui| {
+                            ui.allocate_ui_with_layout(
+                                vec2(t::SPACE_XXXL, ui.available_height()),
+                                Layout::top_down(Align::Center),
+                                |ui| self.send_control(ui, &id, tr, bus, accent),
+                            );
+                        });
                     }
                 })
             });
     }
 
-    fn send_level(&self, tr: &Arc<Track>, bus: &Arc<Bus>, send: Option<&Send>, level: f32) {
+    fn send_control(
+        &mut self,
+        ui: &mut Ui,
+        id: &str,
+        tr: &Arc<Track>,
+        bus: &Arc<Bus>,
+        accent: Color32,
+    ) {
+        ui.spacing_mut().item_spacing.y = t::SPACE_XS;
+        ui.spacing_mut().button_padding.x = t::SPACE_XS;
+        let send = tr.sends.iter().find(|s| s.bus == bus.id);
+        let current = send.map_or(0.0, |s| s.level) * 0.5;
+        let slot = SendSlot(tr.clone(), bus.clone());
+        let owner = send.map_or_else(
+            || Owner::FreeSend(slot.clone()),
+            |s| Owner::Allocation(s.allocation.clone()),
+        );
+        let value = self.edits.adjust(ui, current, owner, |ui, v| {
+            kit::parameter_knob(
+                ui,
+                id,
+                &bus.name,
+                v,
+                accent,
+                kit::KnobFace {
+                    compact: true,
+                    ..Default::default()
+                },
+            )
+            .on_hover_text(format!("{} to {}: {:.0}%", tr.name, bus.name, *v * 200.0))
+        });
+        if let Some(value) = value {
+            self.send_level(&slot, send, value * 2.0);
+        }
+        slot.tap_button(ui, &self.workspace.handle, self.view.epoch(), send);
+    }
+
+    fn send_level(&self, slot: &SendSlot, send: Option<&Send>, level: f32) {
+        let SendSlot(tr, bus) = slot;
         if let Some(target) = send {
             submit_send_level(
                 &self.workspace.handle,
@@ -533,22 +560,16 @@ impl Mixer<'_> {
                 level,
             );
         } else {
-            let (tr, bus) = (tr.clone(), bus.clone());
             let cmd = Command::SetSend {
                 track: tr.id,
                 bus: bus.id,
                 level: Some(level),
             };
-            self.workspace.handle.submit_checked(
+            slot.submit(
+                &self.workspace.handle,
                 self.view.epoch(),
-                user_tx("Add send", cmd),
-                "The send destination changed",
-                move |p| {
-                    p.track(tr.id).is_some_and(|live| Arc::ptr_eq(live, &tr))
-                        && p.bus(bus.id)
-                            .is_some_and(|live| Arc::ptr_eq(&live.allocation, &bus.allocation))
-                        && p.send(tr.id, bus.id).is_none()
-                },
+                "Add send",
+                vec![cmd],
             );
         }
     }

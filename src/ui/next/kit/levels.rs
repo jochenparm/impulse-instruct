@@ -340,8 +340,13 @@ pub fn channel_level(
     );
     let rail = travel(fader);
     let font = FontId::new(tokens::CAPTION, font::numeric_medium());
+    let mut next_label = rail.top();
     for db in [0, -12, -24, -48] {
         let y = rail.bottom() - rail.height() * position(crate::audio::db_to_lin(db as f32));
+        if y < next_label {
+            continue;
+        }
+        next_label = y + tokens::CAPTION + tokens::SPACE_XS;
         ui.painter().text(
             pos2(fader.left() - gap, y),
             Align2::RIGHT_CENTER,

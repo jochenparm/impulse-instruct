@@ -17,7 +17,9 @@ use crate::command::{At, Author, Command, Transaction};
 use crate::conductor::{BusMixEdit, Handle, InsertParamTarget};
 use crate::engine::registry::Entry;
 use crate::engine::supervisor::{SlotKey, SlotState, StripInfo, Supervisor};
-use crate::model::{Bus, Insert, InsertId, MAX_INSERTS, Project, Send, StripRef, Track, TrackId};
+use crate::model::{
+    Bus, Insert, InsertId, MAX_INSERTS, Project, Send, SendTap, StripRef, Track, TrackId,
+};
 use crate::ui::{
     next::{kit, tokens},
     probe::identified,
@@ -47,6 +49,80 @@ enum Drag {
         before: f64,
         value: f64,
     },
+}
+
+/// A control can add a connection, so retain the two ends even before a send exists.
+#[derive(Clone)]
+pub(super) struct SendSlot(pub Arc<Track>, pub Arc<Bus>);
+
+impl PartialEq for SendSlot {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0) && Arc::ptr_eq(&self.1.allocation, &other.1.allocation)
+    }
+}
+
+impl SendSlot {
+    pub(super) fn submit(&self, handle: &Handle, epoch: u64, label: &str, cmds: Vec<Command>) {
+        let Self(track, bus) = self.clone();
+        let tx = Transaction {
+            author: Author::User,
+            label: label.into(),
+            at: At::Now,
+            cmds,
+        };
+        handle.submit_checked(epoch, tx, "The send changed. Try again.", move |project| {
+            project
+                .track(track.id)
+                .is_some_and(|t| Arc::ptr_eq(t, &track))
+                && project
+                    .bus(bus.id)
+                    .is_some_and(|b| Arc::ptr_eq(&b.allocation, &bus.allocation))
+        });
+    }
+
+    pub(super) fn tap_button(&self, ui: &mut Ui, handle: &Handle, epoch: u64, send: Option<&Send>) {
+        let Self(tr, dest) = self;
+        let (track, bus) = (tr.id, dest.id);
+        let id = format!("mixer.track.{}.send.{}.tap", track.0, bus.0);
+        let pre = send.is_some_and(|s| s.tap == SendTap::Pre);
+        let name = if pre { "Pre" } else { "Post" };
+        let button = egui::Button::new(RichText::new(name).size(tokens::CAPTION))
+            .selected(pre)
+            .small()
+            .wrap_mode(egui::TextWrapMode::Extend)
+            .min_size(egui::vec2(
+                tokens::SPACE_XXXL,
+                tokens::CAPTION + tokens::SPACE_SM,
+            ))
+            .corner_radius(tokens::RADIUS_PILL);
+        let response = identified(ui.add(button), &id).on_hover_text(if pre {
+            format!(
+                "Before gain and pan. {} hears {} even with the fader down.",
+                dest.name, tr.name
+            )
+        } else {
+            format!(
+                "After gain and pan. {} follows the {} fader.",
+                dest.name, tr.name
+            )
+        });
+        if kit::clicked_on(&response, (epoch, self.clone())) {
+            let mut cmds = Vec::new();
+            if send.is_none() {
+                cmds.push(Command::SetSend {
+                    track,
+                    bus,
+                    level: Some(0.),
+                });
+            }
+            cmds.push(Command::SetSendTap {
+                track,
+                bus,
+                tap: if pre { SendTap::Post } else { SendTap::Pre },
+            });
+            self.submit(handle, epoch, "Change send tap", cmds);
+        }
+    }
 }
 
 /// Keep a held send control bound to the connection it first displayed.
@@ -243,7 +319,7 @@ impl MixerRouting {
             supervisor: engine.supervisor.as_ref(),
             handle,
         };
-        let track = selected.and_then(|id| project.track(id)).map(AsRef::as_ref);
+        let track = selected.and_then(|id| project.track(id));
         if ui.available_width() >= 2.0 * tokens::DEVICE_CARD_WIDTH + tokens::PANEL_GAP {
             ui.columns(2, |cols| {
                 self.track_route(&mut cols[0], card, &seen, project, track);
@@ -268,7 +344,7 @@ impl MixerRouting {
         card: Frame,
         seen: &Seen<'_>,
         project: &Project,
-        track: Option<&Track>,
+        track: Option<&Arc<Track>>,
     ) {
         if let Some(track) = track {
             section(ui, card, "Inserts", |ui| {
@@ -559,9 +635,9 @@ impl MixerRouting {
             });
     }
 
-    /// The selected track's send to every bus, after its fader.
-    fn sends(&mut self, ui: &mut Ui, project: &Project, track: &Track, seen: &Seen<'_>) {
-        self.painted_send_track = project.track(track.id).cloned();
+    /// The selected track's send to each bus.
+    fn sends(&mut self, ui: &mut Ui, project: &Project, track: &Arc<Track>, seen: &Seen<'_>) {
+        self.painted_send_track = Some(track.clone());
         if project.buses.is_empty() {
             ui.label(RichText::new("No buses.").color(ui.visuals().weak_text_color()));
             return;
@@ -631,6 +707,12 @@ impl MixerRouting {
                         }
                     }
                     ui.label(format!("{:.0}%", level * 100.0));
+                    SendSlot(track.clone(), bus.clone()).tap_button(
+                        ui,
+                        seen.handle,
+                        seen.epoch,
+                        Some(send),
+                    );
                 });
             });
         }
