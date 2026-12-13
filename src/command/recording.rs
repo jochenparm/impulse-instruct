@@ -2,7 +2,8 @@
 use super::{
     Author, Command, Performance, Project, Refusal, TrackId, invalid, writable, writable_track,
 };
-use crate::model::{PPQ, ScenePass, Slot};
+use crate::model::{Active, PPQ, ScenePass, Slot};
+use crate::sequencer::song::{SongPlay, active_with_offset};
 use std::sync::Arc;
 
 fn recording_inputs<'a>(
@@ -81,15 +82,18 @@ pub(super) fn apply(
             if let Some(id) = perf.record.take() {
                 perf.arming.tracks.insert(id);
             }
+            let song = perf.song.as_ref().and_then(|transport| {
+                let solo = project.tracks.iter().any(|t| t.mix.solo);
+                SongPlay::compile(project, transport, solo)
+            });
             let mut slots = std::collections::BTreeMap::new();
             for id in perf.arming.tracks.iter().copied() {
                 let track = writable_track(project, author, id)?;
                 let playing = if let Some(&clip) = row.clips.get(&id) {
                     writable(project, author, track, Some(clip))?;
-                    let Some(active) = perf
-                        .active
-                        .get(&id)
-                        .filter(|a| a.clip == clip && perf.playing)
+                    let Some((active, offset)) =
+                        active_with_offset(song.as_ref(), perf, id, at_tick)
+                            .filter(|(a, _)| a.clip == clip && perf.playing && a.launch <= at_tick)
                     else {
                         return invalid(format!(
                             "launch {}’s clip first or choose an empty slot",
@@ -97,7 +101,19 @@ pub(super) fn apply(
                         ));
                     };
                     let (_, source) = project.clip(clip).ok_or(Refusal::NoClip(clip))?;
-                    Some((source.clone(), active.launch))
+                    let len = u64::from(source.len);
+                    let phase = ((at_tick - active.launch) % len + u64::from(offset)) % len;
+                    // Live launches start at clip zero. Keep the current pass in phase.
+                    let Some(launch) = active
+                        .launch
+                        .checked_sub(u64::from(offset) % len)
+                        .or_else(|| at_tick.checked_sub(phase))
+                    else {
+                        return invalid(
+                            "launch the trimmed clip from Scenes before recording into it",
+                        );
+                    };
+                    Some((source.clone(), launch))
                 } else {
                     None
                 };
@@ -111,7 +127,15 @@ pub(super) fn apply(
             }
             for (id, slot) in &slots {
                 perf.take_over(*id);
-                if slot.playing.is_none() {
+                if let Some((clip, launch)) = &slot.playing {
+                    perf.active.insert(
+                        *id,
+                        Active {
+                            clip: clip.id,
+                            launch: *launch,
+                        },
+                    );
+                } else {
                     perf.active.remove(id);
                 }
             }

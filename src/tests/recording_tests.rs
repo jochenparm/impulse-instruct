@@ -584,3 +584,90 @@ fn a_playing_clip_wraps_overdubs_and_replace_clears_its_old_expression() {
         assert_eq!((last.pitch, last.start, last.len), (64, 30, 170));
     }
 }
+
+#[test]
+fn overdub_takes_over_the_audible_song_clip_and_keeps_its_phase() {
+    use crate::{
+        command::apply,
+        model::{ClipId, SceneId, SongSlot},
+    };
+    let track = TrackId(0);
+    let [a, b] = [ClipId(1), ClipId(2)];
+    let [intro, verse] = [SceneId(3), SceneId(4)];
+    let mut session = Session::default();
+    let clip = || Command::AddClip {
+        track,
+        name: None,
+        bars: Some(1),
+        notes: None,
+        launch: None,
+    };
+    for cmd in [
+        keys("Lead"),
+        clip(),
+        clip(),
+        Command::AddScene {
+            name: "Intro".into(),
+        },
+        Command::AddScene {
+            name: "Verse".into(),
+        },
+        Command::SetSceneClip {
+            scene: intro,
+            track,
+            clip: Some(a),
+        },
+        Command::SetSceneClip {
+            scene: verse,
+            track,
+            clip: Some(b),
+        },
+        Command::SetSong {
+            slots: vec![
+                SongSlot {
+                    scene: intro,
+                    bars: 1,
+                },
+                SongSlot {
+                    scene: verse,
+                    bars: 1,
+                },
+            ],
+            looped: true,
+        },
+        Command::LaunchClip { clip: a },
+        Command::PlaySong,
+        Command::ArmTrack { track, armed: true },
+    ] {
+        session = apply(session, &cmd, &Author::User, 0).unwrap().0;
+    }
+    let record = |scene| Command::RecordScene { scene: Some(scene) };
+    let launch = u64::from(BAR) * 3;
+    let now = launch + 90;
+    assert!(
+        apply(session.clone(), &record(intro), &Author::User, now).is_err(),
+        "the old live clip is no longer playing"
+    );
+    let session = apply(session, &record(verse), &Author::User, now)
+        .unwrap()
+        .0;
+    let active = session.perf.active[&track];
+    assert_eq!((active.clip, active.launch), (b, launch));
+    assert!(
+        session
+            .perf
+            .song
+            .as_ref()
+            .unwrap()
+            .overrides
+            .contains(&track)
+    );
+    let mut pass = Pass::begin(&session).unwrap();
+    pass.record(track, now as f64, attack(67));
+    let finished = pass.finish(now as f64 + 80., four()).unwrap();
+    let (destination, tx) = finished.into_edit(1, session.project.next_id);
+    assert!(destination.matches(&session.project));
+    assert!(
+        matches!(&tx.cmds[..], [Command::AddNotes {clip, notes}] if *clip == b && notes[0].start == 90)
+    );
+}

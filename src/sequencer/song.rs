@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use super::render::TrackPlay;
-use crate::model::{Cycle, Meter, Project, SongTransport, TrackId};
+use crate::model::{Active, Cycle, Meter, Performance, Project, SongTransport, TrackId};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct SongPlay {
@@ -18,6 +18,35 @@ pub struct SongPlay {
     cycle: Option<Cycle>,
     boundaries: Vec<u64>,
     pub lanes: BTreeMap<TrackId, Vec<TrackPlay>>,
+}
+
+/// A live launch can remain in memory while the chain plays a different clip.
+pub(crate) fn active_with_offset(
+    song: Option<&SongPlay>,
+    perf: &Performance,
+    track: TrackId,
+    tick: u64,
+) -> Option<(Active, u32)> {
+    if let Some(song) = song
+        && let Some(lane) = song.lanes.get(&track)
+        && let Some((part, launch)) = song.active(lane, tick)
+    {
+        return Some((
+            Active {
+                clip: part.clip,
+                launch,
+            },
+            part.offset,
+        ));
+    }
+    if perf
+        .song
+        .as_ref()
+        .is_some_and(|s| s.timeline && !s.overrides.contains(&track))
+    {
+        return None;
+    }
+    perf.active.get(&track).copied().map(|active| (active, 0))
 }
 
 /// The bars as the clock counts song ticks while `song` plays (compiled
