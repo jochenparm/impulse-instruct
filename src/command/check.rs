@@ -268,14 +268,9 @@ fn clip(project: &Project, track: &Track, clip: &Clip) -> Result<(), String> {
         }
     }
     // As with parameter automation, shortening a loop retains later points.
-    for event in clip.midi.iter() {
-        event.lane.check()?;
-        event.lane.check_point(event.point)?;
-    }
-    if !clip.midi.windows(2).all(|p| p[0].order() < p[1].order()) {
-        return Err(
-            "MIDI points must be in playback order with one value per lane and tick".into(),
-        );
+    midi(&clip.midi)?;
+    if let Some(comp) = &clip.comp {
+        super::comp::check(clip, comp)?;
     }
     for lane in &clip.automation {
         // Removing an insert leaves its lane dormant. Its ID is never reused.
@@ -297,8 +292,21 @@ fn clip(project: &Project, track: &Track, clip: &Clip) -> Result<(), String> {
     Ok(())
 }
 
+pub(super) fn midi(events: &[crate::model::MidiEvent]) -> Result<(), String> {
+    for event in events {
+        event.lane.check()?;
+        event.lane.check_point(event.point)?;
+    }
+    if !events.windows(2).all(|p| p[0].order() < p[1].order()) {
+        return Err(
+            "MIDI points must be in playback order with one value per lane and tick".into(),
+        );
+    }
+    Ok(())
+}
+
 /// The same limits as a note written through a command.
-fn note(note: &Note, clip_len: u32) -> Result<(), String> {
+pub(super) fn note(note: &Note, clip_len: u32) -> Result<(), String> {
     let Note {
         pitch,
         vel,

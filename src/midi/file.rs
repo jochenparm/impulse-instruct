@@ -255,6 +255,7 @@ pub fn import(project: &mut Project, data: &str) -> Result<(), String> {
             len: lane.len,
             notes: Arc::new(notes),
             next_note,
+            comp: None,
             automation: Vec::new(),
             midi: Default::default(),
         }));

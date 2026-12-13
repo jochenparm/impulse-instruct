@@ -11,6 +11,7 @@ pub(crate) const RECORDING_CONTROLS: &[&str] = &[
     "record",
     "arm_track",
     "set_record_input",
+    "record_takes",
     "record_scene",
     "set_record_settings",
 ];

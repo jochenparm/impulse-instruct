@@ -5,6 +5,8 @@
 
 pub mod catalog;
 pub mod check;
+mod comp;
+pub use comp::TakeSpec;
 pub mod digest;
 mod editing;
 mod midi_lane;
@@ -366,6 +368,17 @@ pub enum Command {
         bars: Option<u32>,
         notes: Option<Vec<NoteSpec>>,
         launch: Option<bool>,
+    },
+    /// Record successive passes as one clip. Takes start at clip tick zero, oldest first.
+    RecordTakes {
+        track: TrackId,
+        name: String,
+        len: u32,
+        takes: Vec<TakeSpec>,
+    },
+    /// Keep the audible notes and expression as a plain editable clip and discard its take lanes.
+    FlattenComp {
+        clip: ClipId,
     },
     RemoveClip {
         clip: ClipId,
@@ -973,6 +986,31 @@ fn edit_clip(
     })
 }
 
+/// Only comp edits may replace the material assembled from the recorded passes.
+fn edit_content(
+    project: Project,
+    author: &Author,
+    id: ClipId,
+    f: impl FnOnce(&Clip) -> Result<Clip, Refusal>,
+) -> Result<Project, Refusal> {
+    edit_clip(project, author, id, |clip| {
+        if clip.comp.is_some() {
+            return invalid(format!(
+                "flatten {id} before editing its length, notes or MIDI"
+            ));
+        }
+        f(clip)
+    })
+}
+
+fn append_clip(mut project: Project, track: TrackId, clip: Clip) -> Result<Project, Refusal> {
+    project.next_id += 1;
+    edit_track(project, track, |mut t| {
+        t.clips.push(Arc::new(clip));
+        Ok(t)
+    })
+}
+
 /// The track `id`, after checking `author` may change it.
 pub(crate) fn writable_track<'p>(
     project: &'p Project,
@@ -1218,7 +1256,6 @@ pub fn apply(
                 return invalid(format!("a clip of {bars} bars is too short or too long"));
             }
             let id = ClipId(project.next_id);
-            project.next_id += 1;
             let empty = Clip {
                 allocation: Default::default(),
                 id,
@@ -1226,14 +1263,12 @@ pub fn apply(
                 len: len as u32,
                 notes: Arc::new(Vec::new()),
                 next_note: 1,
+                comp: None,
                 automation: Vec::new(),
                 midi: Default::default(),
             };
             let clip = with_notes(&empty, Vec::new(), notes.as_deref().unwrap_or(&[]))?;
-            project = edit_track(project, *track, |mut t| {
-                t.clips.push(Arc::new(clip));
-                Ok(t)
-            })?;
+            project = append_clip(project, *track, clip)?;
             if launch.unwrap_or(false) {
                 timeline::use_if_arranged(&project, &mut perf);
                 perf.take_over(*track);
@@ -1246,6 +1281,32 @@ pub fn apply(
                 );
             }
             created = Some(Created::Clip(id));
+        }
+        Command::RecordTakes {
+            track,
+            name,
+            len,
+            takes,
+        } => {
+            if author.automated() {
+                return invalid("only the user may record takes");
+            }
+            writable_track(&project, author, *track)?;
+            let id = ClipId(project.next_id);
+            let clip = comp::record(id, name, *len, takes)?;
+            project = append_clip(project, *track, clip)?;
+            created = Some(Created::Clip(id));
+        }
+        Command::FlattenComp { clip } => {
+            project = edit_clip(project, author, *clip, |c| {
+                if c.comp.is_none() {
+                    return invalid(format!("{clip} has no takes"));
+                }
+                Ok(Clip {
+                    comp: None,
+                    ..c.clone()
+                })
+            })?;
         }
         Command::RemoveClip { clip } => {
             let (track, _) = project.clip(*clip).ok_or(Refusal::NoClip(*clip))?;
@@ -1278,7 +1339,7 @@ pub fn apply(
             if *len == 0 || *len > MAX_CLIP_TICKS {
                 return invalid(format!("clip length {len} is outside 1..={MAX_CLIP_TICKS}"));
             }
-            project = edit_clip(project, author, *clip, |c| {
+            project = edit_content(project, author, *clip, |c| {
                 let notes: Vec<Note> = c.notes.iter().filter(|n| n.start < *len).copied().collect();
                 Ok(Clip {
                     len: *len,
@@ -1288,15 +1349,15 @@ pub fn apply(
             })?;
         }
         Command::WriteNotes { clip, notes } => {
-            project = edit_clip(project, author, *clip, |c| with_notes(c, Vec::new(), notes))?;
+            project = edit_content(project, author, *clip, |c| with_notes(c, Vec::new(), notes))?;
         }
         Command::AddNotes { clip, notes } => {
-            project = edit_clip(project, author, *clip, |c| {
+            project = edit_content(project, author, *clip, |c| {
                 with_notes(c, c.notes.to_vec(), notes)
             })?;
         }
         Command::RemoveNotes { clip, ids } => {
-            project = edit_clip(project, author, *clip, |c| {
+            project = edit_content(project, author, *clip, |c| {
                 if let Some(missing) = ids.iter().find(|id| !c.notes.iter().any(|n| n.id == **id)) {
                     return invalid(format!("{} has no note {missing}", c.id));
                 }
@@ -1313,7 +1374,7 @@ pub fn apply(
             ticks,
             semitones,
         } => {
-            project = edit_clip(project, author, *clip, |c| {
+            project = edit_content(project, author, *clip, |c| {
                 let mut notes = c.notes.to_vec();
                 for id in ids {
                     let Some(note) = notes.iter_mut().find(|n| n.id == *id) else {
@@ -1346,7 +1407,7 @@ pub fn apply(
             ratchet,
             cond,
         } => {
-            project = edit_clip(project, author, *clip, |c| {
+            project = edit_content(project, author, *clip, |c| {
                 let mut notes = c.notes.to_vec();
                 for id in ids {
                     let Some(note) = notes.iter_mut().find(|n| n.id == *id) else {

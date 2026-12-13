@@ -13,6 +13,7 @@ fn drawing_in_either_direction_stops_at_the_clip_end_and_moving_preserves_an_off
         len: 700,
         notes: Arc::default(),
         next_note: 1,
+        comp: None,
         automation: Vec::new(),
         midi: Default::default(),
     };
@@ -74,6 +75,7 @@ fn four_bars() -> crate::model::Clip {
         len: 3840,
         notes: std::sync::Arc::default(),
         next_note: 1,
+        comp: None,
         automation: Vec::new(),
         midi: Default::default(),
     }
