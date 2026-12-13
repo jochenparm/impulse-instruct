@@ -119,7 +119,9 @@ def contact_sheet(run):
         command += ["(", "-label", f"{shot.parent.name}/{shot.stem}", str(shot),
                     "-thumbnail", "480x270", ")"]
     sheet = run / "contact-sheet.png"
-    subprocess.run([*command, "-tile", "4x", "-geometry", "480x270+4+4", str(sheet)], check=True)
+    # Keep labelled rows below ImageMagick's common 16K pixel height limit.
+    columns = max(4, (len(shots) + 39) // 40)
+    subprocess.run([*command, "-tile", f"{columns}x", "-geometry", "480x270+4+4", str(sheet)], check=True)
     print(f"Contact sheet: {sheet}")
 
 
