@@ -257,6 +257,7 @@ fn bench_with(in_channels: usize, out_channels: usize, mirror: bool) -> Bench {
     programs[8] = Some((1001, 0));
     let processor = Vst3Processor::new(Setup {
         processor: probe.to_com_ptr().unwrap(),
+        is_midi_effect: false,
         sample_rate: 48_000.0,
         max_frames: 64,
         buses: Buses {
