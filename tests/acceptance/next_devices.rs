@@ -7,6 +7,69 @@ use crate::producer::{log_since, project, rev, submit};
 const OCTAVE: &str = "clap:kapellmeister.test.octave";
 
 #[test]
+#[ignore = "drives Browser drops into Scenes on a virtual display"]
+fn ci_drop_between_scene_tracks() {
+    let app = App::start(Opts::default());
+    app.fullscreen();
+    app.expand_rail("browser");
+    let add = |name| submit(&app, json!([{"cmd":"add_track","name":name}]));
+    add("Bass");
+    add("Lead");
+    let drag = |held: &dyn Fn()| {
+        let row = app.by_id(&format!("browser.instruments.{SINE}"));
+        let (x, y) = row.center().unwrap();
+        let left = app.by_id("track.0.select").bounds.unwrap();
+        let right = app.by_id("track.1.select").bounds.unwrap();
+        let mid = (left[2] + right[0]) / 2.0;
+        app.drag_then(&row, mid - x, (left[1] + left[3]) / 2.0 - y, held);
+    };
+    let before = project(&app);
+    drag(&|| {
+        app.by_id("scenes.track.gap.1");
+        app.shot("track-drop");
+    });
+    app.until(
+        "one new track and its instrument between Bass and Lead",
+        5.0,
+        |app| {
+            let p = project(app);
+            let t = p["tracks"].as_array()?;
+            (t.len() == 3
+                && t[1]["instrument"]["plugin"] == SINE
+                && t[0] == before["tracks"][0]
+                && t[2] == before["tracks"][1]
+                && app.tree().by_id("track.2.select")?.toggled == Some(true))
+            .then_some(())
+        },
+    );
+    app.by_id("device.2.card");
+    app.key("ctrl+z");
+    app.until("one Undo restores both neighbours", 5.0, |app| {
+        (project(app) == before && app.tree().by_id("track.2.select").is_none()).then_some(())
+    });
+
+    // Replace the right neighbour after the gap has been highlighted.
+    drag(&|| {
+        app.by_id("scenes.track.gap.1");
+        assert_eq!(app.post("/api/undo", json!({})).0, 200);
+        add("Reed");
+        app.until("the same track number has a new owner", 5.0, |a| {
+            (a.tree().by_id("track.1.select")?.name()? == "Reed").then_some(())
+        });
+    });
+    app.by_id("scenes.track.drop.error");
+    let after = project(&app);
+    assert_eq!(after["tracks"].as_array().unwrap().len(), 2);
+    assert_eq!(after["tracks"][0], before["tracks"][0]);
+    assert_eq!(after["tracks"][1]["name"], "Reed");
+    assert!(after["tracks"][1]["instrument"].is_null());
+    app.key("ctrl+z");
+    app.until("the refused drop leaves Reed as the last edit", 5.0, |a| {
+        (project(a)["tracks"] == json!([before["tracks"][0]])).then_some(())
+    });
+}
+
+#[test]
 #[ignore = "drives the window on a virtual display: scripts/acceptance.sh"]
 fn ci_next_held_browser_insert() {
     let app = App::start(Opts::default());

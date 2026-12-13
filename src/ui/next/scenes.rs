@@ -6,6 +6,7 @@ mod selection_tests;
 mod song;
 mod strips;
 pub(super) use strips::mixer;
+mod track_drop;
 mod track_menu;
 
 use super::{
@@ -32,6 +33,7 @@ use std::{
 struct State {
     epoch: u64,
     pending: Option<crossbeam_channel::Receiver<Result<Done, Refusal>>>,
+    plugins: track_drop::PluginDrag,
     error: Option<String>,
     immediate: bool,
     rename: Option<(SceneId, String)>,
@@ -240,6 +242,11 @@ pub(super) fn show(
             Err(err) => state.error = Some(err.to_string()),
         }
     }
+    window.detail |= state.plugins.poll(
+        &workspace.handle,
+        frame_view.epoch(),
+        &mut workspace.selection,
+    );
     state.cache.refresh(frame_view, project);
     let sections = workspace.agent.status(|s| s.sections.clone());
     let tick = tick as u64;
@@ -305,6 +312,12 @@ pub(super) fn show(
         }
         if let Some(error) = state.error.as_deref() {
             ui.colored_label(t::METER_CLIP, error);
+        }
+        if let Some(error) = &state.plugins.error {
+            named(
+                ui.colored_label(t::METER_CLIP, error),
+                "scenes.track.drop.error",
+            );
         }
     });
     let frame = Frame {
@@ -505,11 +518,21 @@ pub(super) fn show(
         let selected = matches!(workspace.selection.focus,Selection::Track(id)|Selection::Clip(id,_) if id==track.id);
         let head = heading.with_max_y(top - t::SPACE_XS);
         let chip = track_header(&header, head, track, selected, &frame, &mut select);
-        super::receive_track_plugin(&chip, project, track.id, &workspace.engine, handle);
         if chip.clicked() {
             select = Some(Selection::Track(track.id));
         }
     }
+    state.plugins.show(
+        ui,
+        workspace,
+        &frame,
+        track_drop::Grid {
+            bounds: right,
+            first: origin.x,
+            header_end: top - t::SPACE_XS,
+            pitch,
+        },
+    );
     if let Some(selected) = select {
         match selected {
             Selection::Track(track) => workspace.selection.track(track),
