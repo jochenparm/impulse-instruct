@@ -68,7 +68,13 @@ fn grid_cells_and_arrangement_ranges_follow_pointer_hits_in_both_directions() {
             };
             let mut out = ctx.run_ui(input, |ui| {
                 if arrangement {
-                    timeline::show(ui, &mut shell.window, &mut shell.workspace, &frame_view)
+                    timeline::show(
+                        ui,
+                        &mut shell.window,
+                        &mut shell.workspace,
+                        &frame_view,
+                        handle.clock().1,
+                    )
                 } else {
                     show(ui, &mut shell.window, &mut shell.workspace, &frame_view)
                 }

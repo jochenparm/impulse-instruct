@@ -48,7 +48,11 @@ fn headers_agree_on_the_frame_that_selects_a_track_or_placement() {
     workspace.selection.track(TrackId(0));
     let mut window = WindowState::default();
     let screen = Screen::new(vec2(1200.0, 800.0));
-    let mut draw = |events| screen.frame(events, |ui| show(ui, &mut window, &mut workspace, &view));
+    let mut draw = |events| {
+        screen.frame(events, |ui| {
+            show(ui, &mut window, &mut workspace, &view, 0.)
+        })
+    };
     for (target, expected) in [
         ("track.1.select", [False, True]),
         ("timeline.placement.0.0", [True, False]),

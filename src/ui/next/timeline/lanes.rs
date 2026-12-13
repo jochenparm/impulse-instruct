@@ -387,8 +387,17 @@ impl Timeline {
     }
 }
 
-pub(super) fn track_header(ui: &Ui, rect: Rect, track: &Track, selected: bool, button: &Response) {
-    let card = rect.shrink2(vec2(SPACE_XS, HAIRLINE));
+pub(super) fn track_header(
+    ui: &mut Ui,
+    track: &Arc<Track>,
+    selected: bool,
+    button: &Response,
+    frame: &LaneFrame<'_>,
+) {
+    let rect = button.rect;
+    let card = rect
+        .with_max_y(rect.bottom() + BUTTON_HEIGHT + SPACE_XS)
+        .shrink2(vec2(SPACE_XS, HAIRLINE));
     let paint = ui.painter_at(card);
     let fill = if selected || button.hovered() {
         CONTROL
@@ -412,7 +421,7 @@ pub(super) fn track_header(ui: &Ui, rect: Rect, track: &Track, selected: bool, b
     paint.rect_filled(swatch, RADIUS_MARKER, TRACKS[usize::from(track.color)].1);
     let name = Rect::from_min_max(
         pos2(swatch.right() + SPACE_XS, top),
-        pos2(card.right() - SPACE_XS, card.center().y),
+        pos2(card.right() - SPACE_XS, rect.center().y + SPACE_XS),
     );
     label(&paint, name, &track.name, TEXT);
     let clips = track.clips.len();
@@ -426,17 +435,48 @@ pub(super) fn track_header(ui: &Ui, rect: Rect, track: &Track, selected: bool, b
     button.ctx.accesskit_node_builder(button.id, |node| {
         node.set_value(caption.clone());
     });
-    let detail = Rect::from_min_max(
-        name.left_bottom(),
-        pos2(name.right(), card.bottom() - SPACE_XS),
+    let detail = Rect::from_min_max(name.left_bottom(), pos2(name.right(), rect.bottom()));
+    paint
+        .with_clip_rect(paint.clip_rect().intersect(detail))
+        .text(
+            detail.left_center() + egui::Vec2::X * SPACE_XS,
+            Align2::LEFT_CENTER,
+            caption,
+            FontId::proportional(CAPTION),
+            TEXT_MUTED,
+        );
+    let base = format!("timeline.track.{}", track.id.0);
+    let buttons = card
+        .with_min_y(rect.bottom())
+        .shrink2(egui::Vec2::X * SPACE_XS);
+    let controls = super::super::scenes::TrackControls {
+        track,
+        view: frame.view,
+        handle: frame.handle,
+    };
+    let locked = frame
+        .project
+        .is_locked(crate::model::LockTarget::Track(track.id));
+    let mut row = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt(&base)
+            .max_rect(buttons)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
-    paint.text(
-        detail.left_center() + egui::Vec2::X * SPACE_XS,
-        Align2::LEFT_CENTER,
-        caption,
-        FontId::proportional(CAPTION),
-        TEXT_MUTED,
-    );
+    row.spacing_mut().item_spacing.x = SPACE_XS;
+    if buttons.width() >= 4. * BUTTON_HEIGHT + 3. * SPACE_XS {
+        controls.switches(&mut row, &base, Some(locked));
+    } else {
+        let more = kit::icon_action(
+            &mut row,
+            &format!("{base}.more"),
+            "Track controls",
+            kit::icon::Icon::More,
+        );
+        egui::Popup::menu(&more).show(|ui| {
+            ui.horizontal(|ui| controls.switches(ui, &base, Some(locked)));
+        });
+    }
 }
 
 fn resize_grip(visible: Rect, end: f32) -> Option<Rect> {
@@ -474,7 +514,7 @@ pub(super) fn preview(
     } else {
         &future.name
     };
-    let (_, lane) = row(ui, labels, caption, CLIP_HEIGHT);
+    let (_, lane) = row(ui, labels, caption, TIMELINE_TRACK_HEIGHT);
     let axis = Axis { rect: lane, ..axis };
     let painter = ui.painter_at(lane);
     for (p, clip) in changes {

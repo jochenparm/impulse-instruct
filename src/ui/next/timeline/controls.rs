@@ -89,10 +89,16 @@ pub(super) struct LoopDraft {
 }
 
 impl Timeline {
-    fn add_track(&mut self, handle: &Handle, project: &Project, window: &WindowState) {
+    pub(super) fn add_track(
+        &mut self,
+        frame: &LaneFrame<'_>,
+        window: &WindowState,
+        selection: &EditSelection,
+    ) {
+        let project = frame.project;
         self.cancel_track_focus();
         self.message.clear();
-        let reply = handle.submit(Transaction {
+        let tx = Transaction {
             author: Author::User,
             at: At::Now,
             label: "Add track".into(),
@@ -100,8 +106,16 @@ impl Timeline {
                 name: format!("Track {}", project.tracks.len() + 1),
                 role: None,
             }],
-        });
+        };
+        let len = project.tracks.len();
+        let reply = frame.handle.submit_checked(
+            frame.view.epoch(),
+            tx,
+            "The number of tracks changed",
+            move |p| p.tracks.len() == len,
+        );
         self.added_track = Some(TrackAddition {
+            selection: selection.clone(),
             panels: (window.detail, window.mixer),
             reply,
             committed: None,
@@ -128,6 +142,7 @@ impl Timeline {
         };
         if window.view != super::super::state::View::Timeline
             || add.panels != (window.detail, window.mixer)
+            || !selection.unchanged_since(&add.selection)
         {
             self.cancel_track_focus();
             return;
@@ -144,18 +159,14 @@ impl Timeline {
             if view.session.project.rev < done.rev {
                 return;
             }
-            if let Some(crate::command::Created::Track(track)) = done.created.first() {
-                selection.reconcile(|s| s.track(*track));
-                window.detail = true;
-            }
+            window.detail |= track_drop::select_created(done, &view.session.project, selection);
         }
         self.added_track = None;
     }
 
-    pub(super) fn toolbar(
+    pub(in crate::ui::next) fn toolbar(
         &mut self,
         ui: &mut Ui,
-        state: &WindowState,
         handle: &Handle,
         project: &Project,
         view: &View,
@@ -172,7 +183,9 @@ impl Timeline {
                 ..Default::default()
             };
         }
-        ui.horizontal_wrapped(|ui| {
+        let size = vec2(ui.available_size_before_wrap().x, BUTTON_HEIGHT);
+        let layout = egui::Layout::left_to_right(egui::Align::Center);
+        ui.allocate_ui_with_layout(size, layout, |ui| {
             if kit::icon_button(
                 ui,
                 "timeline.play",
@@ -184,7 +197,9 @@ impl Timeline {
             {
                 handle.user("Play timeline", Command::PlayTimeline);
             }
-            ui.label("Snap");
+            if ui.available_width() > TIMELINE_TOOLS_WIDTH - BUTTON_HEIGHT - SPACE_MD {
+                ui.weak("Snap");
+            }
             let menu = ui.menu_button(self.grid.name(), |ui| {
                 for mode in [Grid::Bar, Grid::Beat, Grid::Sixteenth, Grid::Off] {
                     if kit::pill(
@@ -201,9 +216,6 @@ impl Timeline {
                 }
             });
             probe::identify(&menu.response, "timeline.snap");
-            if kit::button(ui, "track.add", "+ Track").clicked() {
-                self.add_track(handle, project, state);
-            }
             let form = egui::containers::menu::MenuConfig::new()
                 .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
             let arrange = egui::containers::menu::MenuButton::new("Arrange").config(form);

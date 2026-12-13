@@ -1,11 +1,31 @@
 //! A Browser drop belongs to the displayed track, or both sides of the gap.
 //! The drop point is the release position even if the pointer has moved since.
-use super::{
-    Created, Done, DragPayload, EditSelection, Frame, Project, Refusal, Workspace, named, t,
+use super::{devices, selection::EditSelection, state::DragPayload, tokens as t};
+use crate::{
+    command::{Created, Refusal},
+    conductor::{Done, Handle},
+    engine::registry::Registry,
+    model::Project,
+    ui::probe,
 };
-use crate::ui::next::devices;
 use egui::{DragAndDrop, PointerButton, Pos2, Rect, Stroke, Ui, pos2};
 use std::sync::{Arc, Weak};
+
+pub(super) struct Frame<'a> {
+    pub project: &'a Project,
+    pub epoch: u64,
+    pub handle: &'a Handle,
+    pub registry: &'a Registry,
+    pub selection: &'a EditSelection,
+}
+
+pub(super) enum Area<'a> {
+    Scenes(Grid),
+    Timeline {
+        headers: &'a [egui::Response],
+        append: Rect,
+    },
+}
 
 pub(super) struct Grid {
     pub bounds: Rect,
@@ -70,7 +90,7 @@ impl Grid {
                 r.widget_info(|| {
                     egui::WidgetInfo::labeled(egui::Role::Label, valid, "Create track here")
                 });
-                named(r, &id);
+                probe::identify(&r, &id);
             }
             Target::Header(index) => {
                 painter.rect_stroke(
@@ -107,7 +127,7 @@ impl PluginDrag {
         }
     }
 
-    pub fn show(&mut self, ui: &Ui, ws: &Workspace, frame: &Frame<'_>, grid: Grid) {
+    pub fn show(&mut self, ui: &Ui, frame: Frame<'_>, area: Area<'_>) {
         let Some(payload) = DragAndDrop::payload::<DragPayload>(ui.ctx()) else {
             self.order.clear();
             return;
@@ -138,14 +158,41 @@ impl PluginDrag {
             (up.or_else(|| input.pointer.interact_pos()), up.is_some())
         });
         let Some(pos) = position else { return };
-        let Some(target) = grid.target(pos, project.tracks.len()) else {
-            return;
-        };
-        if ui.ctx().layer_id_at(pos) != Some(ui.layer_id()) {
+        if !ui.clip_rect().contains(pos) || ui.ctx().layer_id_at(pos) != Some(ui.layer_id()) {
             return;
         }
+        let target = match &area {
+            Area::Scenes(grid) => grid.target(pos, project.tracks.len()),
+            Area::Timeline { headers, append } => {
+                if append.contains(pos) {
+                    Some(Target::Gap(headers.len()))
+                } else {
+                    headers
+                        .iter()
+                        .position(|r| r.rect.contains(pos))
+                        .map(Target::Header)
+                }
+            }
+        };
+        let Some(target) = target else {
+            return;
+        };
         let valid = self.valid(project, &target);
-        grid.show(ui, &target, valid);
+        match area {
+            Area::Scenes(grid) => grid.show(ui, &target, valid),
+            Area::Timeline { headers, append } => {
+                let rect = match target {
+                    Target::Header(i) => headers[i].rect,
+                    Target::Gap(_) => append,
+                };
+                ui.painter().rect_stroke(
+                    rect,
+                    t::RADIUS_INNER,
+                    Stroke::new(t::STROKE_WIDTH, if valid { t::HEAT } else { t::METER_CLIP }),
+                    egui::StrokeKind::Inside,
+                );
+            }
+        }
         if !released {
             return;
         }
@@ -154,8 +201,8 @@ impl PluginDrag {
             self.error = Some("The track layout changed. Drop the plugin again.".into());
             return;
         }
-        let registry = &ws.engine.registry;
-        let epoch = frame.view.epoch();
+        let registry = frame.registry;
+        let epoch = frame.epoch;
         let reply = match target {
             Target::Gap(gap) => {
                 devices::drop_between_tracks(frame.handle, epoch, project, registry, gap, plugin)
@@ -178,17 +225,12 @@ impl PluginDrag {
             }
         };
         match reply {
-            Some(reply) => self.pending = Some((ws.selection.clone(), reply)),
+            Some(reply) => self.pending = Some((frame.selection.clone(), reply)),
             None => self.error = Some("Cannot place that plugin here.".into()),
         }
     }
 
-    pub fn poll(
-        &mut self,
-        handle: &super::Handle,
-        epoch: u64,
-        selection: &mut EditSelection,
-    ) -> bool {
+    pub fn poll(&mut self, handle: &Handle, epoch: u64, selection: &mut EditSelection) -> bool {
         let Some((selected, reply)) = self.pending.take() else {
             return false;
         };
@@ -207,18 +249,26 @@ impl PluginDrag {
         // Publication can follow the captured frame. Undo and a fresh
         // allocation can also have reused this ID before we poll.
         let current = handle.view();
-        if let Some(Created::Track(id)) = done.created.first()
+        current.epoch() == epoch
             && selection.unchanged_since(&selected)
-            && let Some(installed) = done.committed_tracks.iter().find(|t| t.id == *id)
-            && current.epoch() == epoch
-            && let Some(track) = current.session.project.track(*id)
-            && Arc::ptr_eq(&track.allocation, &installed.allocation)
-        {
-            selection.reconcile(|s| s.track(*id));
-            return true;
-        }
-        false
+            && select_created(&done, &current.session.project, selection)
     }
+}
+
+pub(super) fn select_created(
+    done: &Done,
+    project: &Project,
+    selection: &mut EditSelection,
+) -> bool {
+    if let Some(Created::Track(id)) = done.created.first()
+        && let Some(installed) = done.committed_tracks.iter().find(|t| t.id == *id)
+        && let Some(track) = project.track(*id)
+        && Arc::ptr_eq(&track.allocation, &installed.allocation)
+    {
+        selection.reconcile(|s| s.track(*id));
+        return true;
+    }
+    false
 }
 
 #[cfg(test)]

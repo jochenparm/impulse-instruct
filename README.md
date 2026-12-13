@@ -28,7 +28,9 @@ The Producer can list projects and set a checkpoint, open, start or duplicate on
 
 ## Editing and playback
 
-In **Scenes**, drag an instrument or effect from the Browser onto a track header to load it there. Drop it on the line between columns to create a track with that device. One Undo removes both.
+Drag an instrument or effect from the Browser onto a track header to load it there. To create a track with that device, drop it between columns in **Scenes** or in the empty row below the tracks in **Timeline**. One Undo removes both.
+
+In **Timeline**, double-click the empty row or click its **+** to add an empty track. The switches under a track’s name mute it, solo it, arm recording or lock it against agent edits. In a narrow header, open **…** for the same switches.
 
 In **Scenes** or **Timeline**, select a track to open **Devices** in Detail. Click the track name beside the colour swatch to edit its settings. Click anywhere in the dashed **+** slot to choose a plugin, or drag one there from the library. The chain header shows how many frames of delay the running devices add. In a narrow panel, hover over the device count to see the delay. On a running device, **Presets** lists the sounds the plugin shares with the host. Choosing one changes the sound in place. Undo restores the previous sound. **Open editor** opens the plugin window and **All parameters** lets you search by name or group. Drag a knob to hear the change. Releasing it creates one undo step. Ctrl+click an instrument knob, or right-click it and choose **Lock for agents**. To lock a track or clip in **Scenes**, open the track header’s menu or right-click the clip cell and choose **Lock**. Ctrl+Z undoes and Ctrl+Shift+Z redoes. The transport sets the tempo, the time signature and the swing. At 100 % swing the off-beat sixteenth sits at three quarters of its pair.
 

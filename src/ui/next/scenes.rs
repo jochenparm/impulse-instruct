@@ -6,8 +6,8 @@ mod create_menu;
 mod selection_tests;
 mod song;
 mod strips;
-pub(super) use strips::mixer;
-mod track_drop;
+use super::track_drop;
+pub(super) use strips::{TrackControls, mixer};
 mod track_menu;
 
 use super::{
@@ -18,7 +18,7 @@ use super::{
 };
 use crate::{
     agent::jam::Sections,
-    command::{At, Author, Command, Created, Refusal, Transaction},
+    command::{At, Author, Command, Refusal, Transaction},
     conductor::{Done, Handle, View},
     model::{Clip, ClipId, Project, Scene, SceneId, Track, TrackId},
     ui::probe,
@@ -512,14 +512,19 @@ pub(super) fn show(
     }
     state.plugins.show(
         ui,
-        workspace,
-        &frame,
-        track_drop::Grid {
+        track_drop::Frame {
+            project,
+            epoch: frame_view.epoch(),
+            handle: &workspace.handle,
+            registry: &workspace.engine.registry,
+            selection: &workspace.selection,
+        },
+        track_drop::Area::Scenes(track_drop::Grid {
             bounds: right,
             first: origin.x,
             header_end: top - t::SPACE_XS,
             pitch,
-        },
+        }),
     );
     if let Some(selected) = select {
         match selected {
