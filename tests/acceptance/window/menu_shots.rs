@@ -397,7 +397,10 @@ pub(super) fn menus(
             let rules = format!("route.{route}.rules");
             let editor = format!("{rules}.json");
             click(app, &rules);
-            shot(app, &editor, "panel-route-rules");
+            shot(app, &format!("{rules}.add"), "panel-route-rules");
+            click(app, &format!("{rules}.menu"));
+            click(app, &format!("{rules}.mode"));
+            shot(app, &editor, "panel-route-rules-json");
             click(app, &rules);
             gone(app, &editor);
             click(app, "studio.routing.scope.studio");
