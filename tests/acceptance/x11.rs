@@ -21,6 +21,9 @@ pub struct Display {
 
 const SHIFT: u32 = 0xffe1;
 
+/// A point in a plugin window and its expected RGB colour.
+pub type PanelPixel = ((i32, i32), [u8; 3]);
+
 impl Display {
     pub fn open() -> Self {
         let (conn, screen) = x11rb::connect(None).expect("the virtual display answers");
@@ -233,6 +236,16 @@ impl Display {
         false
     }
 
+    /// A focused editor can still be behind the project after Undo or Redo.
+    pub fn raise(&self, win: Window) {
+        let above = xproto::ConfigureWindowAux::new().stack_mode(xproto::StackMode::ABOVE);
+        self.conn
+            .configure_window(win, &above)
+            .expect("raise the editor")
+            .check()
+            .expect("the display accepted the raise");
+    }
+
     /// Waits until the server has handled every request sent so far.
     pub fn sync(&self) {
         self.conn
@@ -298,7 +311,7 @@ impl Display {
 
     /// The window's pixels as a PNG, as far as it is on the screen (and
     /// with whatever covers it, as a user would see it).
-    pub fn screenshot(&self, win: Window, path: &Path) {
+    pub fn screenshot(&self, win: Window, path: &Path, panel: Option<PanelPixel>) {
         let setup = self.conn.setup();
         assert_eq!(setup.image_byte_order, ImageOrder::LSB_FIRST);
         let screen = &setup.roots[0];
@@ -314,8 +327,8 @@ impl Display {
             .expect("geometry")
             .reply()
             .expect("geometry");
-        let (x, y) = self.origin(win);
-        let (x, y) = (x.max(0), y.max(0));
+        let (left, top) = self.origin(win);
+        let (x, y) = (left.max(0), top.max(0));
         let w = i32::from(geometry.width).min(i32::from(screen.width_in_pixels) - x);
         let h = i32::from(geometry.height).min(i32::from(screen.height_in_pixels) - y);
         assert!(w > 0 && h > 0, "the window is off the screen");
@@ -334,6 +347,22 @@ impl Display {
             .expect("get_image")
             .reply()
             .expect("the window's pixels");
+        // Check the very frame going to disk. An earlier sample can miss
+        // another window coming to the front between the wait and capture.
+        if let Some(((px, py), expected)) = panel {
+            let (col, row) = (left + px - x, top + py - y);
+            assert!(
+                (0..i32::from(w)).contains(&col) && (0..i32::from(h)).contains(&row),
+                "plugin panel is outside the screenshot"
+            );
+            let index = row as usize * usize::from(w) + col as usize;
+            let [b, g, r, _] = image.data.as_chunks::<4>().0[index];
+            assert_eq!(
+                [r, g, b],
+                expected,
+                "plugin panel is covered at ({px}, {py})"
+            );
+        }
         let rgb: Vec<u8> = image
             .data
             .as_chunks::<4>()

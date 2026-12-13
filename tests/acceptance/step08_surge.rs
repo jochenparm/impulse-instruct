@@ -8,8 +8,8 @@ use serde_json::json;
 use crate::app::{App, Opts, PluginWindow, Signal};
 use crate::step01_surge::{a4_clip, heard};
 use crate::step02::{
-    GLOBAL_VOLUME, SURGE_SIZE, add_track, held, labels_since, live_and_assumed, load_instrument,
-    newest, open_editor, same, surge, surge_drawn, until_running,
+    GLOBAL_VOLUME, SURGE_PANEL, SURGE_SIZE, add_track, held, labels_since, live_and_assumed,
+    load_instrument, newest, open_editor, same, surge, until_running,
 };
 
 const VOLUME: &str = "Global Volume";
@@ -26,7 +26,7 @@ fn editor(app: &App) -> PluginWindow {
         win.size, SURGE_SIZE,
         "Surge XT's editor is not the size GLOBAL_VOLUME was calibrated at"
     );
-    surge_drawn(app, &win);
+    app.show_panel(&win, SURGE_PANEL);
     win
 }
 
@@ -48,7 +48,7 @@ fn turn_down(app: &App, win: &PluginWindow, shot: &str) -> (u64, f64) {
         let (_, now, assumed) = live_and_assumed(a, VOLUME)?;
         (same(now, value) && !assumed).then_some(())
     });
-    app.shot_of(win, shot);
+    app.shot_of(win, shot, Some(SURGE_PANEL));
     (id, value)
 }
 
