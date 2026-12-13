@@ -177,6 +177,17 @@ impl Course {
     }
 }
 
+/// Elapsed time in a native-speed placement. A split advances launch and
+/// offset equally, keeping the time origin fixed even before tick zero.
+pub fn seconds_from_origin(changes: &[TempoChange], base: f64, origin: f64, tick: f64) -> f64 {
+    let lead = if origin < 0. {
+        Pace::new(tempo_at(changes, base, 0.), 0., 1.).time(-origin)
+    } else {
+        0.
+    };
+    lead + seconds_between(changes, base, origin.max(0.), tick)
+}
+
 /// Seconds the song takes from position `from` to `to` (none backwards).
 pub fn seconds_between(changes: &[TempoChange], base: f64, from: f64, to: f64) -> f64 {
     let (mut at, mut seconds) = (from, 0.0);

@@ -273,6 +273,29 @@ impl Timeline {
                     clip,
                     TRACKS[usize::from(track.color)].1,
                 );
+                if let Some(recording) = &clip.audio {
+                    let ink = TRACKS[usize::from(track.color)].1;
+                    let block =
+                        audio::Block::new(axis, r, showing, frame.project, clip.len, recording);
+                    if recording.media.pcm().is_none() {
+                        let area = r.with_min_y(r.top() + SPACE_XL);
+                        label(&painter, area, "Missing · Locate…", METER_HOT);
+                        let locate = ui
+                            .interact(area, body.id.with("locate"), Sense::click())
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        named(&locate, &format!("{id}.locate"), "Locate missing recording");
+                        if kit::clicked_on(
+                            &locate,
+                            (super::super::audio::Target::new(view.epoch(), clip), p),
+                        ) {
+                            self.locate = Some(clip.clone());
+                        }
+                    } else if selection.has_placement(track.id, p) && candidate.is_none() {
+                        block.edit(ui, frame, clip, track.id, ink, self);
+                    } else {
+                        block.paint(&painter, recording, ink);
+                    }
+                }
                 if selection.has_placement(track.id, p)
                     || body.has_focus()
                     || resize.as_ref().is_some_and(Response::has_focus)
@@ -580,6 +603,7 @@ pub(super) fn preview(
     future: &Track,
     audible: Option<&Track>,
     color: egui::Color32,
+    project: &Project,
 ) {
     let mut changes = future
         .timeline
@@ -613,6 +637,13 @@ pub(super) fn preview(
                 clip,
                 TRACKS[usize::from(future.color)].1,
             );
+            if let Some(recording) = &clip.audio {
+                audio::Block::new(axis, r, p, project, clip.len, recording).paint(
+                    &painter,
+                    recording,
+                    TRACKS[usize::from(future.color)].1,
+                );
+            }
             marker(
                 ui,
                 &format!("timeline.preview.{}.{}", future.id.0, p.start),
@@ -647,7 +678,7 @@ fn clip_block(
         StrokeKind::Inside,
     );
     let mut name_rect = r.shrink2(egui::Vec2::X * SPACE_XS);
-    name_rect.max.y = if clip.comp.is_some() {
+    name_rect.max.y = if clip.comp.is_some() || clip.audio.is_some() {
         r.top() + SPACE_XL
     } else {
         name_rect.center().y
@@ -670,7 +701,7 @@ fn clip_block(
         takes::paint(&paint, axis, body, placement, clip, color, None);
         return;
     }
-    if clip.notes.is_empty() || clip.len == 0 {
+    if clip.audio.is_some() || clip.notes.is_empty() || clip.len == 0 {
         return;
     }
     let inset = r.shrink2(vec2(SPACE_XS, SPACE_XS));

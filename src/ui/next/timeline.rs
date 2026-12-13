@@ -1,5 +1,6 @@
 //! The arrangement shares the conductor's clip ids with Scenes and the detail editor.
 mod arrange;
+mod audio;
 mod automation;
 pub(super) use automation::mode_name;
 mod controls;
@@ -57,6 +58,7 @@ pub(super) struct Timeline {
     placement_edits: Vec<PlacementEdit>,
     arrangement: Option<arrange::Pending>,
     added_track: Option<TrackAddition>,
+    locate: Option<Arc<Clip>>,
     plugins: track_drop::PluginDrag,
     automation: automation::Lanes,
 }
@@ -93,6 +95,7 @@ impl Default for Timeline {
             placement_edits: Vec::new(),
             arrangement: None,
             added_track: None,
+            locate: None,
             plugins: Default::default(),
             automation: Default::default(),
         }
@@ -289,6 +292,9 @@ pub(super) fn show(
                     state.detail |=
                         timeline.lane(ui, Axis { rect: lane, ..axis }, track, &frame, selection);
                 }
+                if let Some(clip) = timeline.locate.take() {
+                    browser.locate_audio(state, engine, &clip);
+                }
                 let painter = ui.painter_at(lane);
                 painter.vline(
                     axis.x(f64::from(timeline.cursor)),
@@ -322,7 +328,9 @@ pub(super) fn show(
                 timeline.automation_rows(ui, &frame, axis, labels, track, playhead);
                 headers.push(name);
                 sources.push(source);
-                if let Some(future) = upcoming.and_then(|u| u.project.track(track.id)) {
+                if let Some(u) = upcoming
+                    && let Some(future) = u.project.track(track.id)
+                {
                     lanes::preview(
                         ui,
                         axis,
@@ -330,6 +338,7 @@ pub(super) fn show(
                         future,
                         Some(track),
                         frame.preview_color(future),
+                        &u.project,
                     );
                 }
                 if view
@@ -375,7 +384,15 @@ pub(super) fn show(
                     .iter()
                     .filter(|t| project.track(t.id).is_none())
                 {
-                    lanes::preview(ui, axis, labels, track, None, frame.preview_color(track));
+                    lanes::preview(
+                        ui,
+                        axis,
+                        labels,
+                        track,
+                        None,
+                        frame.preview_color(track),
+                        &upcoming.project,
+                    );
                 }
             }
             let append = timeline.append_lane(ui, labels, &frame, state, selection);

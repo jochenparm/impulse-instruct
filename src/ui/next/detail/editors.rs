@@ -1,4 +1,5 @@
 //! Detail views edit a clip through one time viewport and submit commands to the conductor.
+mod audio;
 mod automation;
 mod ghosts;
 mod header;
@@ -29,6 +30,7 @@ enum Mode {
     #[default]
     Roll,
     Steps,
+    Audio,
     Automation,
 }
 
@@ -75,6 +77,7 @@ pub(in crate::ui::next) struct Editors {
     ghosts: ghosts::Ghosts,
     roll: roll::Roll,
     steps: steps::Steps,
+    audio: audio::Editor,
     automation: automation::Automation,
     header: header::Header,
     /// Last frame's editor was taller than the panel, so the panel scrolls.
@@ -95,6 +98,7 @@ impl Default for Editors {
             ghosts: Default::default(),
             roll: Default::default(),
             steps: Default::default(),
+            audio: Default::default(),
             automation: Default::default(),
             header: Default::default(),
             crowded: false,
@@ -346,7 +350,13 @@ pub(super) fn show(
         let draw = editors.roll.draw;
         *editors = Editors {
             active: Some((view.epoch(), clip.allocation.clone())),
-            mode: editors.mode,
+            mode: if clip.audio.is_some() {
+                Mode::Audio
+            } else if editors.mode == Mode::Audio {
+                Mode::Roll
+            } else {
+                editors.mode
+            },
             grid: editors.grid,
             viewport,
             auditions: editors.auditions.clone(),
@@ -393,6 +403,8 @@ pub(super) fn show(
     ui.push_id(identity, |ui| {
         // A shallow Detail needs the pitch-toolbar row for its keys even if the
         // folded side rails leave plenty of horizontal room for the controls.
+        let compact_audio =
+            clip.audio.is_some() && ui.available_width() < tokens::DEVICE_CARD_WIDTH * 3.;
         let compact_pitch = ui.available_height() < tokens::DETAIL_HEIGHT
             || ui.available_width() < ui.spacing().combo_width * 4.0 + tokens::SPACE_XXL;
         // A short panel scrolls, so the canvas keeps its minimum and the inspector stays reachable.
@@ -405,7 +417,7 @@ pub(super) fn show(
             })
             .show(ui, |ui| {
                 toolbar(ui, "clip.header", |ui| {
-                    if compact_pitch {
+                    if compact_pitch || compact_audio {
                         ui.spacing_mut().item_spacing.x = tokens::SPACE_XS;
                     }
                     if compact_pitch && editors.mode == Mode::Roll {
@@ -419,17 +431,40 @@ pub(super) fn show(
                     workspace
                         .browser
                         .locate_button(ui, state, &workspace.engine, view, clip);
-                    editors.header.length(ui, &ctx);
-                    let owner = track.owner.as_ref().map_or_else(
-                        || track.name.clone(),
-                        |player| format!("{} · {player}", track.name),
-                    );
-                    super::note(ui, owner);
-                    for (mode, label, suffix) in [
-                        (Mode::Roll, "Piano roll", "roll"),
-                        (Mode::Steps, "Steps", "steps"),
-                        (Mode::Automation, "Automation", "automation"),
-                    ] {
+                    if !compact_audio {
+                        if let Some(audio) = &clip.audio {
+                            let m = &audio.media;
+                            super::note(
+                                ui,
+                                format!(
+                                    "{} · {} Hz · {:.2} s",
+                                    m.ext.to_ascii_uppercase(),
+                                    m.sample_rate,
+                                    m.frames as f64 / f64::from(m.sample_rate)
+                                ),
+                            );
+                        } else {
+                            editors.header.length(ui, &ctx);
+                        }
+                        let owner = track.owner.as_ref().map_or_else(
+                            || track.name.clone(),
+                            |player| format!("{} · {player}", track.name),
+                        );
+                        super::note(ui, owner);
+                    }
+                    let modes: &[_] = if clip.audio.is_some() {
+                        &[
+                            (Mode::Audio, "Audio", "audio"),
+                            (Mode::Automation, "Automation", "automation"),
+                        ]
+                    } else {
+                        &[
+                            (Mode::Roll, "Piano roll", "roll"),
+                            (Mode::Steps, "Steps", "steps"),
+                            (Mode::Automation, "Automation", "automation"),
+                        ]
+                    };
+                    for &(mode, label, suffix) in modes {
                         if kit::pill(ui, &ctx.id(suffix), label, editors.mode == mode).clicked()
                             && editors.mode != mode
                         {
@@ -527,6 +562,7 @@ pub(super) fn show(
                             .steps
                             .show(ui, &ctx, viewport, &mut state.roll_zoom, selection)
                     }
+                    Mode::Audio => editors.audio.show(ui, &ctx),
                     Mode::Automation => {
                         editors
                             .automation

@@ -158,7 +158,7 @@ impl AudioClip {
 }
 
 impl Fade {
-    fn level(self, ticks: f64) -> f32 {
+    pub(crate) fn level(self, ticks: f64) -> f32 {
         if ticks >= f64::from(self.ticks) {
             return 1.;
         }

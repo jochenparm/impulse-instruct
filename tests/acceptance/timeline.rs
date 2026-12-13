@@ -1700,3 +1700,128 @@ fn ci_timeline_write_controls() {
         (track() == before).then_some(())
     });
 }
+
+#[test]
+#[ignore = "edit a stereo recording on the Timeline and in Detail on a private display"]
+fn ci_edit_audio_clip() {
+    use crate::producer::project;
+    use std::fs;
+    let app = App::start(Opts {
+        no_audio: true,
+        private_midi: true,
+        ..Default::default()
+    });
+    app.fullscreen();
+    // Two different envelopes make channel order and reversal visible.
+    let rate = 48000u32;
+    let frames = rate * 8;
+    let mut wav=b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x01\0\x02\0\x80\xbb\0\0\0\xee\x02\0\x04\0\x10\0data\0\0\0\0".to_vec();
+    wav[4..8].copy_from_slice(&(36 + frames * 4).to_le_bytes());
+    wav[40..44].copy_from_slice(&(frames * 4).to_le_bytes());
+    for i in 0..frames {
+        let t = f64::from(i) / f64::from(rate);
+        let value = (t * 220. * std::f64::consts::TAU).sin() * 26000.;
+        for env in [(-6. * (t * 2.).fract()).exp(), (t * 3.).sin().abs()] {
+            wav.extend_from_slice(&((value * env) as i16).to_le_bytes());
+        }
+    }
+    fs::write(app.dir.join("home/Pulse.wav"), wav).unwrap();
+    let click = |id: &str| app.click(&app.by_id(id));
+    click("view.timeline");
+    app.expand_rail("browser");
+    click("browser.group.files");
+    let file = app.by_id("audio.file.Pulse.wav");
+    let (x, y) = file.center().unwrap();
+    let (tx, ty) = app.by_id("timeline.append").center().unwrap();
+    app.drag(&file, tx - x, ty - y);
+    let start = app.until("audio placement", 10., |a| {
+        project(a)["tracks"][0]["timeline"][0]["start"].as_u64()
+    });
+    let place = format!("timeline.placement.0.{start}");
+    click(&place);
+    let prefix = format!("{place}.audio");
+    let audio = |a: &App| project(a)["tracks"][0]["clips"][0]["audio"].clone();
+    app.by_id("clip.1.audio.waveform");
+    app.shot("audio-clip");
+    let before = audio(&app);
+    let gain = format!("{prefix}.gain");
+    let original_y = app.by_id(&gain).center().unwrap().1;
+    let painted = || {
+        let sent = app.tree().frame;
+        app.until("paint committed audio", 5., |a| {
+            (a.tree().frame > sent).then_some(())
+        });
+    };
+    app.drag_then(&app.by_id(&gain), 0., 4., || {
+        app.shot("audio-held");
+    });
+    app.until("lower clip gain", 5., |a| {
+        (audio(a)["gain"].as_f64()? < 0.9).then_some(())
+    });
+    app.key("ctrl+z");
+    app.until("Undo restores the whole gain gesture", 5., |a| {
+        (audio(a) == before).then_some(())
+    });
+    app.until("restored gain control", 5., |a| {
+        (a.tree().by_id(&gain)?.center()?.1 == original_y).then_some(())
+    });
+    painted();
+    // An intervening command owns the new source, even with the same clip and placement.
+    app.drag_then(&app.by_id(&gain), 0., 10., || {
+        command(&app, json!({"cmd":"edit_audio_clip","clip":1,"gain":0.5}));
+        app.until("paint incoming clip gain while held", 5., |a| {
+            (a.tree().by_id(&gain)?.center()?.1 > original_y + 1.).then_some(())
+        });
+    });
+    app.key("ctrl+z");
+    app.until(
+        "Undo reaches the incoming command, no stale drag",
+        5.,
+        |a| (audio(a) == before && a.tree().by_id(&gain)?.center()?.1 == original_y).then_some(()),
+    );
+    painted();
+    let fade = format!("{prefix}.fade.in");
+    app.drag(&app.by_id(&fade), 40., 0.);
+    app.until("audio fade", 5., |a| {
+        (audio(a)["fade_in"]["ticks"].as_u64()? > 0).then_some(())
+    });
+    painted();
+    app.drag(&app.by_id(&format!("{fade}.curve")), 0., -6.);
+    app.until("bend fade", 5., |a| {
+        (audio(a)["fade_in"]["curve"].as_f64()? > 0.).then_some(())
+    });
+    painted();
+    click("clip.1.audio.loop");
+    app.until("loop on", 5., |a| {
+        (audio(a)["looped"] == true).then_some(())
+    });
+    painted();
+    click("clip.1.audio.reverse");
+    app.until("reverse on", 5., |a| {
+        (audio(a)["reverse"] == true).then_some(())
+    });
+    let trim = "clip.1.audio.brace.start";
+    app.until("start handle after reversal", 5., |a| {
+        (a.tree().by_id(trim)?.center()?.0 > a.tree().by_id("clip.1.audio.brace.end")?.center()?.0)
+            .then_some(())
+    });
+    app.drag(&app.by_id(trim), -80., 0.);
+    app.until("start moves in source frames", 5., |a| {
+        (audio(a)["start"].as_u64()? > 0).then_some(())
+    });
+    painted();
+    app.shot("audio-trim");
+    let slider = "clip.1.audio.gain";
+    app.drag(&app.by_id(slider), -20., 0.);
+    app.until("Detail changes the clip gain", 5., |a| {
+        (audio(a)["gain"].as_f64()? < 0.7).then_some(())
+    });
+    app.key("ctrl+z");
+    app.until("one Undo restores Detail gain", 5., |a| {
+        (audio(a)["gain"].as_f64()? == 1.).then_some(())
+    });
+    painted();
+    app.resize(800, 500);
+    app.by_id("clip.1.audio.waveform");
+    app.shot("audio-trim-minimum");
+}

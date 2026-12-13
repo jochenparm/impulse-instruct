@@ -152,6 +152,7 @@ fn frame_with_preview(
                         .steps
                         .show(ui, data, &mut editors.viewport, &mut zoom, &mut selection)
                 }
+                Mode::Audio => editors.audio.show(ui, data),
                 Mode::Automation => editors.automation.show(
                     ui,
                     data,
