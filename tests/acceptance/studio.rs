@@ -194,6 +194,58 @@ fn ci_next_studio_full_height() {
 }
 
 #[test]
+#[ignore = "holds MIDI routing cells on the private display"]
+fn ci_next_studio_held_route() {
+    let app = App::start(Opts::default());
+    let submit = |cmds| crate::producer::submit(&app, cmds);
+    let tracks = submit(json!([
+        {"cmd":"add_track","name":"Organ"},
+        {"cmd":"add_track","name":"Bass"}
+    ]));
+    let add = |index: usize| {
+        json!({
+            "cmd":"add_route", "from":{"kind":"port","name":"Keys"},
+            "to":{"kind":"track","track":tracks[index]["track"]}
+        })
+    };
+    // Keep this source row in place even when the Bass cell is empty.
+    submit(json!([add(0)]));
+    let cell = format!(r#"route.port "Keys".track {}"#, tracks[1]["track"]);
+    app.click(&app.by_id("view.studio"));
+    app.click(&app.by_id("studio.routing"));
+    let routes = || app.get("/api/project").1["project"]["routes"].clone();
+    for action in ["Add route", "Remove enabled route"] {
+        let held = app.by_id(&cell);
+        assert!(held.name().unwrap().starts_with(action));
+        let mut replacement = None;
+        app.drag_then(&held, 0., 0., || {
+            let mut cmds = Vec::new();
+            if action == "Remove enabled route" {
+                cmds.push(json!({"cmd":"remove_route","route":routes()[1]["id"]}));
+            }
+            cmds.push(add(1));
+            let id = submit(json!(cmds))[0]["route"].as_u64().unwrap();
+            app.until("new route in the held cell", 5., |app| {
+                let tree = app.tree();
+                tree.by_id(&format!("route.{id}.enabled"))?;
+                let current = tree.by_id(&cell)?;
+                (current.name()?.starts_with("Remove enabled route")
+                    && current.bounds == held.bounds)
+                    .then_some(())
+            });
+            replacement = Some(routes());
+        });
+        // A subsequent transaction also waits for any command from the release.
+        submit(json!([{"cmd":"set_tempo","bpm":131}]));
+        assert_eq!(routes(), replacement.unwrap(), "held {action}");
+    }
+    app.click(&app.by_id(&cell));
+    app.until("fresh click removes the new route", 5., |_| {
+        (routes().as_array()?.len() == 1).then_some(())
+    });
+}
+
+#[test]
 #[ignore = "drives Studio on a virtual display: scripts/acceptance.sh"]
 fn ci_next_studio_routes_and_devices() {
     let app = App::start(Opts::default());
