@@ -276,6 +276,62 @@ fn a_pre_send_follows_inserts_and_mute_when_the_fader_is_down() {
 }
 
 #[test]
+fn switching_a_send_to_pre_keeps_audio_already_in_the_compensation_delay() {
+    let Some(mut rig) = Rig::start(64, 50.0, a4_on_the_second_sixteenth()) else {
+        return;
+    };
+    let done = rig.submit(vec![
+        Command::AddTrack {
+            name: "Slow".into(),
+            role: None,
+        },
+        Command::AddBus {
+            name: "Plate".into(),
+        },
+    ]);
+    let [Created::Track(slow), Created::Bus(bus)] = done.created[..] else {
+        panic!("missing track or bus")
+    };
+    rig.submit(vec![Command::SetInstrument {
+        track: slow,
+        plugin: Some(SINE.into()),
+    }]);
+    rig.wait_for("both instruments to run", |s| {
+        s.iter().filter(|i| i.state == SlotState::Running).count() == 2
+    });
+    rig.add_delay(StripRef::Track { track: slow });
+    rig.submit(vec![
+        Command::SetMix {
+            track: TRACK,
+            gain: Some(0.),
+            pan: None,
+            mute: None,
+            solo: None,
+        },
+        Command::SetSend {
+            track: TRACK,
+            bus,
+            level: Some(0.5),
+        },
+    ]);
+    rig.sync();
+    // The dry synth started in the last block. Its first samples are
+    // still waiting for the slow strip when we switch taps.
+    let played = (NOTE - LIMITER_DELAY).div_ceil(rig.frames);
+    assert_eq!(first_sound(&rig.play(played)), None);
+    rig.submit(vec![Command::SetSendTap {
+        track: TRACK,
+        bus,
+        tap: crate::model::SendTap::Pre,
+    }]);
+    rig.sync();
+    let at = NOTE + LATENCY - rig.song;
+    let left = rig.run(8);
+    assert_eq!(first_sound(&left), Some(at));
+    assert_cosine(&left, at, 0.25);
+}
+
+#[test]
 fn automation_moves_an_insert_parameter_on_its_frame() {
     let Some(mut rig) = Rig::start(128, 50.0, a4_all_bar()) else {
         return;
