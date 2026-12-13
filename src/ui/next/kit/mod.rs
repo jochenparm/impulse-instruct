@@ -33,6 +33,23 @@ fn named(ui: &mut Ui, id: &str, name: &str, draw: impl FnOnce(&mut Ui) -> Respon
     response
 }
 
+/// Shared outline for an empty slot or a pending cell.
+pub fn dashed(ui: &Ui, rect: egui::Rect, color: Color32) {
+    let r = rect.shrink(tokens::HAIRLINE);
+    ui.painter().extend(Shape::dashed_line(
+        &[
+            r.left_top(),
+            r.right_top(),
+            r.right_bottom(),
+            r.left_bottom(),
+            r.left_top(),
+        ],
+        Stroke::new(tokens::HAIRLINE, color),
+        tokens::SPACE_SM,
+        tokens::SPACE_XS,
+    ));
+}
+
 fn outline(ui: &Ui, response: &Response, radius: u8) {
     if response.enabled() && (response.has_focus() || response.hovered()) {
         let mut rect = response.rect;

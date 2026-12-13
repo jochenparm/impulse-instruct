@@ -230,22 +230,6 @@ fn triangle(ui: &Ui, rect: Rect, color: Color32, filled: bool) {
     }
 }
 
-pub(super) fn dashed(ui: &Ui, rect: Rect, color: Color32) {
-    let r = rect.shrink(t::HAIRLINE);
-    ui.painter().extend(Shape::dashed_line(
-        &[
-            r.left_top(),
-            r.right_top(),
-            r.right_bottom(),
-            r.left_bottom(),
-            r.left_top(),
-        ],
-        Stroke::new(t::HAIRLINE, color),
-        t::SPACE_SM,
-        t::SPACE_XS,
-    ));
-}
-
 pub(super) fn draw(
     ui: &mut Ui,
     rect: Rect,
@@ -487,7 +471,7 @@ pub(super) fn draw(
             StrokeKind::Inside,
         );
     } else if owed.is_some() {
-        dashed(&ui, rect, accent);
+        kit::dashed(&ui, rect, accent);
     }
     let when = if (future && change.is_some()) || queued.is_some() {
         frame.queued_at.as_ref()

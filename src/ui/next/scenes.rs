@@ -467,7 +467,7 @@ pub(super) fn show(
             let clip = Rect::from_min_max(labels.min, body.max);
             let band = child(ui, ("proposal", scene.id), full, clip);
             let agent = up_next || !state.cache.authors.is_empty();
-            cells::dashed(&band, full, if agent { t::AGENT } else { t::TEXT_MUTED });
+            kit::dashed(&band, full, if agent { t::AGENT } else { t::TEXT_MUTED });
         }
     }
     let corner = Rect::from_min_max(avail.min, pos2(split - t::SPACE_XS, top));
