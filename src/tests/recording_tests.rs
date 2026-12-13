@@ -951,6 +951,36 @@ mod timeline {
     }
 
     #[test]
+    fn a_long_pickup_and_partial_first_loop_fit_independently() {
+        let region = LoopRegion {
+            start: 60 * BAR,
+            end: 68 * BAR,
+        };
+        for bars in [66, 68] {
+            let s = apply(
+                armed(true),
+                &Command::SetLoopRegion {
+                    region: Some(region),
+                },
+                &Author::User,
+                0,
+            )
+            .unwrap()
+            .0;
+            let s = apply(s, &record(0, false, false), &Author::User, 0)
+                .unwrap()
+                .0;
+            let mut pass = Pass::begin(&s).unwrap();
+            pass.record(B, 10., attack(60));
+            let s = finish(s, pass, u64::from(BAR * bars));
+            let b = &s.project.tracks[1];
+            assert_eq!(b.clips.len(), 2);
+            assert_eq!(b.clips[0].len, 60 * BAR);
+            assert_eq!(b.clips[1].len, (bars - 60) * BAR);
+        }
+    }
+
+    #[test]
     fn loop_starting_before_the_brace_keeps_the_pickup_separate() {
         let s = apply(armed(true), &record(150, false, false), &Author::User, 0)
             .unwrap()

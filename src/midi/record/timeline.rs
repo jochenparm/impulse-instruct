@@ -80,7 +80,7 @@ pub(super) fn finish(mut take: Take, end: f64, pass: &TimelinePass) -> Option<Re
     let end = (end.max(latest).round() as u64).min(pass.until().unwrap_or(u64::MAX));
     let mut clips = Vec::new();
     if let Some(region) = pass.region.filter(|_| pass.looped)
-        && end > pass.tick(region.end)
+        && (end > pass.tick(region.end) || (first < region.start && end > pass.tick(region.start)))
     {
         // With punch-in off, material before the brace is played just once.
         if first < region.start {
@@ -96,7 +96,7 @@ pub(super) fn finish(mut take: Take, end: f64, pass: &TimelinePass) -> Option<Re
             &mut clips,
             pass,
             region.start,
-            region.end - region.start,
+            (end.min(pass.tick(region.end)) - pass.tick(region.start)) as u32,
             end,
         );
     } else {
