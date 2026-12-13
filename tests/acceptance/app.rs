@@ -629,18 +629,18 @@ impl App {
 
     /// A press on one of the app's controls: its window comes to the front
     /// first, so that a plugin's window over it cannot take the press.
-    fn press(&self, node: &Node, button: u8) {
+    fn press(&self, node: &Node, button: u8, count: u8) {
         self.focus();
         let tree = self.tree();
         let (x, y) = self.screen(node, tree.pixels_per_point);
         self.display.motion(x, y);
-        self.display.button(button, true);
+        // A redraw while pressed can outlast egui's click interval on a busy display.
+        for _ in 0..count {
+            self.display.button(button, true);
+            self.display.button(button, false);
+        }
         self.display.sync();
         self.wait_frames(tree.frame);
-        let before = self.frame();
-        self.display.button(button, false);
-        self.display.sync();
-        self.wait_frames(before);
     }
 
     pub fn expand_rail(&self, name: &str) {
@@ -667,39 +667,29 @@ impl App {
     }
 
     pub fn click(&self, node: &Node) {
-        self.press(node, 1);
+        self.press(node, 1, 1);
     }
 
     pub fn double_click(&self, node: &Node) {
-        self.focus();
-        let tree = self.tree();
-        let (x, y) = self.screen(node, tree.pixels_per_point);
-        self.display.motion(x, y);
-        // Queue both clicks before waiting: a slow redraw can exceed the double-click interval.
-        for _ in 0..2 {
-            self.display.button(1, true);
-            self.display.button(1, false);
-        }
-        self.display.sync();
-        self.wait_frames(tree.frame);
+        self.press(node, 1, 2);
     }
 
     pub fn right_click(&self, node: &Node) {
-        self.press(node, 3);
+        self.press(node, 3, 1);
     }
 
     pub fn scroll_up(&self, node: &Node) {
-        self.press(node, 4);
+        self.press(node, 4, 1);
     }
 
     pub fn scroll_down(&self, node: &Node) {
-        self.press(node, 5);
+        self.press(node, 5, 1);
     }
 
     /// A click with `modifiers` held, such as `"ctrl"` or `"ctrl+shift"`.
     pub fn click_with(&self, node: &Node, modifiers: &str) {
         let _held: Vec<Held> = modifiers.split('+').map(|key| self.hold(key)).collect();
-        self.press(node, 1);
+        self.press(node, 1, 1);
     }
 
     /// Drags from `node`'s center by `dx`, `dy` points, in steps.
