@@ -110,6 +110,8 @@ fn rebuilding_before_the_first_block_preserves_one_pending_instrument_reset() {
         instrument.chain = Arc::new(chain);
         instrument.status = Default::default();
         let mut rebuilt = plan(instrument, 2);
+        // Cold Undo can recreate the track while retaining the same live instrument.
+        rebuilt.strips[0].owner = Arc::default();
         rebuilt.adopt(&mut opened);
         opened = rebuilt;
     };
