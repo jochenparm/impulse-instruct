@@ -253,7 +253,7 @@ pub(crate) fn port_names(status: &RouterStatus, tracks: &[Arc<Track>]) -> PortNa
             names.insert((client, p.port), p.name.as_str());
         }
     }
-    for track in tracks {
+    for track in tracks.iter().filter(|t| t.is_midi()) {
         names.insert((TRACK_CLIENT, track.id.0 as i32), track.name.as_str());
     }
     let mut counts = BTreeMap::new();

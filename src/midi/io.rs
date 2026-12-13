@@ -436,6 +436,7 @@ impl Routing {
     fn current_project(&mut self, output: &Output, handle: &Handle) -> Arc<View> {
         let view = handle.view();
         if self.epoch != view.epoch()
+            || self.cursor != view.cursor_revision
             || self.armed != view.session.perf.record
             || self.arming != view.session.perf.arming
         {
@@ -490,13 +491,13 @@ impl Routing {
                 .tracks
                 .iter()
                 .map(|(id, name)| (*id, name))
-                .eq(whole.tracks.iter().map(|t| (t.id, &t.name)))
+                .eq(whole.midi_tracks().map(|t| (t.id, &t.name)))
         {
             return;
         }
         self.armed = view.session.perf.record;
         self.arming.clone_from(&view.session.perf.arming);
-        let tracks: Vec<_> = whole.tracks.iter().map(|t| t.id).collect();
+        let tracks: Vec<_> = whole.midi_tracks().map(|t| t.id).collect();
         let next = Table::compile_inputs(
             &studio.routes,
             project,
@@ -589,8 +590,7 @@ impl Routing {
         self.studio = Some(studio);
         self.project = project.to_vec();
         self.tracks = whole
-            .tracks
-            .iter()
+            .midi_tracks()
             .map(|t| (t.id, t.name.clone()))
             .collect();
         self.names = shared.publish_routing_with_tracks(
@@ -719,7 +719,8 @@ impl Routing {
                 let view = handle.view();
                 let to = (self.epoch == epoch && view.epoch() == epoch)
                     .then(|| view.session.project.track_by_allocation(&track))
-                    .flatten();
+                    .flatten()
+                    .filter(|t| t.is_midi());
                 match to {
                     Some(t) => self.send(client, &End::Track(t.id), msg),
                     None => log::debug!("MIDI: the auditioned track is gone"),

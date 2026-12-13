@@ -271,6 +271,7 @@ impl Bar {
             if let Some(t) = selection
                 .focused_track()
                 .and_then(|id| view.session.project.track(id))
+                .filter(|t| t.is_midi())
             {
                 let arm = kit::track_chip(
                     ui,
@@ -369,7 +370,7 @@ impl Bar {
             .min_scrolled_height(room)
             .max_height(room)
             .show(ui, |ui| {
-                for track in &view.session.project.tracks {
+                for track in view.session.project.midi_tracks() {
                     let id = track.id;
                     let current = perf.arming.input(id);
                     let owner = Destination::new(track);

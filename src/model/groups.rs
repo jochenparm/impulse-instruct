@@ -14,6 +14,10 @@ pub enum TrackKind {
 }
 
 impl Track {
+    pub fn is_midi(&self) -> bool {
+        self.kind == TrackKind::Midi
+    }
+
     pub fn is_group(&self) -> bool {
         self.kind == TrackKind::Group
     }
@@ -43,6 +47,11 @@ pub struct Branch {
 pub type TrackTree = BTreeMap<TrackId, Branch>;
 
 impl Project {
+    /// Only these tracks can own live MIDI notes or be armed for MIDI input.
+    pub fn midi_tracks(&self) -> impl Iterator<Item = &std::sync::Arc<Track>> {
+        self.tracks.iter().filter(|t| t.is_midi())
+    }
+
     pub fn track_tree(&self) -> TrackTree {
         self.checked_tree()
             .expect("group order validated on load and edit")
