@@ -165,7 +165,18 @@ pub fn compile_playback(
             .as_ref()
             .filter(|_| perf.audition.is_none())
             .and_then(|s| super::song::SongPlay::compile(project, s, &tree))
-            .map(Arc::new),
+            .map(|mut song| {
+                if let Some(pass) = &perf.writing {
+                    for (id, lines) in &mut song.automation {
+                        for line in lines {
+                            if let Some(overlay) = pass.preview(*id, line.target, u64::MAX) {
+                                *line = overlay;
+                            }
+                        }
+                    }
+                }
+                Arc::new(song)
+            }),
         muted,
         switch_at,
         tempo_changes: match perf.song {

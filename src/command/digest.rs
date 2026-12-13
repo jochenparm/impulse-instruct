@@ -609,6 +609,15 @@ pub fn describe(cmd: &Command, project: &Project) -> String {
             Some(track) => format!("armed {} for recording", track_name(*track)),
             None => "stopped recording".into(),
         },
+        Command::ArmAutomation { armed, .. } => if *armed {
+            "armed Timeline automation"
+        } else {
+            "disarmed Timeline automation"
+        }
+        .into(),
+        Command::TouchAutomation { track, .. } => {
+            format!("moved automation on {}", track_name(*track))
+        }
         Command::SetRecordSettings { .. } => "set recording options".into(),
         Command::RecordTimeline { start } => if start.is_some() {
             "started recording the timeline"

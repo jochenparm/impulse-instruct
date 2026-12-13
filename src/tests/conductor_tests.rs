@@ -1936,3 +1936,82 @@ fn timeline_count_starts_at_the_cursor_and_punch_out_keeps_transport_running() {
     wait_for_view(&handle, |v| v.session.perf.timeline_pass.is_none());
     assert!(handle.view().session.perf.playing);
 }
+
+#[test]
+fn an_automation_gesture_uses_the_musicians_clock_and_keeps_intervening_edits() {
+    use crate::model::{AutomationMode, LanePoint, LaneTarget};
+    let (h, _ports) = started();
+    let track = TrackId(0);
+    let send = |author, cmds| {
+        h.submit(tx(author, At::Now, cmds))
+            .recv_timeout(WAIT)
+            .unwrap()
+            .unwrap()
+    };
+    send(
+        Author::User,
+        vec![
+            Command::SetTimelineAutomation {
+                track,
+                target: LaneTarget::Volume,
+                mode: Some(AutomationMode::Latch),
+                enabled: None,
+                points: Some(vec![LanePoint {
+                    tick: 0,
+                    value: 1.,
+                    curve: 0.,
+                }]),
+            },
+            Command::ArmAutomation {
+                armed: true,
+                punch_in: false,
+                punch_out: false,
+            },
+            Command::PlayTimeline,
+        ],
+    );
+    let now = |tick| {
+        let c = &h.shared().clock;
+        c.set(true, tick + 80.);
+        c.set_anchor(crate::conductor::Anchor {
+            at: std::time::Instant::now(),
+            tick,
+            rate: 0.001,
+            end: None,
+        });
+    };
+    now(120.25);
+    send(
+        Author::User,
+        vec![Command::TouchAutomation {
+            track,
+            target: LaneTarget::Volume,
+            value: Some(1.7),
+        }],
+    );
+    let other = send(
+        Author::Mcp,
+        vec![Command::AddTrack {
+            name: "Other".into(),
+            role: None,
+        }],
+    );
+    now(240.25);
+    let pass = send(Author::User, vec![Command::Stop]);
+    assert_eq!(pass.rev, other.rev + 1);
+    let view = h.view();
+    let recorded = &view.session.project.tracks[0].automation_lanes[0];
+    assert_eq!(recorded.value_at(119.), Some(1.));
+    assert_eq!(recorded.value_at(120.), Some(1.7));
+    assert_eq!(recorded.value_at(239.), Some(1.7));
+    assert_eq!(recorded.value_at(240.), Some(1.));
+    h.undo().recv_timeout(WAIT).unwrap().unwrap();
+    let restored = h.view();
+    assert_eq!(restored.session.project.tracks[1].name, "Other");
+    assert_eq!(
+        restored.session.project.tracks[0].automation_lanes[0]
+            .points
+            .len(),
+        1
+    );
+}

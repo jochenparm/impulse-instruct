@@ -99,6 +99,8 @@ fn prepare(mut session: Session) -> Session {
     let perf = &mut session.perf;
     perf.playing = false;
     perf.audition = None;
+    perf.writing = None;
+    perf.automation_arm = None;
     perf.retain_inputs(|_| false);
     for active in perf.active.values_mut() {
         active.launch = 0;

@@ -289,6 +289,8 @@ fn the_tool_list_is_every_command_but_the_users_own_plus_the_read_tools() {
         "audition_take",
         "record_scene",
         "record_timeline",
+        "arm_automation",
+        "touch_automation",
         "set_record_settings",
     ];
     for user_only in user_only {

@@ -877,3 +877,159 @@ fn timeline_automation_follows_the_device_and_preserves_a_disabled_curve() {
     );
     assert!(run(s, Author::User, vec![cmd(json!({"kind":"send","bus":2}))]).is_err());
 }
+
+// ─── Riding Timeline automation ────────────────────────────────────────────
+#[cfg(test)]
+mod writing {
+    use super::*;
+    use crate::model::{AutomationMode, LanePoint, LaneTarget, LoopRegion};
+
+    fn move_at(session: Session, at: u64, cmd: Command) -> Applied {
+        apply_tx(
+            session,
+            &Transaction {
+                author: Author::User,
+                label: "Ride".into(),
+                at: At::Now,
+                cmds: vec![cmd],
+            },
+            at,
+        )
+        .unwrap()
+    }
+
+    fn line(mode: AutomationMode) -> Command {
+        Command::SetTimelineAutomation {
+            track: TRACK,
+            target: LaneTarget::Volume,
+            mode: Some(mode),
+            enabled: None,
+            points: Some(vec![
+                LanePoint {
+                    tick: 0,
+                    value: 0.1,
+                    curve: 0.6,
+                },
+                LanePoint {
+                    tick: 400,
+                    value: 0.9,
+                    curve: 0.,
+                },
+            ]),
+        }
+    }
+
+    fn start(mode: AutomationMode, looped: bool) -> Session {
+        user(
+            session(),
+            vec![
+                line(mode),
+                Command::SetLoopRegion {
+                    region: Some(LoopRegion {
+                        start: 100,
+                        end: 300,
+                    }),
+                },
+                Command::SetLoopEnabled { enabled: looped },
+                Command::ArmAutomation {
+                    armed: true,
+                    punch_in: true,
+                    punch_out: true,
+                },
+                Command::PlayTimeline,
+            ],
+        )
+        .session
+    }
+    fn ride(value: Option<f64>) -> Command {
+        Command::TouchAutomation {
+            track: TRACK,
+            target: LaneTarget::Volume,
+            value,
+        }
+    }
+
+    #[test]
+    fn modes_write_only_their_ranges_and_restore_the_curve_outside() {
+        use AutomationMode::*;
+        for mode in [Touch, Latch, Write] {
+            let session = start(mode, false);
+            let original = session.project.tracks[0].automation_lanes[0].clone();
+            let rev = session.project.rev;
+            let down = move_at(session, 150, ride(Some(1.6)));
+            assert!(!down.edited);
+            let up = move_at(down.session, 200, ride(None));
+            assert!(!up.edited);
+            let stop = move_at(up.session, 350, Command::Stop);
+            assert!(stop.edited);
+            assert_eq!(stop.session.project.rev, rev + 1);
+            let written = &stop.session.project.tracks[0].automation_lanes[0];
+            for t in 0..=401 {
+                let t64 = f64::from(t);
+                let want = if (150..if mode == Touch { 200 } else { 300 }).contains(&t) {
+                    1.6
+                } else if mode == Write && (100..150).contains(&t) {
+                    1.
+                } else {
+                    original.value_at(t64).unwrap()
+                };
+                let actual = written.value_at(t64).unwrap();
+                assert!(
+                    (actual - want).abs() < 1e-10,
+                    "{mode:?} at {t}: {actual} vs {want}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn restarting_the_timeline_commits_the_previous_pass_before_recording_again() {
+        let session = start(AutomationMode::Latch, false);
+        let rev = session.project.rev;
+        let down = move_at(session, 150, ride(Some(1.5))).session;
+        let again = move_at(down, 200, Command::PlayTimeline);
+        assert!(again.edited);
+        assert_eq!(again.session.project.rev, rev + 1);
+        assert!(again.session.perf.writing.is_some());
+        let line = &again.session.project.tracks[0].automation_lanes[0];
+        assert_eq!(line.value_at(160.), Some(1.5));
+        assert!(line.value_at(200.).unwrap() < 1.);
+    }
+
+    #[test]
+    fn loop_crossing_preserves_the_middle_and_empty_touch_is_not_an_edit() {
+        let session = start(AutomationMode::Touch, true);
+        let empty = move_at(session.clone(), 200, Command::Stop);
+        assert!(!empty.edited);
+        let down = move_at(session, 280, ride(Some(1.5))).session;
+        let up = move_at(down, 320, ride(None)).session;
+        let saved = move_at(up, 450, Command::Stop).session;
+        let line = &saved.project.tracks[0].automation_lanes[0];
+        for t in [100., 119., 280., 299.] {
+            assert_eq!(line.value_at(t), Some(1.5));
+        }
+        for t in [99., 120., 279., 300.] {
+            assert!(line.value_at(t).unwrap() < 1.);
+        }
+    }
+
+    #[test]
+    fn an_automated_client_cannot_arm_touch_stop_or_replace_an_active_lane() {
+        let session = start(AutomationMode::Touch, false);
+        for who in [Author::Mcp, Author::Agent("Producer".into())] {
+            for c in [
+                ride(Some(1.)),
+                Command::Stop,
+                line(AutomationMode::Read),
+                Command::ArmAutomation {
+                    armed: false,
+                    punch_in: false,
+                    punch_out: false,
+                },
+            ] {
+                assert!(run(session.clone(), who.clone(), vec![c]).is_err());
+            }
+            assert!(run(session.clone(), who, vec![Command::SetTempo { bpm: 92. }]).is_ok());
+        }
+    }
+}

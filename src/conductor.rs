@@ -2463,7 +2463,10 @@ impl Conductor {
     }
 
     fn recording_move_refusal(&self, reply: Option<&CursorReply>) -> Option<&'static str> {
-        if self.session.perf.scene_pass.is_some() || self.session.perf.timeline_pass.is_some() {
+        if self.session.perf.scene_pass.is_some()
+            || self.session.perf.timeline_pass.is_some()
+            || self.session.perf.writing.is_some()
+        {
             return Some("finish recording before moving through history");
         }
         let pending = self.shared.take_pending.load(Ordering::Acquire);
@@ -2779,6 +2782,8 @@ impl Conductor {
         perf.playing = false;
         perf.song = None;
         perf.audition = None;
+        perf.writing = None;
+        perf.automation_arm = None;
         perf.retain_inputs(|_| false);
         perf.active.retain(|track, active| {
             active.launch = 0;
@@ -2903,6 +2908,18 @@ impl Conductor {
     }
 
     fn external_transport(&mut self, cmd: Command, from_tick: Option<u64>) {
+        // A locate changes the clock discontinuously. Commit the old
+        // gesture before the jump, without writing through the skipped bars.
+        if from_tick.is_some() && self.session.perf.automation_arm.is_some() {
+            self.external_transport(
+                Command::ArmAutomation {
+                    armed: false,
+                    punch_in: false,
+                    punch_out: false,
+                },
+                None,
+            );
+        }
         let tx = Transaction {
             author: Author::User,
             label: "External transport".into(),
@@ -3300,7 +3317,25 @@ impl Conductor {
         let mut added = Vec::new();
         let tracks = tracks.unwrap_or(&mut added);
         let (playing, tick) = self.shared.clock.get();
-        let at_tick = bar.unwrap_or(if playing { tick.ceil() as u64 } else { 0 });
+        let at_tick = bar.unwrap_or_else(|| {
+            if !playing {
+                return 0;
+            }
+            // Record the gesture against what the musician hears. Launches
+            // and other scheduled commands still target the render clock.
+            if tx.cmds.iter().all(|c| match c {
+                Command::ArmAutomation { .. } | Command::TouchAutomation { .. } => true,
+                Command::Stop => self.session.perf.writing.is_some(),
+                _ => false,
+            }) {
+                return self
+                    .shared
+                    .clock
+                    .recording_tick(Instant::now())
+                    .unwrap_or(tick) as u64;
+            }
+            tick.ceil() as u64
+        });
         let result = match stopped.is_some_and(|s| s.load(Ordering::Acquire)) {
             true => Err(Refusal::Invalid(STOPPED.into())),
             false => self.prepare(&self.session, &tx, at_tick, gesture_start, expect, tracks),
