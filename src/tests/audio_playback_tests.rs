@@ -136,6 +136,41 @@ fn native_audio_keeps_pitch_and_phase_across_tempo_changes_and_seeks() {
 }
 
 #[test]
+fn splitting_unwarped_audio_during_a_ramp_does_not_change_the_samples() {
+    use crate::model::TempoChange;
+    for offset in [1, 12] {
+        let mut session = placed_audio();
+        Arc::make_mut(&mut session.project.tracks[0]).timeline[0].offset = offset;
+        session.project.tempo_changes = vec![TempoChange {
+            tick: 70,
+            bpm: 73.,
+            ramp: true,
+        }];
+        let split = Transaction {
+            author: Author::User,
+            label: "Split".into(),
+            at: At::Now,
+            cmds: vec![Command::SplitPlacement {
+                track: TRACK,
+                start: 3,
+                at: 47,
+            }],
+        };
+        let sliced = apply_tx(session.clone(), &split, 0).unwrap().session;
+        for from in [0., 51.5] {
+            let original = rendered_audio(&session, from, 3000, 71);
+            let edited = rendered_audio(&sliced, from, 3000, 127);
+            assert!(original.iter().any(|&v| v != 0.));
+            assert_eq!(
+                original.iter().zip(edited).position(|(&a, b)| a != b),
+                None,
+                "offset {offset}, start {from}"
+            );
+        }
+    }
+}
+
+#[test]
 fn a_loop_start_inside_audio_restores_the_placement_phase_and_stops_at_its_end() {
     use crate::model::LoopRegion;
     let mut session = placed_audio();

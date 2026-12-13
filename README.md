@@ -188,12 +188,18 @@ The Producer and players can look up hardware controls by name with `list_device
 
 To connect two instances over RTP-MIDI, see [Network MIDI on Ubuntu](docs/network-midi.md).
 
+## Audio playback
+
+Audio clips play at their recorded pitch in Scenes and on the Timeline. Tempo changes move the beat grid while the recording runs at its original speed. Splitting a placement or starting partway through it preserves the sample position. A loop repeats the trimmed range. A one-shot leaves silence after its last frame.
+
+Playback, bounces and stems use the same clip gain, fades, reverse setting and track effects. A bounce at a different sample rate uses the original recording for conversion. A missing recording leaves its clip silent.
+
 ## Known limits
 
 Kapellmeister is at 0.9. What it does not do:
 
 - It runs on Linux only.
-- Tracks hold MIDI: there are no audio tracks and no audio recording.
+- Audio recording is not available yet.
 - There is no CV output, MPE or MIDI 2.0.
 - An LV2 plugin whose own interface is not an X11 one (Gtk, Qt, external) gets the generic knob panel only.
 - Some LV2 plugins, including Surge XT, omit their parameter values. Undo in their native window may lack the first value.

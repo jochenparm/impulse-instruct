@@ -1,7 +1,10 @@
 //! A clip contributes to the same part of a block as its sequenced events.
 //! Only the transport and immutable sample slices cross into the mixer.
 use super::{FRAME_EPSILON, PlaybackSnapshot, Span, TrackPlay};
-use crate::model::{AudioClip, ClipId, TrackId, tempo::seconds_between};
+use crate::model::{
+    AudioClip, ClipId, TrackId,
+    tempo::{Pace, seconds_between, tempo_at},
+};
 
 pub(crate) struct Piece<'a> {
     pub(super) snap: &'a PlaybackSnapshot,
@@ -24,13 +27,19 @@ impl Piece<'_> {
         // tempo map, even when its launch lies before this pass's loop start.
         let launch = self.launch as f64;
         let frames = if self.track.duration.is_some() {
-            let from = self.track.launch as f64;
-            seconds_between(
-                &self.snap.tempo_changes,
-                self.snap.tempo.bpm,
-                from,
-                from + (tick - launch),
-            ) * f64::from(rate)
+            // A split advances launch and offset equally. Keep the time
+            // origin fixed, extending the opening tempo before tick zero.
+            let start = self.track.launch as f64;
+            let origin = start - f64::from(self.track.offset);
+            let changes = &self.snap.tempo_changes;
+            let base = self.snap.tempo.bpm;
+            let lead = if origin < 0. {
+                Pace::new(tempo_at(changes, base, 0.), 0., 1.).time(-origin)
+            } else {
+                0.
+            };
+            (lead + seconds_between(changes, base, origin.max(0.), start + (tick - launch)))
+                * f64::from(rate)
         } else {
             super::samples_between(self.snap, launch, tick, f64::from(rate))
         };
@@ -42,6 +51,7 @@ impl Piece<'_> {
 struct Cursor {
     clip: ClipId,
     launch: u64,
+    offset: u32,
     next_sample: u64,
     elapsed: u64,
 }
@@ -71,13 +81,16 @@ impl Voice {
             return;
         }
         let track = piece.track;
-        let Some(native) = Native::new(piece.clip, track.len, track.offset, rate) else {
+        let Some(native) = Native::new(piece.clip, track.len, rate) else {
             return;
         };
         let sample = block + start as u64;
         let elapsed = match self.cursor {
             Some(c)
-                if c.clip == track.clip && c.launch == piece.launch && c.next_sample == sample =>
+                if c.clip == track.clip
+                    && c.launch == piece.launch
+                    && c.offset == track.offset
+                    && c.next_sample == sample =>
             {
                 c.elapsed
             }
@@ -88,6 +101,7 @@ impl Voice {
         self.cursor = Some(Cursor {
             clip: track.clip,
             launch: piece.launch,
+            offset: track.offset,
             next_sample: block + end as u64,
             elapsed: elapsed + (end - start) as u64,
         });
@@ -98,11 +112,10 @@ struct Native<'a> {
     clip: &'a AudioClip,
     frames: &'a [[f32; 2]],
     len: u32,
-    start: usize,
 }
 
 impl<'a> Native<'a> {
-    fn new(clip: &'a AudioClip, len: u32, offset: u32, rate: u32) -> Option<Self> {
+    fn new(clip: &'a AudioClip, len: u32, rate: u32) -> Option<Self> {
         let pcm = clip.media.pcm()?;
         if pcm.sample_rate != rate || len == 0 {
             return None;
@@ -111,23 +124,17 @@ impl<'a> Native<'a> {
         if frames.is_empty() {
             return None;
         }
-        let start = (f64::from(offset) * frames.len() as f64 / f64::from(len)).floor() as usize;
-        Some(Self {
-            clip,
-            frames,
-            len,
-            start,
-        })
+        Some(Self { clip, frames, len })
     }
 
     /// Overwrite only the covered frames. A one-shot leaves silence after its tail.
     fn play(&self, elapsed: u64, [left, right]: [&mut [f32]; 2]) {
         let size = self.frames.len();
-        let mut at = elapsed.saturating_add(self.start as u64);
-        if self.clip.looped {
-            at %= size as u64;
-        }
-        let mut at = usize::try_from(at).unwrap_or(usize::MAX);
+        let mut at = if self.clip.looped {
+            (elapsed % size as u64) as usize
+        } else {
+            usize::try_from(elapsed).unwrap_or(usize::MAX)
+        };
         let step = f64::from(self.len) / size as f64;
         for (l, r) in left.iter_mut().zip(right.iter_mut()) {
             if at >= size {
