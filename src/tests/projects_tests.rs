@@ -2931,6 +2931,43 @@ fn a_cold_redo_restores_its_chosen_edit_when_a_capture_adds_a_sibling() {
 const VOICE_WAVE: &[u8] = b"RIFF\x28\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x80\xbb\0\0\0\x77\x01\0\x02\0\x10\0data\x04\0\0\0\0\x40\0\xc0";
 
 #[test]
+fn timeline_import_warps_a_regular_pulse_to_the_song_and_keeps_source_frames() {
+    use crate::projects::media::{Destination, Prepared};
+    let home = test_dir("audio-tempo");
+    let (h, projects) = start(&home);
+    edit(&h, vec![Command::SetTempo { bpm: 124. }]);
+    let frames = 120000u32;
+    let mut bytes = VOICE_WAVE[..44].to_vec();
+    bytes.resize(44 + 2 * frames as usize, 0);
+    bytes[4..8].copy_from_slice(&(36 + 2 * frames).to_le_bytes());
+    bytes[40..44].copy_from_slice(&(2 * frames).to_le_bytes());
+    for frame in [0, 30000, 60000, 90000] {
+        bytes[45 + 2 * frame] = 64;
+    }
+    let prepared = Prepared::from_bytes(bytes, projects.sample_rate()).unwrap();
+    let added = projects
+        .import_audio(
+            h.view().epoch(),
+            Destination::Timeline {
+                track: None,
+                start: 960,
+            },
+            "Break".into(),
+            prepared,
+            false,
+        )
+        .unwrap();
+    let view = h.view();
+    let (track, clip) = view.session.project.clip(added.clip).unwrap();
+    assert_eq!((clip.len, track.timeline[0].len), (3840, 3840));
+    let a = clip.audio.as_ref().unwrap();
+    assert_eq!(a.end, 120000);
+    assert_eq!(a.warped().unwrap().warp.bpm, 96.);
+    assert!(added.message.contains("96 BPM"));
+    projects.close(WAIT).unwrap();
+}
+
+#[test]
 fn timeline_import_keeps_the_final_sample_without_looping_rounding_slack() {
     use crate::projects::media::{Destination, Prepared};
     let home = test_dir("audio-end");
@@ -2957,6 +2994,7 @@ fn timeline_import_keeps_the_final_sample_without_looping_rounding_slack() {
         let view = h.view();
         let (track, clip) = view.session.project.clip(added.clip).unwrap();
         assert_eq!((clip.len, track.timeline[0].len), (expected, expected));
+        assert!(clip.audio.as_ref().unwrap().warp.is_none());
         assert!(!clip.audio.as_ref().unwrap().looped);
     }
     projects.close(WAIT).unwrap();

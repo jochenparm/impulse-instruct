@@ -147,20 +147,31 @@ impl Handle {
                     }
                 };
                 let clip = ClipId(p.next_id + cmds.len() as u32);
-                let from = f64::from(start);
-                let seconds = source.frames as f64 / f64::from(source.sample_rate);
-                let end =
-                    crate::model::tempo::tick_after(&p.tempo_changes, p.tempo.bpm, from, seconds);
-                if end.ceil() > f64::from(u32::MAX) {
-                    return Err("This recording is too long to fit here.".into());
-                }
-                // A Timeline drop plays once. Reserve the partial final tick too,
-                // discounting floating point error at an exact tick boundary.
-                let ticks = end - from;
-                let tolerance = 8.0 * f64::EPSILON * end;
-                let len = ((ticks - tolerance).ceil() as u32).max(1);
                 let mut audio = AudioClip::new(source.clone());
                 audio.looped = matches!(target, Destination::Cell { .. });
+                let mut message = format!("Copied {name} into the project");
+                let len = if let Some(bpm) = audio.detect_tempo() {
+                    let warp = crate::model::audio::Warp::new(bpm);
+                    let ticks = warp.duration(source);
+                    audio.warp = Some(warp);
+                    message = format!("Warped from {bpm} BPM · {message}");
+                    ticks
+                } else {
+                    let from = f64::from(start);
+                    let seconds = source.frames as f64 / f64::from(source.sample_rate);
+                    let end = crate::model::tempo::tick_after(
+                        &p.tempo_changes,
+                        p.tempo.bpm,
+                        from,
+                        seconds,
+                    );
+                    // Reserve the partial final tick of an unwarped recording,
+                    // discounting floating point error at an exact tick boundary.
+                    ((end - from - 8.0 * f64::EPSILON * end).ceil() as u32).max(1)
+                };
+                if start.checked_add(len).is_none() || len == u32::MAX {
+                    return Err("This recording is too long to fit here.".into());
+                }
                 cmds.push(Command::AddAudioClip {
                     track,
                     name: name.clone(),
@@ -184,7 +195,7 @@ impl Handle {
                 Imported {
                     track,
                     clip,
-                    message: format!("Copied {name} into the project"),
+                    message,
                 }
             }
         };
