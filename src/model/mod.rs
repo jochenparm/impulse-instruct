@@ -765,6 +765,10 @@ impl Performance {
         self.record.is_some() || !self.arming.tracks.is_empty()
     }
 
+    pub(crate) fn recording_armed(&self) -> bool {
+        self.has_armed() || self.automation_arm.is_some()
+    }
+
     pub(crate) fn retain_inputs(&mut self, keep: impl Fn(TrackId) -> bool) {
         self.timeline_pass
             .take_if(|pass| pass.tracks.keys().any(|id| !keep(*id)));

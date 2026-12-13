@@ -245,6 +245,15 @@ async fn mcp(app: &Router, name: &str, args: Value) -> Value {
 
 #[tokio::test]
 async fn mcp_history_cannot_interrupt_a_take_even_if_the_snapshot_was_already_loading() {
+    check_armed_history(false).await;
+}
+
+#[tokio::test]
+async fn automation_arm_protects_history_while_stopped_even_during_a_cold_load() {
+    check_armed_history(true).await;
+}
+
+async fn check_armed_history(automation: bool) {
     use super::journal_tests::tx_by;
     use crate::conductor::{UNDO_DEPTH, history::Snapshot};
     use crate::model::TrackId;
@@ -275,11 +284,22 @@ async fn mcp_history_cannot_interrupt_a_take_even_if_the_snapshot_was_already_lo
         loop {
             if let JournalEvent::LoadStep(id, done) = events.recv_timeout(WAIT).unwrap() {
                 assert_eq!(id, target);
-                let arm = Command::Record {
-                    track: Some(TrackId(0)),
+                let arm = if automation {
+                    vec![Command::ArmAutomation {
+                        armed: true,
+                        punch_in: false,
+                        punch_out: false,
+                    }]
+                } else {
+                    vec![
+                        Command::Record {
+                            track: Some(TrackId(0)),
+                        },
+                        Command::Play,
+                    ]
                 };
                 recording
-                    .submit(tx_by(Author::User, "Record", vec![arm, Command::Play]))
+                    .submit(tx_by(Author::User, "Record", arm))
                     .recv_timeout(WAIT)
                     .unwrap()
                     .unwrap();
@@ -309,8 +329,12 @@ async fn mcp_history_cannot_interrupt_a_take_even_if_the_snapshot_was_already_lo
     let view = handle.view();
     assert_eq!(view.current_step, before.current_step);
     assert_eq!(view.session.project.rev, before.session.project.rev);
-    assert_eq!(view.session.perf.record, Some(TrackId(0)));
-    assert!(view.session.perf.playing);
+    assert_eq!(
+        view.session.perf.record,
+        (!automation).then_some(TrackId(0))
+    );
+    assert_eq!(view.session.perf.playing, !automation);
+    assert_eq!(view.session.perf.automation_arm.is_some(), automation);
     handle.undo().recv_timeout(WAIT).unwrap().unwrap();
 }
 

@@ -132,8 +132,8 @@ pub(crate) fn recording_conflict(session: &Session, author: &Author) -> Option<&
     if session.perf.recording() {
         Some(RECORDING)
     } else {
-        (author.automated() && session.perf.has_armed())
-            .then_some("only the user may switch projects while a track is armed")
+        (author.automated() && session.perf.recording_armed())
+            .then_some("only the user may switch projects while recording is armed")
     }
 }
 
@@ -2474,7 +2474,7 @@ impl Conductor {
             return Some(TAKE_PENDING);
         }
         (matches!(reply, Some(CursorReply::Watched(author, _)) if author.automated())
-            && (self.session.perf.has_armed() || pending))
+            && (self.session.perf.recording_armed() || pending))
             .then_some(RECORDING_MOVE)
     }
 
