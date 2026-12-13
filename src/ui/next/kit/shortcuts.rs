@@ -397,6 +397,49 @@ pub(crate) fn bindings(group: &str) -> impl Iterator<Item = Binding> {
     )
 }
 
+/// The shell and a popup that owns the keyboard must agree on every modifier.
+fn key_press(event: &Event) -> Option<(Action, bool)> {
+    let Event::Key {
+        key,
+        modifiers,
+        pressed: true,
+        repeat,
+        ..
+    } = event
+    else {
+        return None;
+    };
+    // Keep the original track shortcut as an alias.
+    let action = if *key == Key::T && modifiers.matches_exact(CMD) {
+        Action::Create(Create::Track)
+    } else {
+        entries()
+            .find(|e| {
+                e.key
+                    .is_some_and(|s| s.logical_key == *key && modifiers.matches_exact(s.modifiers))
+            })?
+            .action
+    };
+    Some((action, *repeat))
+}
+
+/// Take only the popup's own shortcut. Discard its repeats and leave other keys alone.
+pub(crate) fn consume(ctx: &Context, action: Action) -> bool {
+    ctx.input_mut(|input| {
+        let mut pressed = false;
+        input.events.retain(|event| {
+            if let Some((key, repeat)) = key_press(event)
+                && key == action
+            {
+                pressed |= !repeat;
+                return false;
+            }
+            true
+        });
+        pressed
+    })
+}
+
 /// Remove repeats as well as the initial press so a held Space never reaches a focused button.
 pub(crate) fn pressed(
     ctx: &Context,
@@ -419,36 +462,21 @@ pub(crate) fn pressed(
                 _ => {}
             }
 
-            let Event::Key {
-                key,
-                modifiers,
-                pressed: true,
-                repeat,
-                ..
-            } = event
-            else {
+            let Some((action, repeat)) = key_press(event) else {
                 return true;
             };
-            let Some(entry) = entries().find(|e| {
-                e.key
-                    .is_some_and(|s| s.logical_key == *key && modifiers.matches_exact(s.modifiers))
-                    // Keep the original track shortcut as an alias.
-                    || (*key == Key::T && modifiers.matches_exact(CMD) && e.action == Action::Create(Create::Track))
-            }) else {
-                return true;
-            };
-            match entry.action {
+            match action {
                 // Dispatch will apply Select All first and recheck the selection.
                 Action::Notes(_) if actions.contains(&Action::SelectNotes) => {}
                 Action::Notes(_) | Action::Grid(_) | Action::SelectNotes
-                    if !editor_enabled(entry.action) =>
+                    if !editor_enabled(action) =>
                 {
                     return true;
                 }
                 _ => {}
             }
             if !repeat {
-                actions.push(entry.action);
+                actions.push(action);
             }
             false
         });
@@ -487,6 +515,31 @@ impl Entry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_popup_takes_only_its_exact_shortcut_once() {
+        let ctx = Context::default();
+        let add = Action::Create(Create::Clip);
+        let event = |modifiers, repeat| Event::Key {
+            key: Key::M,
+            modifiers,
+            physical_key: None,
+            pressed: true,
+            repeat,
+        };
+        let extra = event(SHIFT_CMD.plus(Modifiers::ALT), false);
+        let other = event(ALT_CMD, false);
+        ctx.input_mut(|i| i.events = vec![extra.clone(), other.clone(), event(SHIFT_CMD, true)]);
+        assert!(!consume(&ctx, add));
+        ctx.input_mut(|i| {
+            i.events
+                .extend([event(SHIFT_CMD, false), event(SHIFT_CMD, true)])
+        });
+        assert!(consume(&ctx, add));
+        assert!(!consume(&ctx, add));
+        ctx.input(|i| assert_eq!(i.events, [extra, other]));
+        assert!(pressed(&ctx, |_| true, |_| false) == [Action::Mixer]);
+    }
 
     #[test]
     fn create_keys_use_exact_modifiers() {
