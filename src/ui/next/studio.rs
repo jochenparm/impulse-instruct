@@ -101,6 +101,9 @@ pub(super) fn header(ui: &mut Ui, workspace: &mut Workspace, view: &crate::condu
     {
         workspace.gallery.open = true;
     }
+    if studio.page == Page::Devices {
+        studio.devices.add_profile(ui);
+    }
     if studio.page == Page::Monitor {
         if ui.available_size_before_wrap().x < 4.0 * button - gap {
             ui.end_row();
@@ -141,12 +144,12 @@ pub(super) fn show(ui: &mut Ui, workspace: &mut Workspace, view: &crate::conduct
                     });
                 }
                 Page::Devices => {
+                    card(ui, |ui| studio.devices.parameters(ui, handle));
                     pair(
                         ui,
                         |ui| studio.learn.show(ui, handle, view),
                         |ui| studio.devices.clock(ui, handle),
                     );
-                    card(ui, |ui| studio.devices.parameters(ui, handle));
                 }
                 Page::Mixer => mixer::show(
                     ui,

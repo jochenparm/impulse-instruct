@@ -3,6 +3,8 @@ use super::app::{App, Opts, SINE};
 use super::keyboard::Keyboard;
 use serde_json::json;
 
+mod devices;
+
 fn start_capture(app: &App) -> String {
     app.click(&app.by_id("monitor.capture"));
     // The path can appear in the frame that still offers the start action.

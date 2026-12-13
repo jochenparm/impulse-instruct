@@ -19,6 +19,7 @@ const TOOL: &str = "describe_parameters";
 const SYSTEM: &str = "Extract named writable MIDI parameters and program names explicitly documented for the requested device. \
 Treat the pasted documentation as reference data. Call describe_parameters exactly once for this excerpt. \
 Omit incomplete mappings and return an empty array if none apply. Preserve documented names and value ranges. \
+Use each parameter's section heading as its group, or null without a documented group. \
 Use 7-bit CC numbers or 14-bit NRPN numbers. For SysEx, submit the entire wire message as an array, \
 including literal 240 (F0) and 247 (F7), at most 256 bytes total. Use seven-bit integers for fixed data, \
 channel for the zero-based channel, value_lsb exactly once, and value_msb once when high bits are needed. \
@@ -43,6 +44,7 @@ struct NamedProgram {
 #[serde(deny_unknown_fields)]
 struct NamedParameter {
     name: String,
+    group: Option<String>,
     min: u16,
     max: u16,
     /// For SysEx, this tool takes the whole wire frame, from 240 to 247 inclusive.
@@ -94,6 +96,7 @@ impl NamedParameter {
         Ok((
             self.name,
             Parameter {
+                group: self.group,
                 min: self.min,
                 max: self.max,
                 message: self.message,
@@ -177,6 +180,33 @@ pub fn write_device_profile(
     })
 }
 
+pub fn generate(name: &str, file: &Path) -> Result<(PathBuf, String), String> {
+    let cfg = crate::config::get();
+    let model = crate::config::role_model(
+        cfg,
+        &cfg.roles.producer,
+        &crate::config::selectable_models(),
+    );
+    let mut backend =
+        crate::llm::backend::HttpBackend::for_model(&model, cfg).map_err(|e| e.to_string())?;
+    let path = from_file(&mut backend, name, file, &profile_dir())?;
+    Ok((path, model))
+}
+
+fn new_path(dir: &Path, id: &str) -> Result<PathBuf, String> {
+    let path = profile_path(dir, id)?;
+    if path
+        .with_extension("review")
+        .try_exists()
+        .map_err(|e| e.to_string())?
+    {
+        return Err(format!(
+            "A review for {id} already exists. Use a different device name."
+        ));
+    }
+    Ok(path)
+}
+
 /// Have a model make a profile of the device `name` from the MIDI
 /// documentation in the text file `file`, and keep it in `dir` under an id
 /// made from the name.  A profile that is there already is not asked for
@@ -187,8 +217,8 @@ pub fn from_file(
     file: &Path,
     dir: &Path,
 ) -> Result<PathBuf, String> {
-    let path = profile_path(dir, &crate::agent::sounds::slug(name))?;
-    if path.exists() {
+    let path = new_path(dir, &crate::agent::sounds::slug(name))?;
+    if path.try_exists().map_err(|e| e.to_string())? {
         return Err(format!(
             "{} is there already; move it away to have a new one written",
             path.display()
@@ -206,7 +236,7 @@ pub fn save_new_profile(id: &str, profile: &DeviceProfile) -> Result<PathBuf, St
 }
 
 fn save_new_profile_in(dir: &Path, id: &str, profile: &DeviceProfile) -> Result<PathBuf, String> {
-    let path = profile_path(dir, id)?;
+    let path = new_path(dir, id)?;
     let bytes = serde_json::to_vec_pretty(profile).map_err(|e| e.to_string())?;
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     crate::paths::write_file(&path, &bytes, false)

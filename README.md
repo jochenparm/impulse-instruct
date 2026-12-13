@@ -100,7 +100,7 @@ Cloud requests include your prompt and project context, and a spoken request inc
 
 ## MIDI sync and hardware devices
 
-Open **Studio → MIDI devices** for clock sync and named hardware parameters. When MIDI clock or Link supplies the tempo, the transport shows that source's audible BPM beside the editable project tempo.
+Open **Studio → Devices** for clock sync and named hardware parameters. When MIDI clock or Link supplies the tempo, the transport shows that source's audible BPM beside the editable project tempo.
 
 Under **MIDI clock**, choose an input in **Follow clock from** or an output in **Send clock to**. Clock uses 24 pulses per quarter note. Kapellmeister also sends Start, Stop, Continue and Song Position Pointer. The rtpmidid v21.11 network path drops Song Position Pointer. These port selections live in the studio settings. Launch with `--link` to share tempo and bar phase with Ableton Link peers. Selecting a MIDI clock input gives it priority over Link.
 
@@ -119,13 +119,15 @@ The same settings are available to HTTP and MCP clients through `set_modulator`.
 {"cmd":"set_modulator","track":0,"target":{"kind":"cc","controller":74},"modulator":{"shape":"step","period_ticks":480,"steps":[0,1],"min":32,"max":96}}
 ```
 
-Generate a hardware profile from a text MIDI implementation chart with `kapellmeister device-profile "Korg Minilogue" midi-chart.txt`, or write one in `~/.kapellmeister/devices/<id>.json`. A profile maps parameter names to CC, NRPN or SysEx, for example:
+In **Studio → Devices**, choose **+** and enter a device name and the path to its MIDI implementation chart as a text file. **Generate** sends the chart to the Producer model. Each excerpt is billed. The command `kapellmeister device-profile "Korg Minilogue" midi-chart.txt` does the same. You can also write a profile in `~/.kapellmeister/devices/<id>.json` and choose **Reload profiles**.
 
 ```json
-{"reviewed":false,"device":{"name":"Synth","parameters":{"Cutoff":{"min":0,"max":127,"message":{"type":"cc","controller":74}}},"programs":{"7":"Warm Pad"}}}
+{"reviewed":false,"device":{"name":"Synth","parameters":{"Cutoff":{"group":"Filter","min":0,"max":127,"message":{"type":"cc","controller":74}}},"programs":{"7":"Warm Pad"}}}
 ```
 
-In **Studio → MIDI devices → Device parameters**, choose the profile, output port, MIDI channel and parameter. For SysEx, check the template against the device manual, set `reviewed` to `true` in the file, and reload profiles. The sender reads the current file before every send. Choose **Monitor port** and **Monitor profile** to see names and values in **Studio → Monitor**. In the example, controller 74 reads as Cutoff and program change 7 reads as Warm Pad. Program numbers in profiles are zero-based. The studio remembers port assignments across songs.
+Check the draft against the manual. Choose an output and channel to send CC and NRPN changes as you turn the knobs. Click a knob to send its current value. Select a named program to send its zero-based program number. Choose **Monitor port** and **Monitor profile** to see names and values in **Studio → MIDI monitor**. In the example, controller 74 reads as Cutoff and program 7 reads as Warm Pad. The studio remembers monitor assignments across songs.
+
+**Profile reviewed** marks your review of the chart. Each SysEx message has its own **Reviewed** checkbox. Compare the displayed bytes with the manual before enabling a message, then set its value and use its send button. Studio stores these decisions in `<id>.review` beside the profile. They apply only to the exact file you reviewed. For older profiles without a Studio review file, `"reviewed":true` in the profile grants permission for every SysEx message. Once you review a profile in Studio, editing the chart requires fresh approval. The sender checks the file and permissions again before sending.
 
 API clients can assign the example profile with `PUT /api/midi/studio` and `{"profiles":{"Synth:Input":"synth"}}` when the file is named `synth.json`. Use the exact port name from `GET /api/midi/routes`. Supplying `profiles` replaces the assignment map. A decoded monitor row keeps its raw `msg` and includes `"decoded":{"parameter":"Cutoff","value":96}` or `"decoded":{"program":"Warm Pad","value":7}` when the profile matches.
 
