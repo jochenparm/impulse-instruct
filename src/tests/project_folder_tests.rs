@@ -67,7 +67,7 @@ fn a_project_folder_reads_back_exactly_what_was_written() {
     let map = files(&content).unwrap();
     assert_eq!(read(&map).unwrap(), content);
     let meta: Value = serde_json::from_slice(&map["kapellmeister.json"]).unwrap();
-    assert_eq!(meta["format"], FORMAT);
+    assert_eq!(meta["format"], 2);
     assert!(map.contains_key("project.json"));
     assert!(map.contains_key("scenes.json"));
     assert_eq!(map["brief.md"], b"Dub techno.");
@@ -541,4 +541,78 @@ fn track_automation_round_trips_separately_from_clip_automation() {
     bad["automation_lanes"][0]["points"][0]["curve"] = json!(2.0);
     map.insert(path.into(), serde_json::to_vec(&bad).unwrap());
     assert!(read(&map).unwrap_err().contains("curve"));
+}
+
+#[test]
+fn audio_folders_keep_source_frames_and_never_serialize_the_pcm() {
+    use crate::model::{
+        AudioClip, Clip, ClipId, Track, TrackKind,
+        audio::{MediaRef, Pcm},
+    };
+    use std::sync::Arc;
+
+    let mut content = Content::default();
+    let mut track = Track::new(TrackId(0), "Bass".into(), Default::default());
+    track.kind = TrackKind::Audio;
+    let mut audio = AudioClip::new(MediaRef {
+        sha256: "ab".repeat(32),
+        ext: "flac".into(),
+        frames: 441,
+        sample_rate: 44100,
+        channels: 1,
+        pcm: Some(Arc::new(Pcm::new(48000, vec![[0.25; 2]; 480]))),
+    });
+    assert_eq!(audio.media.at_rate(audio.end, 48000), 480);
+    audio.start = 28;
+    audio.reverse = true;
+    audio.fade_in.ticks = 3;
+    track.clips.push(Arc::new(Clip {
+        id: ClipId(1),
+        allocation: Arc::default(),
+        name: "Riff".into(),
+        len: 20,
+        notes: Arc::default(),
+        next_note: 1,
+        automation: vec![],
+        midi: Arc::default(),
+        comp: None,
+        audio: Some(Arc::new(audio)),
+    }));
+    content.project.tracks.push(Arc::new(track));
+    content.project.next_id = 2;
+    let map = files(&content).unwrap();
+    let manifest: Value = serde_json::from_slice(&map["kapellmeister.json"]).unwrap();
+    assert_eq!(manifest["format"], FORMAT);
+    let path = "tracks/0/clips/1.clip";
+    let clip: Value = serde_json::from_slice(&map[path]).unwrap();
+    assert!(clip["audio"]["media"].get("pcm").is_none());
+    assert!(!map.keys().any(|path| path.starts_with("media/")));
+    let loaded = read(&map).unwrap();
+    assert_eq!(loaded, content);
+    assert!(
+        loaded.project.tracks[0].clips[0]
+            .audio
+            .as_ref()
+            .unwrap()
+            .media
+            .pcm()
+            .is_none()
+    );
+
+    for (field, invalid) in [
+        ("/audio/media/sha256", json!("../bad")),
+        ("/audio/media/ext", json!("../../wav")),
+        ("/audio/media/sample_rate", json!(0)),
+        ("/audio/end", json!(442)),
+        ("/audio/start", json!(441)),
+        ("/audio/fade_in/ticks", json!(21)),
+        ("/audio/fade_out/curve", json!(2)),
+        ("/audio", Value::Null),
+    ] {
+        let mut bad = map.clone();
+        let mut changed = clip.clone();
+        *changed.pointer_mut(field).unwrap() = invalid;
+        bad.insert(path.into(), serde_json::to_vec(&changed).unwrap());
+        assert!(read(&bad).is_err(), "{field}");
+    }
 }

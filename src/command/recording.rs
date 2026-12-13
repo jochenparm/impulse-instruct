@@ -12,8 +12,8 @@ fn recording_inputs<'a>(
     author: &Author,
     track: TrackId,
 ) -> Result<&'a mut crate::model::Arming, Refusal> {
-    if writable_track(project, author, track)?.is_group() {
-        return invalid("arm a member track to record into a group");
+    if !writable_track(project, author, track)?.is_midi() {
+        return invalid("choose a MIDI track for MIDI recording");
     }
     if let Some(id) = perf.record.take() {
         perf.arming.tracks.insert(id);
@@ -51,9 +51,9 @@ pub(super) fn apply(
     match cmd {
         Command::Record { track } => {
             if let Some(track) = track
-                && writable_track(project, author, *track)?.is_group()
+                && !writable_track(project, author, *track)?.is_midi()
             {
-                return invalid("arm a member track to record into a group");
+                return invalid("choose a MIDI track for MIDI recording");
             }
             perf.record = *track;
             perf.arming.tracks.clear();

@@ -20,7 +20,8 @@ use crate::model::{
 };
 
 /// The version of the folder's layout.  A newer one is refused, not guessed at.
-pub const FORMAT: u32 = 2;
+pub const FORMAT: u32 = 3;
+const MIDI_FORMAT: u32 = 2;
 
 const META_FILE: &str = "kapellmeister.json";
 const PROJECT_FILE: &str = "project.json";
@@ -133,6 +134,8 @@ struct ClipDoc {
     midi: Vec<crate::model::MidiEvent>,
     #[serde(default)]
     comp: Option<Arc<crate::model::Comp>>,
+    #[serde(default)]
+    audio: Option<Arc<crate::model::AudioClip>>,
 }
 
 /// Format a list of JSON items with one record per line at `indent` spaces.
@@ -367,6 +370,9 @@ fn format_clip(clip: &Clip) -> Result<Vec<u8>, String> {
     if !clip.midi.is_empty() {
         push_array_field(&mut out, &mut first, "midi", &clip.midi)?;
     }
+    if let Some(audio) = &clip.audio {
+        push_field(&mut out, &mut first, "audio", audio)?;
+    }
     if let Some(comp) = &clip.comp {
         push_field(&mut out, &mut first, "comp", comp)?;
     }
@@ -438,7 +444,11 @@ pub fn in_order<K: Ord + std::fmt::Display, V>(
 pub fn files(content: &Content) -> Result<Files, String> {
     let mut out = Files::new();
     let meta = MetaDoc {
-        format: FORMAT,
+        format: if content.project.has_audio() {
+            FORMAT
+        } else {
+            MIDI_FORMAT
+        },
         app: env!("CARGO_PKG_VERSION").into(),
     };
     let mut meta_bytes =
@@ -579,6 +589,7 @@ pub(super) fn read_project(files: &Files) -> Result<Project, String> {
                     automation: doc.automation,
                     midi: Arc::new(doc.midi),
                     comp: doc.comp,
+                    audio: doc.audio,
                 },
             );
         } else {

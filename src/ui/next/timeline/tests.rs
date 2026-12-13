@@ -159,6 +159,7 @@ fn remove_during_a_drag_then_undo_cannot_revive_the_gesture() {
         len: source.len,
         notes: Arc::default(),
         next_note: 1,
+        audio: None,
         comp: None,
         automation: Vec::new(),
         midi: Default::default(),

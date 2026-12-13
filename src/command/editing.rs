@@ -295,6 +295,7 @@ fn halves(clip: &Clip, at: u32, id: ClipId, name: String) -> (Clip, Clip) {
         len: clip.len - at,
         notes: Arc::new(after.into_iter().map(moved).collect()),
         next_note: clip.next_note,
+        audio: None,
         comp: None,
         automation: lanes.collect(),
         midi: Arc::new(super::midi_lane::tail(clip, at)),
