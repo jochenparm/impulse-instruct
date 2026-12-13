@@ -265,7 +265,7 @@ fn ci_next_browser_midi_files() {
             10.0,
             |app| {
                 let tree = app.tree();
-                let right = tree.by_id("panel.browser.resize")?.bounds?[2];
+                let [right, top, _, bottom] = tree.by_id("panel.browser.resize")?.bounds?;
                 // Each file control remains in the Browser, regardless of the center view.
                 for id in [
                     "midi-file",
@@ -273,8 +273,8 @@ fn ci_next_browser_midi_files() {
                     "midi-file.import",
                     "midi-file.export",
                 ] {
-                    let [left, _, end, _] = tree.by_id(id)?.bounds?;
-                    if left < 0.0 || end > right {
+                    let [x, y, end, lower] = tree.by_id(id)?.bounds?;
+                    if x < 0.0 || y < top || end > right || lower > bottom {
                         return None;
                     }
                 }
