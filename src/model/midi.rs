@@ -175,15 +175,18 @@ impl MidiEvent {
     pub(crate) fn order(&self) -> (u32, u8, MidiLane) {
         (self.point.tick, self.lane.order(), self.lane)
     }
+    pub(crate) fn lanes(events: &[Self]) -> BTreeMap<MidiLane, Vec<MidiPoint>> {
+        let mut lanes = BTreeMap::<_, Vec<_>>::new();
+        for event in events {
+            lanes.entry(event.lane).or_default().push(event.point);
+        }
+        lanes
+    }
 }
 
 impl Clip {
     pub(crate) fn midi_lanes(&self) -> BTreeMap<MidiLane, Vec<MidiPoint>> {
-        let mut lanes = BTreeMap::<_, Vec<_>>::new();
-        for event in self.midi.iter() {
-            lanes.entry(event.lane).or_default().push(event.point);
-        }
-        lanes
+        MidiEvent::lanes(&self.midi)
     }
 
     pub fn midi_lane(&self, lane: MidiLane) -> impl Iterator<Item = MidiPoint> + '_ {

@@ -376,6 +376,18 @@ pub enum Command {
         len: u32,
         takes: Vec<TakeSpec>,
     },
+    /// Use a pass for the range from the first tick up to but excluding the last.
+    PickTake {
+        clip: ClipId,
+        take: crate::model::TakeId,
+        from: u32,
+        to: u32,
+    },
+    /// Remove one pass. Its ranges fall back to the newest remaining take.
+    DeleteTake {
+        clip: ClipId,
+        take: crate::model::TakeId,
+    },
     /// Keep the audible notes and expression as a plain editable clip and discard its take lanes.
     FlattenComp {
         clip: ClipId,
@@ -1296,6 +1308,17 @@ pub fn apply(
             let clip = comp::record(id, name, *len, takes)?;
             project = append_clip(project, *track, clip)?;
             created = Some(Created::Clip(id));
+        }
+        Command::PickTake {
+            clip,
+            take,
+            from,
+            to,
+        } => {
+            project = edit_clip(project, author, *clip, |c| comp::pick(c, *take, *from, *to))?;
+        }
+        Command::DeleteTake { clip, take } => {
+            project = edit_clip(project, author, *clip, |c| comp::delete(c, *take))?;
         }
         Command::FlattenComp { clip } => {
             project = edit_clip(project, author, *clip, |c| {

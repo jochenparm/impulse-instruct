@@ -120,7 +120,7 @@ pub fn check(project: &Project) -> Result<(), String> {
 
 /// How far a file's id counters may be: the commands count up from there
 /// without running over.
-const ID_MAX: u32 = u32::MAX / 2;
+pub(super) const ID_MAX: u32 = u32::MAX / 2;
 
 /// Every id is handed out once by the one counter, so each is unique and
 /// below `next_id`: otherwise the next thing made would share an id.

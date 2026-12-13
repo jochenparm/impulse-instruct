@@ -12,7 +12,7 @@ pub(crate) use track_color::TrackColors;
 pub mod midi;
 pub use midi::{MidiEvent, MidiLane, MidiPoint, MidiShape};
 mod comp;
-pub use comp::{Comp, Take, TakeId};
+pub use comp::{Comp, Pick, Take, TakeId};
 pub mod mixer;
 pub mod modulation;
 pub use modulation::{ModTarget, Modulation, Modulator};

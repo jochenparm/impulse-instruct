@@ -156,3 +156,183 @@ fn flatten_keeps_the_audible_clip_and_enables_direct_edits() {
     std::sync::Arc::make_mut(&mut t.clips[0]).midi = Default::default();
     assert!(check::check(&stale).is_err());
 }
+
+fn multi() -> Session {
+    apply(
+        track(),
+        &record(vec![take(60, -456), take(62, 123), take(64, 500)]),
+        &Author::User,
+        0,
+    )
+    .unwrap()
+    .0
+}
+
+fn pick(take: u32, from: u32, to: u32) -> Command {
+    Command::PickTake {
+        clip: CLIP,
+        take: crate::model::TakeId(take),
+        from,
+        to,
+    }
+}
+
+fn delete(take: u32) -> Command {
+    Command::DeleteTake {
+        clip: CLIP,
+        take: crate::model::TakeId(take),
+    }
+}
+
+fn edit(session: Session, cmd: Command) -> Session {
+    let before = session.project.rev;
+    let applied = apply_tx(session, &transaction(vec![cmd]), 0).unwrap();
+    assert_eq!(applied.session.project.rev, before + 1);
+    applied.session
+}
+
+#[test]
+fn picked_ranges_cut_sustains_rejoin_neighbors_and_follow_the_newest_remaining_pass() {
+    let old = multi();
+    let first = edit(old.clone(), pick(1, 20, 80));
+    let middle = edit(first.clone(), pick(2, 40, 60));
+    let c = middle.project.clip(CLIP).unwrap().1;
+    let notes = |s: &Session| {
+        s.project
+            .clip(CLIP)
+            .unwrap()
+            .1
+            .notes
+            .iter()
+            .map(|n| (n.pitch, n.start, n.len))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        notes(&middle),
+        [
+            (64, 5, 15),
+            (60, 20, 20),
+            (62, 40, 20),
+            (60, 60, 20),
+            (64, 80, 20)
+        ]
+    );
+    assert_eq!(
+        c.midi
+            .iter()
+            .map(|e| (e.point.tick, e.point.value))
+            .collect::<Vec<_>>(),
+        [(0, 500), (20, -456), (40, 123), (60, -456), (80, 500)]
+    );
+    assert!(
+        c.notes
+            .iter()
+            .all(|n| n.id >= first.project.clip(CLIP).unwrap().1.next_note)
+    );
+    assert_eq!(notes(&old), [(64, 5, 95)]);
+    assert_eq!(notes(&first), [(64, 5, 15), (60, 20, 60), (64, 80, 20)]);
+    let joined = edit(middle.clone(), pick(1, 40, 60));
+    assert_eq!(notes(&joined), notes(&first));
+    assert_eq!(
+        joined
+            .project
+            .clip(CLIP)
+            .unwrap()
+            .1
+            .comp
+            .as_ref()
+            .unwrap()
+            .picks
+            .len(),
+        1
+    );
+    let restored = edit(joined, pick(3, 10, 90));
+    assert_eq!(notes(&restored), notes(&old));
+    let remaining = edit(middle.clone(), delete(2));
+    assert_eq!(
+        notes(&remaining),
+        [
+            (64, 5, 15),
+            (60, 20, 20),
+            (64, 40, 20),
+            (60, 60, 20),
+            (64, 80, 20)
+        ]
+    );
+    let comp = remaining
+        .project
+        .clip(CLIP)
+        .unwrap()
+        .1
+        .comp
+        .as_ref()
+        .unwrap();
+    assert_eq!(comp.takes[1].id.0, 3);
+    let only = edit(remaining, delete(3));
+    assert_eq!(notes(&only), [(60, 5, 95)]);
+    assert!(apply(only, &delete(1), &Author::User, 0).is_err());
+    let data = Content::of(&middle.project, &middle.perf, vec![]);
+    let restored = folder::read(&folder::files(&data).unwrap()).unwrap();
+    assert_eq!(restored, data);
+}
+
+#[test]
+fn a_pitch_bend_cut_has_the_original_value_at_every_tick_and_does_not_ramp_through_other_takes() {
+    let mut rising = take(60, 0);
+    rising.midi[0].point = MidiPoint::new(0, -8192, MidiShape::Linear);
+    rising.midi.push(MidiEvent {
+        lane: MidiLane::PitchBend,
+        point: MidiPoint::new(99, 8191, MidiShape::Step),
+    });
+    let original = rising.midi.iter().map(|e| e.point).collect::<Vec<_>>();
+    let s = apply(
+        track(),
+        &record(vec![take(62, 55), rising]),
+        &Author::User,
+        0,
+    )
+    .unwrap()
+    .0;
+    let s = edit(s, pick(1, 26, 49));
+    let points = s
+        .project
+        .clip(CLIP)
+        .unwrap()
+        .1
+        .midi_lane(MidiLane::PitchBend)
+        .collect::<Vec<_>>();
+    for tick in 0..100 {
+        let value = if (26..49).contains(&tick) {
+            55
+        } else {
+            MidiPoint::at(&original, tick).unwrap().value
+        };
+        assert_eq!(
+            MidiPoint::at(&points, tick).unwrap().value,
+            value,
+            "tick {tick}"
+        );
+    }
+}
+
+#[test]
+fn unknown_takes_and_empty_or_overlapping_ranges_are_refused() {
+    use std::sync::Arc;
+    let s = multi();
+    for cmd in [
+        pick(0, 0, 1),
+        pick(9, 0, 1),
+        pick(1, 4, 4),
+        pick(1, 5, 4),
+        pick(1, 99, 101),
+        delete(7),
+    ] {
+        assert!(apply(s.clone(), &cmd, &Author::User, 0).is_err());
+    }
+    let mut project = edit(s, pick(1, 10, 20)).project;
+    let track = Arc::make_mut(&mut project.tracks[0]);
+    let c = Arc::make_mut(&mut track.clips[0]);
+    let picks = &mut Arc::make_mut(c.comp.as_mut().unwrap()).picks;
+    picks.push(picks[0]);
+    assert!(check::check(&project).unwrap_err().contains("overlapping"));
+}
