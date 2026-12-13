@@ -27,6 +27,8 @@ const START_SECS: f64 = 90.0;
 pub struct Opts {
     /// Keep a private sequencer source for scenarios where the first CC matters.
     pub midi_input: Option<alsa::seq::Addr>,
+    /// Hide all ports except the optional keyboard, including other test windows.
+    pub private_midi: bool,
     /// Start a loopback OSC listener on a kernel-assigned port.
     pub osc: bool,
     /// Plugin files or bundles to offer (`.clap`, `.vst3`, `.lv2`).
@@ -47,6 +49,7 @@ impl Default for Opts {
     fn default() -> Self {
         Self {
             midi_input: None,
+            private_midi: false,
             osc: false,
             plugins: vec![test_plugin()],
             model: None,
@@ -269,6 +272,9 @@ impl App {
             ("GTK_USE_PORTAL", "0".into()),
             ("JACK_NO_START_SERVER", "1".into()),
         ];
+        if opts.private_midi {
+            env.push(("KM_TEST_PRIVATE_MIDI", "1".into()));
+        }
         if let Some(input) = opts.midi_input {
             env.push((
                 "KM_TEST_MIDI_INPUT",

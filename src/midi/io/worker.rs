@@ -120,17 +120,18 @@ fn publish_offline(shared: &Shared, project: &Project) {
 /// Run the MIDI thread.  Without an ALSA sequencer it logs why and
 /// discards events.
 pub fn spawn(events: Consumer<Timed>, handle: Handle) -> JoinHandle<()> {
-    spawn_with_input(events, handle, None)
+    spawn_with_input(events, handle, None, false)
 }
 
-/// Optionally restrict inputs to one sequencer address. Keep outputs and
-/// port-change notifications visible so hotplug and output lookup still work.
+/// Restrict inputs to a chosen keyboard. In a private window, hide other
+/// ports in both directions so hotplug cannot move the controls under a press.
 pub fn spawn_with_input(
     events: Consumer<Timed>,
     handle: Handle,
     input_source: Option<Addr>,
+    private_ports: bool,
 ) -> JoinHandle<()> {
-    start(events, handle, input_source, scan_ports)
+    start(events, handle, input_source, private_ports, scan_ports)
 }
 
 #[cfg(test)]
@@ -139,13 +140,14 @@ pub(crate) fn spawn_with_ports(
     handle: Handle,
     ports: impl FnMut(Option<i32>) -> Result<Vec<PortInfo>, String> + Send + 'static,
 ) -> JoinHandle<()> {
-    start(events, handle, None, ports)
+    start(events, handle, None, false, ports)
 }
 
 fn start(
     mut events: Consumer<Timed>,
     handle: Handle,
     input_source: Option<Addr>,
+    private_ports: bool,
     mut ports: impl FnMut(Option<i32>) -> Result<Vec<PortInfo>, String> + Send + 'static,
 ) -> JoinHandle<()> {
     std::thread::Builder::new()
@@ -193,7 +195,8 @@ fn start(
                     match input {
                         // Addressed messages bypass subscriptions.
                         Input::Midi { from, .. } | Input::SysEx { from, .. }
-                            if input_source.is_some_and(|source| source != from) =>
+                            if (private_ports || input_source.is_some())
+                                && input_source != Some(from) =>
                         {
                             continue;
                         }
@@ -263,7 +266,9 @@ fn start(
                 if rescan {
                     match ports(Some(output.out.client())) {
                         Ok(mut ports) => {
-                            if let Some(source) = input_source {
+                            if private_ports {
+                                ports.retain(|p| Some(p.addr()) == input_source);
+                            } else if let Some(source) = input_source {
                                 ports.retain_mut(|p| {
                                     p.input &= p.addr() == source;
                                     p.input || p.output
