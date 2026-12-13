@@ -508,6 +508,7 @@ impl Vst3Processor {
             transport: &transport,
             events: &[],
             input: [&silence, &silence],
+            key: [&silence, &silence],
             output: [&mut left, &mut right],
         };
         self.render(&mut block);

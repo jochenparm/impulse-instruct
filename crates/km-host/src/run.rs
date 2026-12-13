@@ -347,6 +347,7 @@ impl Helper {
                 let realtime = audio.realtime;
                 self.audio = Some(audio);
                 plain(Reply::Activated {
+                    key_channels: activated.key_channels,
                     latency: activated.latency,
                     tail: activated.tail,
                     realtime,

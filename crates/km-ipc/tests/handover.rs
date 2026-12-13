@@ -310,3 +310,42 @@ fn too_many_events_are_dropped_not_written_out_of_bounds() {
         MAX_EVENTS
     );
 }
+
+#[test]
+fn each_stage_receives_its_own_stereo_key_for_exactly_the_current_frames() {
+    let (chain, fd) = Chain::create().unwrap();
+    let helper = Chain::open(fd).unwrap();
+    chain.stages[0].next.store(1, Ordering::Relaxed);
+    for (cycle, frames) in [(1, 257), (2, 1)] {
+        // SAFETY: the previous cycle has completed. Only the app writes now.
+        unsafe {
+            write_transport(
+                &chain,
+                Transport {
+                    frames,
+                    ..Transport::default()
+                },
+            );
+            for (stage, value) in [(0, 0.125), (1, -0.75)] {
+                let key = &mut *chain.stages[stage].key_ptr();
+                key[0][..frames as usize].fill(value);
+                key[1][..frames as usize].fill(-value);
+            }
+        }
+        start_cycle(&chain, cycle, 0);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        for (stage, value) in [(0, 0.125), (1, -0.75)] {
+            assert_eq!(
+                wait_go(&helper, stage, cycle - 1, NO_SPIN, Some(deadline)),
+                Some(cycle)
+            );
+            // SAFETY: act as the current helper between wait_go and stage_done.
+            let b = unsafe { block(&helper, stage) };
+            assert_eq!(b.key[0], vec![value; frames as usize]);
+            assert_eq!(b.key[1], vec![-value; frames as usize]);
+            assert!(b.input.iter().all(|side| side.iter().all(|v| *v == 0.)));
+            stage_done(&helper, stage, cycle);
+        }
+        assert!(finish_cycle(&chain, cycle, NO_SPIN, Some(deadline)));
+    }
+}

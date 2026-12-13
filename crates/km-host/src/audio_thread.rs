@@ -101,6 +101,7 @@ impl AudioThread {
                             transport: &transport,
                             events: &events,
                             input: [&[0.0], &[0.0]],
+                            key: [&[0.0], &[0.0]],
                             output: [&mut left, &mut right],
                         };
                         midi.begin(0);

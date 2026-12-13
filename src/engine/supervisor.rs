@@ -361,6 +361,7 @@ pub struct RunningStage {
     /// `None` for the instrument.
     pub insert: Option<InsertId>,
     pub slot: usize,
+    pub key_channels: u8,
     pub latency: u32,
     pub parameters: Arc<Parameters>,
 }
@@ -1270,6 +1271,7 @@ struct Slot {
     draining_cycle: Option<u32>,
     /// Its place in the strip's chain while it runs.
     stage: Option<usize>,
+    key_channels: u8,
     latency: u32,
     editor: bool,
     realtime: bool,
@@ -1312,6 +1314,7 @@ impl Slot {
             audible_plan: Weak::new(),
             draining_cycle: None,
             stage: None,
+            key_channels: 0,
             latency: 0,
             editor: false,
             realtime: false,
@@ -2557,6 +2560,7 @@ impl State {
                 helper,
                 realtime,
                 latency,
+                key_channels,
                 initial,
             }) => {
                 slot.initial = initial;
@@ -2575,6 +2579,7 @@ impl State {
                 slot.helper_instance = next_instance();
                 slot.helper = Some(helper);
                 slot.stage = Some(stage);
+                slot.key_channels = key_channels;
                 slot.latency = latency;
                 slot.realtime = realtime;
                 slot.loaded_at = Some(Instant::now());
@@ -2610,8 +2615,12 @@ impl State {
             let fd = chain.fd.as_fd();
             match helper.activate(rate, MAX_FRAMES as u32, stage as u8, cpu, fd) {
                 Ok(Reply::Activated {
-                    latency, realtime, ..
+                    latency,
+                    realtime,
+                    key_channels,
+                    ..
                 }) => {
+                    slot.key_channels = key_channels;
                     slot.latency = latency;
                     slot.realtime = realtime;
                 }
@@ -2755,6 +2764,7 @@ impl State {
                                 SlotKey::Insert { insert } => Some(*insert),
                             },
                             slot: s.stage?,
+                            key_channels: s.key_channels,
                             latency: s.latency,
                             parameters: s.parameters.clone(),
                         })
@@ -3569,7 +3579,7 @@ fn plan_inputs(
         (r.strip, Arc::as_ptr(&r.chain) as usize).hash(&mut h);
         for s in &r.stages {
             let parameters = Arc::as_ptr(&s.parameters) as usize;
-            (s.insert, s.slot, s.latency, parameters).hash(&mut h);
+            (s.insert, s.slot, s.latency, s.key_channels, parameters).hash(&mut h);
         }
     }
     h.finish()
@@ -3589,6 +3599,7 @@ fn seed_helper(helper: &mut HelperClient, state: &[u8]) -> std::io::Result<()> {
 struct StartedHelper {
     helper: HelperClient,
     realtime: bool,
+    key_channels: u8,
     latency: u32,
     initial: Option<Arc<[u8]>>,
 }
@@ -3641,11 +3652,15 @@ fn start_helper(
     let rate = config.sample_rate;
     match helper.activate(rate, MAX_FRAMES as u32, stage as u8, cpu, fd) {
         Ok(Reply::Activated {
-            realtime, latency, ..
+            realtime,
+            latency,
+            key_channels,
+            ..
         }) => Ok(StartedHelper {
             helper,
             realtime,
             latency,
+            key_channels,
             initial,
         }),
         Ok(other) => Err(format!("unexpected reply to Activate: {other:?}")),

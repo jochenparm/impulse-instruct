@@ -531,6 +531,7 @@ impl Audio {
             transport: &Transport::default(),
             events: &[],
             input: [&silence, &silence],
+            key: [&silence, &silence],
             output: [&mut left, &mut right],
         };
         self.run(s, &mut block, &mut MidiOutput::new());

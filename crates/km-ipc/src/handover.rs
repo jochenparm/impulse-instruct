@@ -14,7 +14,7 @@
 //! - chain idle (the app saw `done == cycle`): the app owns transport, every
 //!   stage's events and both buffers;
 //! - stage running (woke for `cycle`, has not stamped `done`): that stage
-//!   owns its events (read), transport (read), its input buffer (read) and
+//!   owns its events and key (read), transport (read), its input buffer (read) and
 //!   its output buffer (write). A MIDI effect also owns the event buffer of
 //!   its successor until it hands off the cycle.
 
@@ -193,6 +193,7 @@ pub struct Block<'a> {
     pub transport: &'a Transport,
     pub events: &'a [Event],
     pub input: [&'a [f32]; 2],
+    pub key: [&'a [f32]; 2],
     pub output: [&'a mut [f32]; 2],
 }
 
@@ -208,6 +209,7 @@ pub unsafe fn block<'a>(chain: &'a ChainShm, stage: usize) -> Block<'a> {
     let frames = (transport.frames as usize).min(MAX_FRAMES);
     let n = (s.n_in.load(Ordering::Acquire) as usize).min(MAX_STAGE_EVENTS);
     let events = unsafe { &(&(*s.events_ptr()))[..n] };
+    let key = unsafe { &*s.key_ptr() };
     let io = s.io.load(Ordering::Relaxed) as usize & 1;
     // SAFETY: input and output are different buffers (`io` and `io ^ 1`),
     // and the running stage is the only party touching either.
@@ -217,6 +219,7 @@ pub unsafe fn block<'a>(chain: &'a ChainShm, stage: usize) -> Block<'a> {
         transport,
         events,
         input: [&input[0][..frames], &input[1][..frames]],
+        key: [&key[0][..frames], &key[1][..frames]],
         output: [&mut out_l[..frames], &mut out_r[..frames]],
     }
 }

@@ -97,6 +97,8 @@ pub enum Reply {
     Ok,
     Loaded(PluginDesc),
     Activated {
+        /// Width of the auxiliary audio input. Zero means no sidechain.
+        key_channels: u8,
         latency: u32,
         tail: u32,
         realtime: bool,
