@@ -396,12 +396,26 @@ fn ci_next_device_chain() {
     );
     // Both KM Test Delay and KM Test Plain delay the signal by 100 frames.
     latency(200);
-    let tree = app.tree();
-    for id in [plain, delay] {
-        let input = tree.by_id(&format!("insert.{id}.sidechain")).unwrap();
-        assert!(input.disabled);
-        let status = tree.by_id(&format!("insert.{id}.status")).unwrap();
-        assert!(input.bounds.unwrap()[2] <= status.bounds.unwrap()[0]);
+    // A running plugin can still show a Late warning in place of its input.
+    let rows = app.until(
+        "both sidechain inputs beside their status pills",
+        5.0,
+        |a| {
+            let tree = a.tree();
+            let row = |id| {
+                let input = tree.by_id(&format!("insert.{id}.sidechain"))?;
+                let status = tree.by_id(&format!("insert.{id}.status"))?;
+                Some((input.disabled, input.bounds?, status.bounds?))
+            };
+            Some([row(plain)?, row(delay)?])
+        },
+    );
+    for (disabled, input, status) in rows {
+        assert!(disabled, "the sidechain input is reserved for routing");
+        assert!(
+            input[2] <= status[0],
+            "input {input:?} overlaps status {status:?}"
+        );
     }
     let instrument = app.by_id("device.0.card").center().unwrap();
     let delay_card = app.by_id(&format!("insert.{delay}.card"));
