@@ -695,7 +695,7 @@ impl Graph {
             paint.add(egui::epaint::QuadraticBezierShape::from_points_stroke(
                 [a, control, b],
                 false,
-                Color32::TRANSPARENT,
+                CLEAR,
                 stroke,
             ));
             if b.x - a.x > SPACE_XXL {
