@@ -432,6 +432,7 @@ pub enum Command {
     #[serde(skip_deserializing)]
     #[schemars(skip)]
     RecordAudioTakes {
+        timing: Option<crate::model::audio::TakeTiming>,
         track: TrackId,
         name: String,
         len: u32,
@@ -1540,6 +1541,7 @@ pub fn apply(
             }
         }
         Command::RecordAudioTakes {
+            timing,
             track,
             name,
             len,
@@ -1550,7 +1552,7 @@ pub fn apply(
             }
             writable_track(&project, author, *track)?;
             let id = ClipId(project.next_id);
-            let clip = comp::record_audio(id, name, *len, takes)?;
+            let clip = comp::record_audio(id, name, *len, takes, timing.clone())?;
             project = append_clip(project, *track, clip)?;
             created = Some(Created::Clip(id));
         }

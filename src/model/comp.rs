@@ -34,6 +34,9 @@ pub struct Take {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Comp {
+    /// Source timing stays fixed when later edits change the arrangement tempo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timing: Option<super::audio::TakeTiming>,
     /// Oldest first. The last take supplies all unpicked ranges.
     pub takes: Vec<Take>,
     /// Ordered, disjoint exceptions to the newest pass.

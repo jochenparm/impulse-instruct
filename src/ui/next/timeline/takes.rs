@@ -402,7 +402,13 @@ pub(super) fn paint(
                     .with_max_x(axis.x(origin + end)),
                 color,
                 false,
-                |x| (axis.at(x) - origin) / f64::from(clip.len),
+                |x| {
+                    let tick = axis.at(x) - origin;
+                    comp.timing.as_ref().map_or_else(
+                        || tick / f64::from(clip.len),
+                        |clock| clock.fraction(tick, clip.len),
+                    )
+                },
             );
         }
         let ranges = comp

@@ -79,6 +79,7 @@ pub(super) fn record(
         midi: last.midi.clone(),
         audio: None,
         comp: Some(Arc::new(Comp {
+            timing: None,
             takes,
             picks: Vec::new(),
         })),
@@ -91,6 +92,7 @@ pub(super) fn record_audio(
     name: &str,
     len: u32,
     sources: &[MediaRef],
+    timing: Option<crate::model::audio::TakeTiming>,
 ) -> Result<Clip, Refusal> {
     let Some(last) = sources.last() else {
         return invalid("a recording needs at least one take");
@@ -111,6 +113,7 @@ pub(super) fn record_audio(
         })
         .collect();
     let comp = Comp {
+        timing,
         takes,
         picks: Vec::new(),
     };
@@ -184,6 +187,7 @@ pub(super) fn pick(clip: &Clip, take: TakeId, from: u32, to: u32) -> Result<Clip
     }
     let newest = old.takes.last().unwrap().id;
     let mut comp = Comp {
+        timing: old.timing.clone(),
         takes: old.takes.clone(),
         picks: Vec::new(),
     };
@@ -356,6 +360,9 @@ fn assemble_audio(comp: &Comp, len: u32) -> Result<MediaRef, String> {
     };
     let last = source(comp.takes.last().ok_or("empty comp")?.id)?;
     if comp.picks.is_empty() {
+        if last.pcm().is_none() {
+            return Err("locate the missing take before using its audio".into());
+        }
         return Ok(last.clone());
     }
     let mut frames = Vec::new();
@@ -367,7 +374,12 @@ fn assemble_audio(comp: &Comp, len: u32) -> Result<MediaRef, String> {
             .ok_or("locate the missing take before picking its audio")?;
         rate = Some(pcm.sample_rate);
         let native = pcm.original.as_ref().unwrap_or(pcm);
-        let edge = |tick| s.frames_at_tick(tick, len);
+        let edge = |tick| match &comp.timing {
+            Some(clock) => {
+                (clock.fraction(f64::from(tick), len) * s.frames as f64).round() as usize
+            }
+            None => s.frames_at_tick(tick, len),
+        };
         let part = native
             .samples
             .get(edge(pick.from)..edge(pick.to))
@@ -383,6 +395,13 @@ pub(super) fn check(clip: &Clip, comp: &Comp) -> Result<(), String> {
     };
     if clip.len > MAX_CLIP_TICKS || !comp.takes.iter().map(|t| t.id).is_sorted_by(|a, b| a < b) {
         return Err("invalid length or take order".into());
+    }
+    if comp
+        .timing
+        .as_ref()
+        .is_some_and(|t| clip.audio.is_none() || !t.valid())
+    {
+        return Err("invalid audio take timing".into());
     }
     for take in &comp.takes {
         match (&clip.audio, &take.audio) {
