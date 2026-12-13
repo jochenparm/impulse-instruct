@@ -30,6 +30,7 @@ struct Instance {
     notes: *const LV2_Atom_Sequence,
     transposed: *mut LV2_Atom_Sequence,
     out: [*mut f32; 2],
+    in_key: [*const f32; 4],
     /// Gain and octave.
     controls: [*const f32; 2],
     last_controls: [Option<f32>; 2],
@@ -71,6 +72,7 @@ unsafe extern "C" fn instantiate(
         notes: ptr::null(),
         transposed: ptr::null_mut(),
         out: [ptr::null_mut(); 2],
+        in_key: [ptr::null(); 4],
         controls: [ptr::null(); 2],
         last_controls: [None; 2],
     };
@@ -225,6 +227,41 @@ unsafe extern "C" fn transpose(handle: LV2_Handle, _frames: u32) {
     }
 }
 
+unsafe extern "C" fn connect_key(handle: LV2_Handle, port: u32, data: *mut c_void) {
+    // SAFETY: the host passes the handle from instantiate.
+    let instance = unsafe { &mut *handle.cast::<Instance>() };
+    match port {
+        0..=3 => instance.in_key[port as usize] = data.cast(),
+        4..=5 => instance.out[port as usize - 4] = data.cast(),
+        6 => instance.controls[GAIN] = data.cast(),
+        _ => {}
+    }
+}
+
+unsafe extern "C" fn duck(handle: LV2_Handle, frames: u32) {
+    // SAFETY: all seven ports are required and connected throughout run.
+    unsafe {
+        let instance = &*handle.cast::<Instance>();
+        let gain = *instance.controls[GAIN];
+        for (pair, output) in instance.in_key.as_chunks::<2>().0.iter().zip(instance.out) {
+            for i in 0..frames as usize {
+                *output.add(i) = *pair[0].add(i) * gain * (1. - (*pair[1].add(i)).abs().min(1.));
+            }
+        }
+    }
+}
+
+static DUCK: Descriptor = Descriptor(LV2_Descriptor {
+    URI: c"urn:kapellmeister:test-zkey".as_ptr(),
+    instantiate: Some(instantiate),
+    connect_port: Some(connect_key),
+    activate: None,
+    run: Some(duck),
+    deactivate: None,
+    cleanup: Some(cleanup),
+    extension_data: Some(extension_data),
+});
+
 static OCTAVE_EFFECT: Descriptor = Descriptor(LV2_Descriptor {
     URI: c"urn:kapellmeister:test-transpose".as_ptr(),
     instantiate: Some(instantiate),
@@ -241,6 +278,7 @@ pub extern "C" fn lv2_descriptor(index: u32) -> *const LV2_Descriptor {
     match index {
         0 => &DESCRIPTOR.0,
         1 => &OCTAVE_EFFECT.0,
+        2 => &DUCK.0,
         _ => ptr::null(),
     }
 }

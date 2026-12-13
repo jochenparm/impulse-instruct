@@ -148,11 +148,11 @@ struct Ports {
     patch: Option<usize>,
     time: Option<usize>,
     latency: Option<usize>,
-    audio_in: usize,
+    inputs: Vec<audio::Input>,
+    key_channels: usize,
     audio_out: usize,
     control_out: usize,
-    /// Audio inputs fed from the chain.
-    main_in: usize,
+    main_channels: usize,
     /// Every control input as (symbol, port index, default): what lilv
     /// saves by name next to the plugin's own state.
     control_in: Vec<(CString, usize, f32)>,
@@ -515,6 +515,39 @@ pub fn load(path: &Path, plugin_id: &str) -> Result<Box<dyn Backend>, String> {
     let is_instrument = !is_midi_effect
         && (counts.audio_inputs == 0
             || lw.ask(Some(&me), Some(&rdf_type), Some(&core("InstrumentPlugin"))));
+    // Port order can interleave the main and auxiliary channels. Both
+    // individual ports and complete LV2 port groups can designate a key.
+    let mut main_channels = 0;
+    let mut key_channels = 0;
+    let side = "http://lv2plug.in/ns/ext/port-groups#sideChainOf";
+    let inputs = plugin
+        .ports_with_type(PortType::AudioInput)
+        .map(|p| {
+            if is_instrument || is_midi_effect {
+                return audio::Input::Silent;
+            }
+            let key = raw.port_by_index(p.index.0).is_some_and(|port| {
+                port.has_property(&core("isSideChain"))
+                    || port.get(&n(side)).is_some()
+                    || port.get(&n(PG_GROUP)).and_then(|g| get(&g, side)).is_some()
+            });
+            let count = if key {
+                &mut key_channels
+            } else {
+                &mut main_channels
+            };
+            if *count == 2 {
+                return audio::Input::Silent;
+            }
+            let ch = *count;
+            *count += 1;
+            if key {
+                audio::Input::Key(ch)
+            } else {
+                audio::Input::Main(ch)
+            }
+        })
+        .collect();
     let ports = Ports {
         midi,
         midi_out,
@@ -523,14 +556,11 @@ pub fn load(path: &Path, plugin_id: &str) -> Result<Box<dyn Backend>, String> {
         atom_out,
         atom_in,
         latency: raw.latency_port_index(),
-        audio_in: counts.audio_inputs,
+        inputs,
+        key_channels,
+        main_channels,
         audio_out: counts.audio_outputs,
         control_out: counts.control_outputs,
-        main_in: if is_instrument {
-            0
-        } else {
-            counts.audio_inputs.min(2)
-        },
         control_in: plugin
             .ports_with_type(PortType::ControlInput)
             .map(|p| {
@@ -691,7 +721,8 @@ impl Lv2Backend {
             seq_out: p.atom_out.iter().map(sequence).collect(),
             outs: vec![0.0; p.audio_out * frames],
             quiet: vec![0.0; frames],
-            mono: vec![0.0; frames],
+            mono: vec![0.0; if p.main_channels == 1 { frames } else { 0 }],
+            mono_key: vec![0.0; if p.key_channels == 1 { frames } else { 0 }],
             max_frames: frames,
             // Not a value any port has, so the first cycle reports them all.
             seen: vec![f32::NAN; p.control_out],
@@ -711,8 +742,7 @@ impl Lv2Backend {
             midi_out: p.midi_out,
             patch: p.patch,
             time: p.time,
-            audio_in: p.audio_in,
-            main_in: p.main_in,
+            inputs: p.inputs.clone(),
             features: features.clone(),
         });
         lock(&shared.audio).settle(&shared);
@@ -838,7 +868,7 @@ impl Backend for Lv2Backend {
         self.pump();
         let live = self.live.as_ref().expect("instantiated above");
         let activated = Activated {
-            key_channels: 0,
+            key_channels: self.ports.key_channels as u8,
             latency: live.latency.unwrap_or(0),
             tail: 0,
         };
