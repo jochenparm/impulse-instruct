@@ -444,10 +444,12 @@ pub(super) struct Cycle<'a> {
 }
 
 impl ChainPlan {
-    pub(super) fn align(&mut self, input: usize, hold: usize) {
+    pub(super) fn align(&mut self, track_input: Option<usize>, hold: usize) {
         if hold > 0 {
             self.hold = Some(automation::Lag::new(hold));
         }
+        // Only tracks receive scheduled parameter events.
+        let Some(input) = track_input else { return };
         let first = self.midi_path().len();
         for stage in &mut self.stages[first..] {
             stage.controls = automation::ParameterDelay::new(input + hold + stage.before);
@@ -1247,7 +1249,7 @@ mod tests {
     fn automation_follows_the_audio_to_an_effect_after_a_delay_across_plan_adoption() {
         let track = TrackId(7);
         let mut plan = instrument_chain(&[0, 0, 100]);
-        plan.align(0, 0);
+        plan.align(Some(0), 0);
         let events = [OutEvent {
             frame: 17,
             track,
@@ -1261,7 +1263,7 @@ mod tests {
         for number in 1..=2 {
             if number == 2 {
                 let mut next = instrument_chain(&[0, 0, 100]);
-                next.align(0, 0);
+                next.align(Some(0), 0);
                 next.adopt(Some(&mut plan));
                 plan = next;
             }
@@ -1290,7 +1292,7 @@ mod tests {
     fn a_late_synth_cannot_acknowledge_controls_for_an_effect_that_never_ran() {
         use km_ipc::wire::ParamInfo;
         let mut plan = instrument_chain(&[0, 0]);
-        plan.align(0, 100);
+        plan.align(Some(0), 100);
         let knob = Arc::new(Parameters::new(
             String::new(),
             vec![ParamInfo {
