@@ -62,12 +62,19 @@ impl PortInfo {
 /// The port `name` stands for among `ports`: "client:port" exactly, a
 /// client's name alone (its first port), or numbers like "20:0".
 pub fn find<'a>(ports: impl Iterator<Item = &'a PortInfo> + Clone, name: &str) -> Option<Addr> {
+    find_port(ports, name).map(PortInfo::addr)
+}
+
+pub(super) fn find_port<'a>(
+    ports: impl Iterator<Item = &'a PortInfo> + Clone,
+    name: &str,
+) -> Option<&'a PortInfo> {
     let name = name.trim();
     if let Some((c, p)) = name.split_once(':')
         && let (Ok(client), Ok(port)) = (c.trim().parse::<i32>(), p.trim().parse::<i32>())
     {
         let addr = Addr { client, port };
-        return ports.into_iter().map(PortInfo::addr).find(|a| *a == addr);
+        return ports.into_iter().find(|p| p.addr() == addr);
     }
     let exact = ports.clone().find(|p| p.name.eq_ignore_ascii_case(name));
     let by_client = || {
@@ -77,7 +84,7 @@ pub fn find<'a>(ports: impl Iterator<Item = &'a PortInfo> + Clone, name: &str) -
                 .is_some_and(|(client, _)| client.eq_ignore_ascii_case(name))
         })
     };
-    exact.or_else(by_client).map(PortInfo::addr)
+    exact.or_else(by_client)
 }
 
 /// A saved route, or an input playing the armed track.

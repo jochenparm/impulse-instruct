@@ -270,7 +270,7 @@ pub enum MidiRequest {
     /// End one press still owned by the MIDI thread.
     Release(Arc<HeldNote>),
     Device {
-        port: String,
+        port: PortInfo,
         param: super::device::ParameterSend,
     },
     /// Send these to `to` now.
@@ -762,12 +762,14 @@ impl Routing {
     fn send_parameter(
         &mut self,
         client: &Client,
-        port: &str,
+        port: &PortInfo,
         param: super::device::ParameterSend,
     ) -> Result<(), String> {
         use super::monitor::Observed;
-        let addr = super::router::find(self.ports.iter().filter(|p| p.output), port)
-            .ok_or_else(|| format!("no MIDI output destination named {port}"))?;
+        if !port.output || !self.ports.contains(port) {
+            return Err(format!("MIDI output {} is no longer available", port.name));
+        }
+        let addr = port.addr();
         for bytes in param.messages {
             let msg = if let Some(msg) = Msg::from_bytes(&bytes) {
                 client.send_now(client.addr().port, Some(addr), msg)?;
