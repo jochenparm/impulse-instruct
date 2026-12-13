@@ -58,6 +58,9 @@ pub struct ScenePass {
     pub scene: SceneId,
     pub start: u64,
     pub settings: RecordSettings,
+    /// New clips are committed in whole bars of the project meter.
+    #[serde(skip)]
+    pub(crate) new_clip_bar: Option<u32>,
     #[serde(skip)]
     pub(crate) allocation: Arc<()>,
     #[serde(skip)]
@@ -70,7 +73,9 @@ impl ScenePass {
         let Some(row) = project.scene(self.scene) else {
             return false;
         };
-        Arc::ptr_eq(&row.allocation, &self.allocation)
+        self.new_clip_bar
+            .is_none_or(|bar| bar == project.tempo.bar_ticks())
+            && Arc::ptr_eq(&row.allocation, &self.allocation)
             && self.slots.iter().all(|(id, slot)| {
                 let Some(track) = project.track(*id) else {
                     return false;

@@ -143,6 +143,10 @@ pub(super) fn apply(
                 scene: *scene,
                 start: at_tick,
                 settings: perf.arming.settings,
+                new_clip_bar: slots
+                    .values()
+                    .any(|slot| slot.playing.is_none())
+                    .then(|| project.tempo.bar_ticks()),
                 allocation: row.allocation.clone(),
                 slots,
             }));

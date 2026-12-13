@@ -334,8 +334,9 @@ struct Routing {
     take: Option<Pass>,
     take_end: f64,
     takes: u32,
-    /// The conductor's answer to the last take's clip, until it comes.
-    landing: Option<Receiver<Result<Done, Refusal>>>,
+    landing: Vec<Receiver<Result<Done, Refusal>>>,
+    next_preview: Instant,
+    preview_dirty: bool,
     table: Table,
     armed: Option<TrackId>,
     arming: crate::model::Arming,
@@ -363,6 +364,7 @@ struct Routing {
 impl Drop for Routing {
     /// A take this thread will never finish must not hold off an open.
     fn drop(&mut self) {
+        self.shared.recording.show(None);
         self.shared.take_pending.store(false, Ordering::Release);
     }
 }
@@ -389,7 +391,9 @@ impl Routing {
             take: None,
             take_end: 0.0,
             takes: 0,
-            landing: None,
+            landing: Vec::new(),
+            next_preview: Instant::now(),
+            preview_dirty: false,
             table: Table::default(),
             armed: None,
             arming: Default::default(),
@@ -453,6 +457,7 @@ impl Routing {
         if project_changed {
             self.follower.project_opened();
             self.take = None;
+            self.shared.recording.show(None);
             self.takes = 0;
             self.take_end = 0.0;
         }
@@ -910,6 +915,7 @@ impl Routing {
             && let Some(anchor) = self.shared.clock.anchor()
         {
             take.record(*track, anchor.tick_at(when), msg);
+            self.preview_dirty |= matches!(msg, Msg::NoteOn { .. } | Msg::NoteOff { .. });
         }
     }
 
@@ -917,10 +923,23 @@ impl Routing {
     /// project: recorded, or sent and not yet answered for.
     fn follow_recording(&mut self, view: &View) {
         self.follow_take(view);
-        // Applied, refused or never to come: either way the take is done.
-        let waiting = |answer: &Receiver<_>| matches!(answer.try_recv(), Err(TryRecvError::Empty));
-        self.landing = self.landing.take().filter(waiting);
-        let pending = self.take.is_some() || self.landing.is_some();
+        if self.preview_dirty && Instant::now() >= self.next_preview {
+            self.shared.recording.show(self.take.as_ref());
+            self.preview_dirty = false;
+            self.next_preview = Instant::now() + Duration::from_millis(33);
+        }
+        self.landing.retain(|answer| {
+            match answer.try_recv() {
+                Err(TryRecvError::Empty) => return true,
+                Ok(Ok(_)) => (),
+                Ok(Err(err)) => self.shared.recording.failed(err.to_string()),
+                Err(TryRecvError::Disconnected) => {
+                    self.shared.recording.failed("The project closed".into())
+                }
+            }
+            false
+        });
+        let pending = self.take.is_some() || !self.landing.is_empty();
         self.shared.take_pending.store(pending, Ordering::Release);
     }
 
@@ -942,11 +961,15 @@ impl Routing {
         {
             return;
         }
+        if self.take.is_some() {
+            self.shared.recording.show(None);
+        }
         if let Some(take) = self.take.take()
             && let Some(pass) = take.finish(self.take_end, view.bars(self.take_end))
         {
             self.takes += 1;
-            self.landing = Some(self.handle.record_take(self.epoch, self.takes, pass));
+            self.landing
+                .push(self.handle.record_take(self.epoch, self.takes, pass));
         }
         self.take = Pass::begin(&view.session);
     }

@@ -431,7 +431,13 @@ fn one_scene_pass_keeps_leading_silence_and_undo_leaves_the_other_player_alone()
         "history moved under the active take"
     );
     assert!(pass.active(&handle.view().session));
+    let pending = &handle.shared().take_pending;
+    pending.store(true, std::sync::atomic::Ordering::Release);
     submit(Author::User, vec![Command::Stop]).unwrap();
+    assert!(
+        handle.undo().recv_timeout(wait).unwrap().is_none(),
+        "Undo removed an unrelated edit before the take arrived"
+    );
     let finished = pass.finish(5000., four()).unwrap();
     handle
         .record_take(view.epoch(), 1, finished.clone())
@@ -439,6 +445,7 @@ fn one_scene_pass_keeps_leading_silence_and_undo_leaves_the_other_player_alone()
         .unwrap()
         .unwrap();
     let after = handle.view();
+    pending.store(false, std::sync::atomic::Ordering::Release);
     // A delayed duplicate must not fill a slot somebody already took.
     assert!(
         handle
