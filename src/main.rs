@@ -151,7 +151,8 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
 fn device_profile(name: &str, file: &str) -> Result<String, String> {
     use kapellmeister::llm::backend::session_spent_usd;
     let chart = std::path::Path::new(file);
-    let (path, model) = agent::device_profile::generate(name, chart)?;
+    let model = agent::device_profile::producer_model();
+    let path = agent::device_profile::generate(&model, name, chart)?;
     Ok(format!(
         "Wrote {} with {model} (${:.3}).\n\
          Check the draft against the manual in Studio → Devices.\n\

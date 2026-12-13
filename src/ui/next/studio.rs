@@ -144,7 +144,13 @@ pub(super) fn show(ui: &mut Ui, workspace: &mut Workspace, view: &crate::conduct
                     });
                 }
                 Page::Devices => {
-                    card(ui, |ui| studio.devices.parameters(ui, handle));
+                    card(ui, |ui| {
+                        studio.devices.parameters(
+                            ui,
+                            handle,
+                            workspace.agent.chart_model.as_deref(),
+                        )
+                    });
                     pair(
                         ui,
                         |ui| studio.learn.show(ui, handle, view),

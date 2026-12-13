@@ -72,9 +72,41 @@ fn ci_next_studio_profile_reviews() {
     app.resize(800, 500);
     app.by_id("studio.parameter.profile");
     app.shot("studio-profile-minimum");
+    check_offline_chart(&app);
+}
+
+fn check_offline_chart(app: &App) {
+    let click = |id: &str| app.click(&app.by_id(id));
     click("studio.profiles.add");
     assert!(app.by_id("studio.chart.generate").disabled);
+    click("studio.chart.name");
+    app.type_text("New synth");
+    click("studio.chart.path");
+    app.type_text("chart.txt");
+    app.until("the chart path is filled", 5., |app| {
+        let tree = app.tree();
+        (tree.by_id("studio.chart.name")?.value.as_deref() == Some("New synth")
+            && tree.by_id("studio.chart.path")?.value.as_deref() == Some("chart.txt"))
+        .then_some(())
+    });
+    assert!(
+        app.by_id("studio.chart.generate").disabled,
+        "the stand-in may not send the chart to a provider"
+    );
     click("studio.chart.cancel");
+}
+
+#[test]
+#[ignore = "the scripted Producer and the Studio window"]
+fn ci_next_studio_script_cannot_send_charts() {
+    let app = App::start(Opts {
+        private_midi: true,
+        script: Some(json!({"producer": []})),
+        ..Opts::default()
+    });
+    app.click(&app.by_id("view.studio"));
+    app.click(&app.by_id("studio.devices"));
+    check_offline_chart(&app);
 }
 
 #[test]

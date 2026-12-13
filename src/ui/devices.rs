@@ -123,9 +123,9 @@ impl Devices {
         self.chart.button(ui);
     }
 
-    pub(super) fn parameters(&mut self, ui: &mut Ui, handle: &Handle) {
+    pub(super) fn parameters(&mut self, ui: &mut Ui, handle: &Handle, model: Option<&str>) {
         let shared = handle.shared();
-        let created = self.chart.show(ui);
+        let created = self.chart.show(ui, model);
         let mut refresh = matches!(created, Some(Ok(_)));
         ui.horizontal_wrapped(|ui| {
             ui.heading("Hardware profiles");
