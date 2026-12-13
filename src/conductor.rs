@@ -3398,9 +3398,10 @@ impl Conductor {
                     let recording = !before.perf.playing
                         && self.session.perf.recording()
                         && from_tick.is_none()
-                        && !tx.author.automated()
-                        && tx.cmds.iter().any(|c| {
-                            matches!(c, Command::Play | Command::RecordScene { scene: Some(_) })
+                        && tx.cmds.iter().any(|c| match c {
+                            Command::Play => tx.author == Author::User,
+                            Command::RecordScene { scene: Some(_) } => !tx.author.automated(),
+                            _ => false,
                         });
                     self.unsent.push_back(ClockMsg::Play {
                         from_tick: from_tick.unwrap_or(0) as f64,

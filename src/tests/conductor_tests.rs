@@ -785,6 +785,37 @@ fn count_in_only_holds_an_armed_start_by_the_musician() {
 }
 
 #[test]
+fn explicit_scene_recording_counts_in_for_a_controller_as_well_as_the_window() {
+    for author in [Author::User, Author::Api, Author::Osc] {
+        let (handle, _ports) = started();
+        let click = &handle.shared().metronome;
+        click.set_count_bars(1);
+        handle
+            .submit(tx(
+                author,
+                At::Now,
+                vec![
+                    Command::AddScene {
+                        name: "Verse".into(),
+                    },
+                    Command::ArmTrack {
+                        track: TrackId(0),
+                        armed: true,
+                    },
+                    Command::RecordScene {
+                        scene: Some(crate::model::SceneId(2)),
+                    },
+                ],
+            ))
+            .recv_timeout(WAIT)
+            .unwrap()
+            .unwrap();
+        assert!(handle.view().session.perf.scene_pass.is_some());
+        assert!(!click.accepts(std::time::Instant::now()));
+    }
+}
+
+#[test]
 fn play_and_stop_reach_the_clock() {
     let (handle, mut ports) = started();
     handle.user("Play", Command::Play);
