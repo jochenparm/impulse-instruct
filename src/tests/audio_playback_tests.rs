@@ -79,6 +79,221 @@ fn rendered_audio(session: &Session, from: f64, frames: usize, block: usize) -> 
     left
 }
 
+fn warped_song(mode: crate::model::audio::WarpMode) -> Session {
+    use crate::model::audio::{Pcm, Warp, WarpMarker};
+    let mut session = audio_song(false);
+    let track = Arc::make_mut(&mut session.project.tracks[0]);
+    let clip = Arc::make_mut(&mut track.clips[0]);
+    let a = Arc::make_mut(clip.audio.as_mut().unwrap());
+    let mut samples = vec![[0.; 2]; 60000];
+    for frame in [0, 33000] {
+        samples[frame] = [0.75, -0.75];
+    }
+    a.media.frames = 60000;
+    a.media.pcm = Some(Arc::new(Pcm::new(RATE, samples)));
+    a.start = 0;
+    a.end = 60000;
+    a.gain = 1.;
+    a.reverse = false;
+    let mut w = Warp::new(96.);
+    w.mode = mode;
+    w.markers.push(WarpMarker {
+        frame: 33000,
+        tick: 960,
+    });
+    a.warp = Some(w);
+    clip.len = 1920;
+    session
+}
+
+#[test]
+fn warp_pins_a_late_hit_to_beat_two_and_repeats_in_musical_time() {
+    use crate::model::audio::WarpMode;
+    for mode in [WarpMode::Beats, WarpMode::Repitch] {
+        let session = warped_song(mode);
+        for block in [127, 512] {
+            let frames = rendered_audio(&session, 0., 74000, block);
+            for i in [0, 24000, 48000, 72000] {
+                assert!(
+                    (frames[i] - 0.75).abs() < 0.0001,
+                    "{mode:?} at {i}: {}",
+                    frames[i]
+                );
+            }
+            assert_eq!(frames[33000], 0.);
+            let seek = rendered_audio(&session, 959., 1200, block);
+            assert_eq!(seek, &frames[23975..25175]);
+        }
+    }
+}
+
+#[test]
+fn tones_and_texture_keep_pitch_at_a_different_tempo_with_optional_transposition() {
+    use crate::model::audio::{Pcm, WarpMode};
+    for (mode, transpose, detune, expected) in [
+        (WarpMode::Tones, 0, 0, 330.),
+        (WarpMode::Tones, 12, 0, 660.),
+        (WarpMode::Texture, 0, -50, 330. * 2f64.powf(-0.5 / 12.)),
+        (WarpMode::Texture, -12, 0, 165.),
+        (WarpMode::Repitch, 0, 0, 412.5),
+    ] {
+        let mut session = warped_song(mode);
+        let t = Arc::make_mut(&mut session.project.tracks[0]);
+        let c = Arc::make_mut(&mut t.clips[0]);
+        let a = Arc::make_mut(c.audio.as_mut().unwrap());
+        let w = a.warp.as_mut().unwrap();
+        w.markers.clear();
+        w.transpose = transpose;
+        w.detune = detune;
+        let signal = (0..60000)
+            .map(|i| {
+                let x = (i as f32 * std::f32::consts::TAU * 330. / RATE as f32).sin() * 0.5;
+                [x, -x]
+            })
+            .collect();
+        a.media.pcm = Some(Arc::new(Pcm::new(RATE, signal)));
+        a.looped = false;
+        for (start, block) in [(0., 64), (80., 511)] {
+            let frames = rendered_audio(&session, start, 48100, block);
+            let tone = &frames[10000..42000];
+            assert!(tone.iter().all(|s| s.is_finite()));
+            let crossings = tone.windows(2).filter(|z| z[0] < 0. && z[1] >= 0.).count();
+            let hz = crossings as f64 * f64::from(RATE) / tone.len() as f64;
+            assert!(
+                (hz - expected).abs() < 3.,
+                "{mode:?} at {start}, expected {expected}, heard {hz}"
+            );
+            let silent = 48000 - (start * 25.) as usize;
+            assert!(frames[silent..].iter().all(|&x| x == 0.));
+        }
+    }
+}
+
+#[test]
+fn warped_timeline_pins_stay_put_through_a_ramp_split_offset_and_seek() {
+    use crate::model::{
+        Placement, SongTransport, TempoChange,
+        audio::WarpMode,
+        tempo::{seconds_between, tick_after},
+    };
+    let mut session = warped_song(WarpMode::Repitch);
+    let t = Arc::make_mut(&mut session.project.tracks[0]);
+    t.timeline.push(Placement {
+        clip: t.clips[0].id,
+        start: 240,
+        len: 4800,
+        offset: 480,
+    });
+    session.perf.active.clear();
+    session.perf.song = Some(SongTransport {
+        timeline: true,
+        ..Default::default()
+    });
+    let changes = vec![
+        TempoChange {
+            tick: 1920,
+            bpm: 96.,
+            ramp: true,
+        },
+        TempoChange {
+            tick: 3000,
+            bpm: 150.,
+            ramp: false,
+        },
+    ];
+    session.project.tempo_changes = changes.clone();
+    let split = Transaction {
+        author: Author::User,
+        label: "Split".into(),
+        at: At::Now,
+        cmds: vec![Command::SplitPlacement {
+            track: TRACK,
+            start: 240,
+            at: 612,
+        }],
+    };
+    let sliced = apply_tx(session.clone(), &split, 0).unwrap().session;
+    let rate = f64::from(RATE);
+    let full = rendered_audio(&session, 0., 131000, 113);
+    let edited = rendered_audio(&sliced, 0., full.len(), 512);
+    for tick in [720., 1680., 2640., 3600.] {
+        let at = (seconds_between(&changes, 120., 0., tick) * rate).round() as usize;
+        assert!(
+            full[at] > 0.1,
+            "expected pin at {tick}, frame {at}: {}",
+            full[at]
+        );
+        let from = tick_after(&changes, 120., 0., (at - 70) as f64 / rate);
+        let restart = rendered_audio(&sliced, from, 140, 64);
+        for (j, &sample) in restart.iter().enumerate() {
+            let i = at - 70 + j;
+            assert!(
+                (full[i] - edited[i]).abs() < 0.0001 && (full[i] - sample).abs() < 0.0001,
+                "frame {i} after split: {} {} {sample}",
+                full[i],
+                edited[i]
+            );
+        }
+    }
+}
+
+#[test]
+fn the_stretcher_follows_the_strip_but_never_a_replaced_recording() {
+    use crate::model::audio::{Pcm, WarpMode};
+    use crate::sequencer::render::{
+        Events, RenderState, audio::Voice, compile_playback, render_into,
+    };
+    const N: usize = 512;
+    let mut session = warped_song(WarpMode::Tones);
+    let source = |s: &mut Session, value: f32, hash: &str| {
+        let t = Arc::make_mut(&mut s.project.tracks[0]);
+        let c = Arc::make_mut(&mut t.clips[0]);
+        let a = Arc::make_mut(c.audio.as_mut().unwrap());
+        a.media.sha256 = hash.repeat(32);
+        a.media.pcm = Some(Arc::new(Pcm::new(RATE, vec![[value; 2]; 60000])));
+    };
+    source(&mut session, 0.25, "11");
+    let full = rendered_audio(&session, 0., N * 12, N);
+    let mut state = RenderState::default();
+    state.play_from(0.);
+    let mut events = Events::with_capacity(256);
+    let mut voice = Voice::new(N);
+    for block in 0..15 {
+        if block == 6 {
+            let mut next = Voice::new(N);
+            next.adopt(&mut voice);
+            voice = next;
+        }
+        if block == 12 {
+            source(&mut session, 0., "22");
+        }
+        let snap = compile_playback(&session.project, &session.perf, None);
+        let sample = state.sample();
+        render_into(
+            (&snap, None),
+            &mut state,
+            N as u32,
+            f64::from(RATE),
+            &mut events,
+            std::iter::empty(),
+            &mut |piece| voice.write(piece, sample, N, RATE),
+        );
+        if block < 12 {
+            assert!(
+                voice.samples[0]
+                    .iter()
+                    .zip(&full[block * N..])
+                    .all(|(a, b)| (a - b).abs() < 0.0001)
+            );
+        } else {
+            assert!(
+                voice.samples.iter().flatten().all(|&x| x == 0.),
+                "old data in block {block}"
+            );
+        }
+    }
+}
+
 fn placed_audio() -> Session {
     use crate::model::{Placement, SongTransport};
     let mut session = audio_song(false);

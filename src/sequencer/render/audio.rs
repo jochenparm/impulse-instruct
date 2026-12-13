@@ -4,18 +4,22 @@ use super::{FRAME_EPSILON, PlaybackSnapshot, Span, TrackPlay};
 use crate::model::{AudioClip, ClipId, TrackId, tempo::seconds_from_origin};
 
 use std::sync::Arc;
+mod stretch;
 
 /// A track number can be reused after Undo while the previous plan is live.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Source {
     owner: Arc<()>,
     clip: Arc<AudioClip>,
+    stretch_key: Option<u64>,
 }
 
 impl Source {
     pub(crate) fn for_clip(track: &crate::model::Track, clip: &crate::model::Clip) -> Option<Self> {
+        let audio = clip.audio.as_ref()?;
         Some(Self {
-            clip: clip.audio.clone()?,
+            clip: audio.clone(),
+            stretch_key: audio.warped().map(stretch::key),
             owner: track.allocation.clone(),
         })
     }
@@ -66,11 +70,13 @@ struct Cursor {
     offset: u32,
     next_sample: u64,
     elapsed: u64,
+    stretch_key: Option<u64>,
 }
 
 pub(crate) struct Voice {
     pub samples: [Vec<f32>; 2],
     cursor: Option<Cursor>,
+    player: Box<stretch::Player>,
 }
 
 impl Voice {
@@ -78,11 +84,13 @@ impl Voice {
         Self {
             samples: [vec![0.; frames], vec![0.; frames]],
             cursor: None,
+            player: Box::new(stretch::Player::new()),
         }
     }
 
-    pub fn adopt(&mut self, old: &Self) {
+    pub fn adopt(&mut self, old: &mut Self) {
         self.cursor = old.cursor;
+        std::mem::swap(&mut self.player, &mut old.player);
     }
 
     pub fn write(&mut self, piece: Piece<'_>, block: u64, frames: usize, rate: u32) {
@@ -97,25 +105,39 @@ impl Voice {
             return;
         };
         let sample = block + start as u64;
-        let elapsed = match self.cursor {
-            Some(c)
-                if c.clip == track.clip
-                    && c.launch == piece.launch
-                    && c.offset == track.offset
-                    && c.next_sample == sample =>
-            {
-                c.elapsed
-            }
-            _ => piece.elapsed(span.tick_of(start as u32), rate),
-        };
+        let prior = self.cursor.filter(|c| {
+            c.clip == track.clip
+                && c.launch == piece.launch
+                && c.offset == track.offset
+                && c.stretch_key == piece.source.stretch_key
+                && c.next_sample == sample
+        });
         let [l, r] = &mut self.samples;
-        native.play(elapsed, [&mut l[start..end], &mut r[start..end]]);
+        let output = [&mut l[start..end], &mut r[start..end]];
+        let elapsed = if let Some(map) = native.clip.warped() {
+            let input = stretch::Input {
+                map,
+                native,
+                rate,
+                piece: &piece,
+            };
+            self.player.play(&input, start, prior.is_none(), output);
+            0
+        } else {
+            let at = prior.map_or_else(
+                || piece.elapsed(span.tick_of(start as u32), rate),
+                |c| c.elapsed,
+            );
+            native.play(at, output);
+            at + (end - start) as u64
+        };
         self.cursor = Some(Cursor {
             clip: track.clip,
             launch: piece.launch,
             offset: track.offset,
             next_sample: block + end as u64,
-            elapsed: elapsed + (end - start) as u64,
+            elapsed,
+            stretch_key: piece.source.stretch_key,
         });
     }
 }
