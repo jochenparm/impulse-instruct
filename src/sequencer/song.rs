@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use super::render::TrackPlay;
 use crate::model::{Active, Cycle, Meter, Performance, Project, SongTransport, TrackId};
+use crate::model::{LaneTarget, TimelineLane};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct SongPlay {
@@ -18,6 +19,8 @@ pub struct SongPlay {
     cycle: Option<Cycle>,
     boundaries: Vec<u64>,
     pub lanes: BTreeMap<TrackId, Vec<TrackPlay>>,
+    /// Enabled lanes on tracks still following the arrangement, including gaps.
+    pub(crate) automation: BTreeMap<TrackId, Vec<Arc<TimelineLane>>>,
     /// Absolute launches on the next turn of a recorded loop.
     pub(crate) recording: BTreeMap<TrackId, Vec<TrackPlay>>,
 }
@@ -132,6 +135,7 @@ impl SongPlay {
             cycle: looped.then(|| meter.looped(0, length).cycle).flatten(),
             boundaries,
             lanes,
+            automation: BTreeMap::new(),
             recording: BTreeMap::new(),
         })
     }
@@ -142,11 +146,18 @@ impl SongPlay {
             .filter(|r| !project.loop_disabled && r.start < r.end);
         let mut boundaries = Vec::new();
         let mut lanes = BTreeMap::new();
+        let mut automation = BTreeMap::new();
         let mut midi = BTreeMap::new();
         for track in &project.tracks {
             if transport.overrides.contains(&track.id) || !track.mix.audible(any_solo) {
                 continue;
             }
+            let lines: Vec<_> = track
+                .automation_lanes
+                .iter()
+                .filter(|l| l.enabled)
+                .cloned()
+                .collect();
             let mut lane = Vec::new();
             for p in &track.timeline {
                 if let Some(clip) = track.clips.iter().find(|c| c.id == p.clip) {
@@ -159,13 +170,28 @@ impl SongPlay {
                         duration: Some(p.len),
                         offset: p.offset,
                         notes: clip.notes.clone(),
-                        automation: Arc::new(clip.automation.clone()),
+                        automation: Arc::new(
+                            clip.automation
+                                .iter()
+                                .filter(|env| {
+                                    let target = LaneTarget::Parameter {
+                                        insert: env.target.insert,
+                                        id: env.target.id,
+                                    };
+                                    !lines.iter().any(|line| line.target == target)
+                                })
+                                .cloned()
+                                .collect(),
+                        ),
                         midi: midi
                             .entry(clip.id)
                             .or_insert_with(|| Arc::new(clip.midi_lanes()))
                             .clone(),
                     });
                 }
+            }
+            if !lines.is_empty() {
+                automation.insert(track.id, lines);
             }
             if !lane.is_empty() {
                 lanes.insert(track.id, lane);
@@ -185,6 +211,7 @@ impl SongPlay {
             cycle: region.and_then(|_| meter.looped(loop_from, length).cycle),
             boundaries,
             lanes,
+            automation,
             recording: BTreeMap::new(),
         }
     }

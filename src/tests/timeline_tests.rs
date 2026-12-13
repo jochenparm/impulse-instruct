@@ -512,3 +512,57 @@ fn an_imported_file_exports_one_tempo_map_once_the_song_changes_tempo() {
     );
     assert_eq!(tempos(&s.project), [(0, 500_000), (480, 1_000_000)]);
 }
+
+#[test]
+fn timeline_automation_owns_the_parameter_in_gaps_and_loops_until_disabled_or_overridden() {
+    let mut s = placed();
+    for cmd in [
+        json!({"cmd":"set_instrument","track":0,"plugin":"synth"}),
+        json!({"cmd":"set_automation","clip":1,"target":{"id":7},"points":[{"tick":0,"value":11.}]}),
+        json!({"cmd":"set_automation","clip":2,"target":{"id":7},"points":[{"tick":0,"value":12.}]}),
+        json!({"cmd":"set_automation","clip":1,"target":{"id":8},"points":[{"tick":0,"value":13.}]}),
+        json!({"cmd":"set_timeline_automation","track":0,"target":{"kind":"parameter","id":7},
+            "points":[{"tick":100,"value":0.0,"curve":1.0},{"tick":400,"value":100.0}]}),
+        json!({"cmd":"set_loop_region","region":{"start":100,"end":550}}),
+        json!({"cmd":"play_timeline"}),
+    ] {
+        s = edit(s, cmd);
+    }
+    let params = |s: &Session, block, id| {
+        rendered(s, block, 700)
+            .into_iter()
+            .filter_map(|(at, e)| match e {
+                EventKind::Param {
+                    insert: None,
+                    id: p,
+                    value,
+                } if p == id => Some((at, value)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    for block in [50, 127, 1024] {
+        let line = params(&s, block, 7);
+        for pair in [(0, 0.), (100, 0.), (400, 100.), (500, 100.), (550, 0.)] {
+            assert!(line.contains(&pair), "{block}: {line:?}");
+        }
+        assert!(line.iter().all(|&(at, v)| {
+            let tick = if at >= 550 { at - 450 } else { at };
+            let t = ((f64::from(tick) - 100.) / 300.).clamp(0., 1.);
+            (v - 100. * t * (2. - t)).abs() < 1e-8
+        }));
+        assert!(params(&s, block, 8).contains(&(100, 13.)));
+    }
+    let off = edit(
+        s.clone(),
+        json!({"cmd":"set_timeline_automation","track":0,
+        "target":{"kind":"parameter","id":7},"enabled":false}),
+    );
+    let clips = params(&off, 127, 7);
+    assert_eq!(clips.first(), Some(&(100, 11.)));
+    assert!(clips.contains(&(500, 12.)));
+    let live = edit(s, json!({"cmd":"launch_scene","scene":3}));
+    assert_eq!(params(&live, 127, 7)[0], (0, 12.));
+    let back = edit(live, json!({"cmd":"back_to_timeline","track":0}));
+    assert_eq!(params(&back, 127, 7)[0], (0, 0.));
+}
