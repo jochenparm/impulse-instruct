@@ -34,7 +34,7 @@ impl Chart {
         });
     }
 
-    pub fn show(&mut self, ui: &mut Ui) -> Option<Result<String, String>> {
+    pub fn show(&mut self, ui: &mut Ui, model: Option<&str>) -> Option<Result<String, String>> {
         if let Some(worker) = self.worker.take_if(|job| job.is_finished()) {
             let result = worker
                 .join()
@@ -65,12 +65,17 @@ impl Chart {
                 &ui.add(file).accessible_name("MIDI chart path"),
                 "studio.chart.path",
             );
-            ui.label(
-                "Generate sends the file to your Producer model. Each excerpt is billed. \
-                Check the draft against the manual before use.",
-            );
+            if let Some(model) = model {
+                ui.label(format!(
+                    "Generate sends the file to {model}. Each excerpt is billed. \
+                    Check the draft against the manual before use."
+                ));
+            } else {
+                ui.label("Generation requires a live Producer with a configured provider key.");
+            }
             ui.horizontal(|ui| {
-                let ready = !self.name.trim().is_empty() && !self.file.trim().is_empty();
+                let ready =
+                    model.is_some() && !self.name.trim().is_empty() && !self.file.trim().is_empty();
                 let generate = ui
                     .add_enabled_ui(ready, |ui| {
                         let button = kit::button(ui, "studio.chart.generate", "Generate (billed)");
@@ -87,11 +92,14 @@ impl Chart {
         if dialog.should_close() || dialog.inner {
             self.open = false;
         }
-        if dialog.inner {
+        if dialog.inner
+            && let Some(model) = model
+        {
+            let model = model.to_owned();
             let name = self.name.trim().to_owned();
             let file = std::path::PathBuf::from(self.file.trim());
             match Builder::new().name("MIDI chart".into()).spawn(move || {
-                crate::agent::device_profile::generate(&name, &file)?;
+                crate::agent::device_profile::generate(&model, &name, &file)?;
                 Ok(crate::agent::sounds::slug(&name))
             }) {
                 Ok(job) => self.worker = Some(job),

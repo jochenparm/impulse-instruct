@@ -64,6 +64,8 @@ pub(crate) enum Input {
 pub struct Handle {
     pub(super) inputs: Sender<Input>,
     pub(super) status: Arc<Mutex<Status>>,
+    /// Only a live session with a configured Producer can submit MIDI charts.
+    pub(crate) chart_model: Option<String>,
 }
 
 impl Handle {
@@ -151,7 +153,14 @@ impl Handle {
     pub(crate) fn detached() -> (Self, Receiver<Input>) {
         let (inputs, sent) = unbounded();
         let status = Arc::default();
-        (Self { inputs, status }, sent)
+        (
+            Self {
+                inputs,
+                status,
+                chart_model: None,
+            },
+            sent,
+        )
     }
 
     pub(crate) fn show(&self, change: impl FnOnce(&mut Status)) {

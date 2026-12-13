@@ -88,6 +88,7 @@ pub fn spawn(
         projects,
         ..Outside::new(supervisor, paths::data_dir())
     };
+    let live = stand_in.is_none();
     let (models, outside) = match stand_in {
         None => (models(false), outside),
         Some(StandIn::Keywords) => (models(true), outside.without_provider()),
@@ -96,7 +97,16 @@ pub fn spawn(
             outside.scripted(script.heard),
         ),
     };
-    spawn_with(conductor, registry, models, outside)
+    let mut handle = spawn_with(conductor, registry, models, outside);
+    if live {
+        let model = super::device_profile::producer_model();
+        if config::provider_for(config::get(), &model)
+            .is_some_and(|(provider, _)| crate::secrets::get(&provider.key_env).is_some())
+        {
+            handle.chart_model = Some(model);
+        }
+    }
+    handle
 }
 
 /// Start the agents on models and surroundings of the caller's choosing
@@ -110,6 +120,7 @@ pub fn spawn_with(
     let (inputs, inbox) = unbounded();
     let handle = Handle {
         inputs,
+        chart_model: None,
         status: Arc::new(Mutex::new(Status {
             heat: 0.5,
             ..Status::default()

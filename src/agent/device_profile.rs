@@ -180,17 +180,19 @@ pub fn write_device_profile(
     })
 }
 
-pub fn generate(name: &str, file: &Path) -> Result<(PathBuf, String), String> {
+pub fn producer_model() -> String {
     let cfg = crate::config::get();
-    let model = crate::config::role_model(
+    crate::config::role_model(
         cfg,
         &cfg.roles.producer,
         &crate::config::selectable_models(),
-    );
-    let mut backend =
-        crate::llm::backend::HttpBackend::for_model(&model, cfg).map_err(|e| e.to_string())?;
-    let path = from_file(&mut backend, name, file, &profile_dir())?;
-    Ok((path, model))
+    )
+}
+
+pub fn generate(model: &str, name: &str, file: &Path) -> Result<PathBuf, String> {
+    let mut backend = crate::llm::backend::HttpBackend::for_model(model, crate::config::get())
+        .map_err(|e| e.to_string())?;
+    from_file(&mut backend, name, file, &profile_dir())
 }
 
 fn new_path(dir: &Path, id: &str) -> Result<PathBuf, String> {
