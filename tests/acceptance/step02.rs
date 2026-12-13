@@ -61,7 +61,17 @@ pub fn load_instrument(app: &App, instrument: &str) {
     );
     app.expand_rail("browser");
     app.click(&app.by_id("track.0.select"));
-    app.click(&app.by_id(&format!("browser.instruments.{key}")));
+    // The Browser guards the row press against a change of destination.
+    // Wait for the window to show the selected track before pressing the row.
+    let row_id = format!("browser.instruments.{key}");
+    let row = app.until("the instrument row with track 0 selected", 10.0, |a| {
+        let tree = a.tree();
+        (tree.by_id("track.0.select")?.toggled == Some(true)).then_some(())?;
+        tree.by_id(&row_id)
+            .filter(|row| row.bounds.is_some() && !row.disabled)
+            .cloned()
+    });
+    app.click(&row);
     app.click(&app.by_id("browser.load"));
     until_running(app, instrument);
 }
