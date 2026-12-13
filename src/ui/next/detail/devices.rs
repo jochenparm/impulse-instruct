@@ -1,6 +1,7 @@
 //! The selected track's instrument and insert chain, in signal order.
 
 mod card;
+mod links;
 mod modulation;
 mod parameters;
 mod track;
@@ -263,7 +264,7 @@ impl Devices {
                 track::settings(ui, &chain, &mut self.settings);
             });
         });
-        let height = ui.available_height().clamp(
+        let height = (ui.available_height() - links::height(&devices)).clamp(
             tokens::DEVICE_CARD_HEIGHT - tokens::PARAM_ROW_HEIGHT,
             tokens::DEVICE_CARD_HEIGHT,
         );
@@ -310,74 +311,48 @@ impl Devices {
             .profiles
             .get(&chain.engine.data_dir, &d.plugin, Instant::now());
         let name = prefix(d.place);
-        // As wide as its knobs and modulators, and never narrower than its header needs.
-        let modulators = if d.modulators.is_empty() {
-            0.0
-        } else {
-            card::MODULATOR_WIDTH + tokens::SPACE_SM
-        };
-        let width = (self.params.grid_width(ui, d) + modulators).max(tokens::DEVICE_CARD_WIDTH);
-        let card = style::inner_card()
-            .shadow(tokens::CONTROL_SHADOW)
-            .show(ui, |ui| {
-                ui.set_width(width);
-                ui.set_height(height - (tokens::SPACE_SM + tokens::HAIRLINE) * 2.0);
-                ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                    card::header(ui, chain, d, &name, place, &mut self.params);
-                    ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-                        card::status(ui, chain, d, &name);
-                        ui.with_layout(Layout::left_to_right(Align::Min), |ui| {
-                            ui.vertical(|ui| {
-                                ui.set_width(width - modulators);
-                                if let Some(bank) = controls(chain.handle, d) {
-                                    self.params.show(
+        let bank = controls(chain.handle, d);
+        let margin = (tokens::SPACE_SM + tokens::HAIRLINE) * 2.0;
+        let card = ui
+            .vertical(|ui| {
+                ui.set_width(tokens::DEVICE_CARD_WIDTH + margin);
+                let mut origins = Vec::new();
+                let panel = style::inner_card()
+                    .shadow(tokens::CONTROL_SHADOW)
+                    .show(ui, |ui| {
+                        ui.set_width(tokens::DEVICE_CARD_WIDTH);
+                        ui.set_height(height - margin);
+                        card::header(ui, chain, d, &name, place, &mut self.params);
+                        ui.with_layout(Layout::bottom_up(Align::Max), |ui| {
+                            let status = card::status(ui, chain, d, &name);
+                            if let Some(bank) = &bank {
+                                ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                                    origins = self.params.show(
                                         ui,
                                         chain,
                                         d,
-                                        &bank,
+                                        bank,
                                         profile,
                                         &mut self.actions,
                                     );
-                                }
-                            });
-                            if d.modulators.is_empty() {
-                                return;
-                            }
-                            ScrollArea::vertical()
-                                .id_salt((&name, "modulators"))
-                                .show(ui, |ui| {
-                                    for (param, m) in &d.modulators {
-                                        let bank = controls(chain.handle, d);
-                                        let label =
-                                            bank.as_ref().and_then(|b| b.get(*param)).map_or_else(
-                                                || format!("parameter {param}"),
-                                                |p| p.name.clone(),
-                                            );
-                                        if card::modulator(
-                                            ui,
-                                            &format!("{name}.mod.{param}"),
-                                            &label,
-                                            m,
-                                            chain.color,
-                                        )
-                                        .clicked()
-                                        {
-                                            self.actions.modulation =
-                                                Some(modulation::Edit::parameter(
-                                                    chain.track,
-                                                    d,
-                                                    *param,
-                                                    label,
-                                                    m.clone(),
-                                                ));
-                                        }
-                                    }
                                 });
-                        });
+                            }
+                            status.rect
+                        })
+                        .inner
                     });
-                });
+                links::show(
+                    ui,
+                    chain,
+                    d,
+                    bank.as_deref(),
+                    &origins,
+                    panel.inner,
+                    &mut self.actions,
+                );
+                panel.response
             })
-            .response;
+            .inner;
         card.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Group, card.enabled(), &d.name));
         identify(&card, &format!("{name}.card"), &d.name);
         card
@@ -405,7 +380,12 @@ impl Devices {
                 _ => continue,
             };
             let id = format!("modulator.{}", modulation::key(m.target));
-            if card::modulator(ui, &id, &name, &m.modulator, chain.color).clicked() {
+            let card = card::modulator(ui, &id, &name, &m.modulator, chain.color);
+            let owner = modulation::Owner::of(track, m.target);
+            if kit::clicked_on(
+                &card,
+                (chain.view.epoch(), owner, m.target, m.modulator.clone()),
+            ) {
                 self.actions.modulation = Some(modulation::Edit::saved(
                     track,
                     m.target,

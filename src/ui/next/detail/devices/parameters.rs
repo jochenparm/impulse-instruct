@@ -126,6 +126,7 @@ fn norm(p: &ParamInfo, v: f64) -> f32 {
 }
 
 impl Panel {
+    /// Return the cable origins for modulated knobs actually visible in this frame.
     pub(super) fn show(
         &mut self,
         ui: &mut Ui,
@@ -134,13 +135,14 @@ impl Panel {
         bank: &Arc<Parameters>,
         profile: Option<&Profile>,
         actions: &mut Actions,
-    ) {
+    ) -> Vec<(u32, egui::Pos2)> {
+        let mut origins = Vec::new();
         let slot = device.place.slot();
         let base = prefix(device.place);
         let list = self.lists.entry(slot).or_default();
         if bank.info.is_empty() {
             ui.label("No parameters");
-            return;
+            return origins;
         }
         let mut changed = !std::sync::Weak::ptr_eq(&list.bank, &Arc::downgrade(bank));
         if list.all {
@@ -185,11 +187,14 @@ impl Panel {
                         ui.horizontal(|ui| {
                             for &id in ids.iter().skip(row * 4).take(4) {
                                 let p = bank.get(id).expect("reported parameter");
-                                ui.allocate_ui_with_layout(
+                                let knob = ui.allocate_ui_with_layout(
                                     egui::vec2(column, tokens::PARAM_ROW_HEIGHT),
                                     egui::Layout::top_down(egui::Align::Center),
                                     |ui| self.parameter(ui, chain, device, bank, p, actions),
                                 );
+                                if let Some(point) = knob.inner {
+                                    origins.push((p.id, point));
+                                }
                             }
                         });
                     }
@@ -204,16 +209,8 @@ impl Panel {
             egui::WidgetInfo::labeled(egui::Role::ScrollView, true, "Parameter grid")
         });
         crate::ui::probe::identify(&viewport, &format!("{base}.parameters.viewport"));
-    }
-
-    /// The width of the knob columns the device showed last, at most four.
-    pub(super) fn grid_width(&self, ui: &Ui, device: &Device) -> f32 {
-        let gap = ui.spacing().item_spacing.x;
-        let columns = self
-            .lists
-            .get(&device.place.slot())
-            .map_or(4, |l| l.visible.len().clamp(1, 4)) as f32;
-        columns * column(ui) + (columns - 1.0) * gap
+        origins.retain(|(_, point)| viewport.rect.contains(*point));
+        origins
     }
 
     /// Show every parameter with a search field, or the profile's first ones.
@@ -241,7 +238,7 @@ impl Panel {
         bank: &Arc<Parameters>,
         p: &ParamInfo,
         actions: &mut Actions,
-    ) {
+    ) -> Option<egui::Pos2> {
         let name = format!("{}.param.{}", prefix(device.place), p.id);
         let held = self
             .drag
@@ -401,7 +398,14 @@ impl Panel {
                     + 1
             ));
         }
-        response.on_hover_text(hint);
+        let rect = response.on_hover_text(hint).rect;
+        modulator.map(|_| {
+            let radius = tokens::KNOB_SIZE * 0.5;
+            egui::pos2(
+                rect.center().x + radius,
+                rect.bottom() - tokens::CAPTION - tokens::SPACE_XS - radius,
+            )
+        })
     }
 
     pub(in crate::ui::next) fn finish(&mut self, ui: &Ui, handle: &Handle) {
