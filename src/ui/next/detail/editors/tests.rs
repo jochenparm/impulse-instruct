@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    command::{NoteSpec, Session},
+    command::{NoteSpec, Session, digest::note_name},
     conductor::{ClockPorts, Done, View},
     ui::probe,
 };
@@ -71,33 +71,43 @@ fn frame_with_preview(
     events: Vec<Event>,
     upcoming: Option<&Clip>,
 ) -> probe::Snapshot {
-    clip_frame(context, handle, view, events, upcoming, |ui, data| {
-        let mut zoom = 1.0;
-        let id = egui::Id::unique("test.selection");
-        let mut selection =
-            ui.data_mut(|d| d.get_temp::<super::EditSelection>(id).unwrap_or_default());
-        match editors.mode {
-            Mode::Roll => editors.roll.show(
-                ui,
-                data,
-                &mut editors.viewport,
-                &mut zoom,
-                SIXTEENTH,
-                &mut selection,
-            ),
-            Mode::Steps => {
-                editors
-                    .steps
-                    .show(ui, data, &mut editors.viewport, &mut zoom, &mut selection)
+    clip_frame(
+        context,
+        handle,
+        view,
+        events,
+        upcoming,
+        &editors.auditions,
+        |ui, data| {
+            let mut zoom = 1.0;
+            let id = egui::Id::unique("test.selection");
+            let mut selection =
+                ui.data_mut(|d| d.get_temp::<super::EditSelection>(id).unwrap_or_default());
+            match editors.mode {
+                Mode::Roll => editors.roll.show(
+                    ui,
+                    data,
+                    &mut editors.viewport,
+                    &mut zoom,
+                    SIXTEENTH,
+                    &mut selection,
+                ),
+                Mode::Steps => {
+                    editors
+                        .steps
+                        .show(ui, data, &mut editors.viewport, &mut zoom, &mut selection)
+                }
+                Mode::Automation => editors.automation.show(
+                    ui,
+                    data,
+                    &mut editors.viewport,
+                    &mut zoom,
+                    &mut selection,
+                ),
             }
-            Mode::Automation => {
-                editors
-                    .automation
-                    .show(ui, data, &mut editors.viewport, &mut zoom, &mut selection)
-            }
-        }
-        ui.data_mut(|d| d.insert_temp(id, selection));
-    })
+            ui.data_mut(|d| d.insert_temp(id, selection));
+        },
+    )
 }
 
 fn clip_frame(
@@ -106,6 +116,7 @@ fn clip_frame(
     view: &View,
     events: Vec<Event>,
     upcoming: Option<&Clip>,
+    auditions: &keyboard::Outbox,
     mut draw: impl FnMut(&mut Ui, &ClipView<'_>),
 ) -> probe::Snapshot {
     let (track, clip) = view.session.project.clip(ClipId(1)).unwrap();
@@ -122,6 +133,7 @@ fn clip_frame(
         playhead: None,
         agent_preview: false,
         ghost_notes: &[],
+        auditions,
         upcoming,
         crowded: false,
     };
@@ -179,16 +191,24 @@ fn draw_confirmation_waits_for_the_displayed_note_before_setting_the_paste_curso
     let mut editors = Editors::default();
     editors.roll.tools.folded = true;
     let mut draw = |view: &View, events, selection: &mut EditSelection| {
-        clip_frame(&ctx, &handle, view, events, None, |ui, data| {
-            editors.roll.show(
-                ui,
-                data,
-                &mut editors.viewport,
-                &mut 1.0,
-                SIXTEENTH,
-                selection,
-            );
-        })
+        clip_frame(
+            &ctx,
+            &handle,
+            view,
+            events,
+            None,
+            &Default::default(),
+            |ui, data| {
+                editors.roll.show(
+                    ui,
+                    data,
+                    &mut editors.viewport,
+                    &mut 1.0,
+                    SIXTEENTH,
+                    selection,
+                );
+            },
+        )
     };
     let mut selection = EditSelection::default();
     let shown = handle.view();
@@ -506,10 +526,19 @@ fn header_frame(
     h: &Handle,
     events: Vec<Event>,
 ) -> probe::Snapshot {
-    clip_frame(context, h, &h.view(), events, None, |ui, data| {
-        header.name(ui, data);
-        header.length(ui, data);
-    })
+    let auditions = keyboard::Outbox::default();
+    clip_frame(
+        context,
+        h,
+        &h.view(),
+        events,
+        None,
+        &auditions,
+        |ui, data| {
+            header.name(ui, data);
+            header.length(ui, data);
+        },
+    )
 }
 
 fn center(tree: &probe::Snapshot, id: &str) -> Pos2 {
@@ -663,6 +692,7 @@ fn stale_key_choice(suffix: &str) {
             &handle.view(),
             events,
             None,
+            &Default::default(),
             |ui, data| {
                 tools.poll();
                 ui.horizontal(|ui| tools.show(ui, data));
@@ -856,16 +886,24 @@ fn pruning_a_deleted_roll_note_keeps_a_timeline_insertion() {
     let mut editors = Editors::default();
     let ctx = Context::default();
     ctx.enable_accesskit();
-    clip_frame(&ctx, &handle, &handle.view(), vec![], None, |ui, data| {
-        editors.roll.show(
-            ui,
-            data,
-            &mut editors.viewport,
-            &mut 1.0,
-            SIXTEENTH,
-            &mut selection,
-        );
-    });
+    clip_frame(
+        &ctx,
+        &handle,
+        &handle.view(),
+        vec![],
+        None,
+        &Default::default(),
+        |ui, data| {
+            editors.roll.show(
+                ui,
+                data,
+                &mut editors.viewport,
+                &mut 1.0,
+                SIXTEENTH,
+                &mut selection,
+            );
+        },
+    );
     assert!(selection.note_ids(clip).is_empty());
     assert_eq!(selection.cursor, expected);
 }
@@ -894,11 +932,19 @@ fn pruning_a_deleted_lane_point_keeps_a_timeline_insertion() {
     let ctx = Context::default();
     ctx.enable_accesskit();
     let empty = handle.view();
-    clip_frame(&ctx, &handle, &empty, vec![], None, |ui, data| {
-        editors
-            .automation
-            .show(ui, data, &mut editors.viewport, &mut 1.0, &mut selection);
-    });
+    clip_frame(
+        &ctx,
+        &handle,
+        &empty,
+        vec![],
+        None,
+        &Default::default(),
+        |ui, data| {
+            editors
+                .automation
+                .show(ui, data, &mut editors.viewport, &mut 1.0, &mut selection);
+        },
+    );
     selection.choose_insertion(&empty.session.project, 23_040);
     let initial_insertion = selection.cursor;
     transact(
@@ -910,21 +956,37 @@ fn pruning_a_deleted_lane_point_keeps_a_timeline_insertion() {
         }],
     );
     let original = handle.view();
-    clip_frame(&ctx, &handle, &original, vec![], None, |ui, data| {
-        editors
-            .automation
-            .show(ui, data, &mut editors.viewport, &mut 1.0, &mut selection);
-    });
+    clip_frame(
+        &ctx,
+        &handle,
+        &original,
+        vec![],
+        None,
+        &Default::default(),
+        |ui, data| {
+            editors
+                .automation
+                .show(ui, data, &mut editors.viewport, &mut 1.0, &mut selection);
+        },
+    );
     assert_eq!(
         selection.cursor, initial_insertion,
         "a newly available lane is a passive update"
     );
     editors.automation.select_on_open = true;
-    clip_frame(&ctx, &handle, &original, vec![], None, |ui, data| {
-        editors
-            .automation
-            .show(ui, data, &mut editors.viewport, &mut 1.0, &mut selection);
-    });
+    clip_frame(
+        &ctx,
+        &handle,
+        &original,
+        vec![],
+        None,
+        &Default::default(),
+        |ui, data| {
+            editors
+                .automation
+                .show(ui, data, &mut editors.viewport, &mut 1.0, &mut selection);
+        },
+    );
     assert_eq!(
         selection.point_ticks(clip, target),
         [a.tick].into_iter().collect()
@@ -939,11 +1001,19 @@ fn pruning_a_deleted_lane_point_keeps_a_timeline_insertion() {
             points: vec![b],
         }],
     );
-    clip_frame(&ctx, &handle, &handle.view(), vec![], None, |ui, data| {
-        editors
-            .automation
-            .show(ui, data, &mut editors.viewport, &mut 1.0, &mut selection);
-    });
+    clip_frame(
+        &ctx,
+        &handle,
+        &handle.view(),
+        vec![],
+        None,
+        &Default::default(),
+        |ui, data| {
+            editors
+                .automation
+                .show(ui, data, &mut editors.viewport, &mut 1.0, &mut selection);
+        },
+    );
     assert_eq!(selection.clip_paste_track(), Some(track));
     assert!(selection.point_ticks(clip, target).is_empty());
     assert_eq!(selection.cursor, expected);
@@ -1043,3 +1113,5 @@ fn the_drawn_playhead_follows_clip_time_across_splits_and_wraps() {
         assert!(((a + b) / 2.0 - expected).abs() <= f64::from(tokens::STROKE_WIDTH));
     }
 }
+
+mod keys;

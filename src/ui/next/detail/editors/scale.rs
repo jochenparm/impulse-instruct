@@ -227,30 +227,33 @@ fn choose_key(ui: &mut Ui, ctx: &ClipView<'_>, displayed: Option<Key>) -> Option
     chosen
 }
 
-pub(super) fn row_color(ctx: &ClipView<'_>, pitch: u8, keyboard: bool) -> Color32 {
+pub(super) fn row_color(ctx: &ClipView<'_>, pitch: u8) -> Color32 {
     if let Some(key) = ctx.key {
         if pitch % 12 == key.root {
-            return if keyboard {
-                ctx.color
-            } else {
-                tokens::GROUND.lerp_to_gamma(ctx.color, 0.3)
-            };
+            return tokens::GROUND.lerp_to_gamma(ctx.color, 0.3);
         }
         if music::note_in_scale(pitch, key.root, key.scale) {
-            return if keyboard {
-                tokens::CONTROL
-            } else {
-                tokens::RAISED
-            };
+            return tokens::RAISED;
         }
     } else if !black(pitch) {
-        return if keyboard {
-            tokens::CONTROL
-        } else {
-            tokens::PANEL
-        };
+        return tokens::PANEL;
     }
     tokens::GROUND
+}
+
+/// A piano key: the root in the track colour, keys of the scale lighter than the others.
+pub(super) fn key_color(key: Option<Key>, track: Color32, pitch: u8) -> Color32 {
+    let in_scale = match key {
+        Some(key) if pitch % 12 == key.root => return track,
+        Some(key) => music::note_in_scale(pitch, key.root, key.scale),
+        None => false,
+    };
+    match (black(pitch), in_scale) {
+        (true, false) => tokens::GROUND,
+        (true, true) => tokens::LINE_STRONG,
+        (false, false) => tokens::TEXT_MUTED,
+        (false, true) => tokens::TEXT,
+    }
 }
 
 pub(super) fn row_name(key: Option<Key>, pitch: u8) -> String {
@@ -264,4 +267,39 @@ pub(super) fn row_name(key: Option<Key>, pitch: u8) -> String {
         "outside scale"
     };
     format!("{name} · {degree}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keys_mark_the_root_and_light_the_scale_across_midi() {
+        let track = tokens::TRACKS[7].1;
+        for key in [
+            Key {
+                root: 2,
+                scale: Scale::Dorian,
+            },
+            Key {
+                root: 4,
+                scale: Scale::Major,
+            },
+        ] {
+            for pitch in 0..=127 {
+                let plain = key_color(None, track, pitch);
+                let white = !black(pitch);
+                assert_eq!(white, plain == tokens::TEXT_MUTED, "{pitch}");
+                assert_eq!(!white, plain == tokens::GROUND, "{pitch}");
+                let keyed = key_color(Some(key), track, pitch);
+                if pitch % 12 == key.root {
+                    assert_eq!(keyed, track);
+                } else if music::note_in_scale(pitch, key.root, key.scale) {
+                    assert!(keyed.r() > plain.r(), "{pitch} is in the scale");
+                } else {
+                    assert_eq!(keyed, plain, "{pitch} is outside the scale");
+                }
+            }
+        }
+    }
 }
