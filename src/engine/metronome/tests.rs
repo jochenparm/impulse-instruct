@@ -46,7 +46,9 @@ fn play(engine: &mut Engine, commands: &mut rtrb::Producer<ClockMsg>, bars: u8) 
 fn render(engine: &mut Engine, frames: usize) -> Vec<f32> {
     let mut out = vec![0.; frames * 3];
     engine.process(&mut out, 3, Duration::ZERO);
-    out.chunks_exact(3)
+    out.as_chunks::<3>()
+        .0
+        .iter()
         .map(|sample| {
             assert_eq!(sample[0], sample[1]);
             assert_eq!(sample[2], 0.);
