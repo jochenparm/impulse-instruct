@@ -1,24 +1,14 @@
 //! Only a musician can choose inputs or start and end a pass.
-use super::{
-    Author, Command, Performance, Project, Refusal, TrackId, invalid, writable, writable_track,
-};
+use super::{Author, Command, Performance, Project, Refusal, invalid, writable, writable_track};
 use crate::model::{Active, PPQ, ScenePass, Slot, SongTransport, TimelinePass, TimelineRecord};
 use crate::sequencer::song::{SongPlay, active_with_offset};
 use std::sync::Arc;
 
-fn recording_inputs<'a>(
-    project: &Project,
-    perf: &'a mut Performance,
-    author: &Author,
-    track: TrackId,
-) -> Result<&'a mut crate::model::Arming, Refusal> {
-    if !writable_track(project, author, track)?.is_midi() {
-        return invalid("choose a MIDI track for MIDI recording");
-    }
+fn recording_inputs(perf: &mut Performance) -> &mut crate::model::Arming {
     if let Some(id) = perf.record.take() {
         perf.arming.tracks.insert(id);
     }
-    Ok(&mut perf.arming)
+    &mut perf.arming
 }
 
 pub(super) fn apply(
@@ -33,6 +23,17 @@ pub(super) fn apply(
     }
     if perf.audition.is_some() {
         return invalid("stop auditioning the take before changing recording controls");
+    }
+    if matches!(
+        cmd,
+        Command::RecordScene { scene: Some(_) } | Command::RecordTimeline { start: Some(_) }
+    ) && perf
+        .arming
+        .tracks
+        .iter()
+        .any(|id| perf.arming.audio.contains_key(id))
+    {
+        return invalid("audio input monitoring is available, but this pass can only record MIDI");
     }
     if matches!(cmd, Command::RecordScene { scene: None }) {
         perf.scene_pass = None;
@@ -59,7 +60,14 @@ pub(super) fn apply(
             perf.arming.tracks.clear();
         }
         Command::ArmTrack { track, armed } => {
-            let arming = recording_inputs(project, perf, author, *track)?;
+            let owner = writable_track(project, author, *track)?;
+            let arming = recording_inputs(perf);
+            if owner.is_group() {
+                return invalid("a group cannot be armed");
+            }
+            if *armed && owner.is_audio() && !arming.audio.contains_key(track) {
+                return invalid("choose an audio input before arming this track");
+            }
             if *armed {
                 arming.tracks.insert(*track);
             } else {
@@ -68,7 +76,10 @@ pub(super) fn apply(
         }
         Command::SetRecordInput { track, input } => {
             use crate::model::{RecordInput, routing::MAX_NAME};
-            let arming = recording_inputs(project, perf, author, *track)?;
+            if !writable_track(project, author, *track)?.is_midi() {
+                return invalid("choose a MIDI track for MIDI recording");
+            }
+            let arming = recording_inputs(perf);
             if let RecordInput::Port { name } = input
                 && (name.trim().is_empty() || name.len() > MAX_NAME)
             {
@@ -79,6 +90,24 @@ pub(super) fn apply(
             arming.inputs.insert(*track, input.clone());
         }
 
+        Command::SetAudioInput { track, input } => {
+            if !writable_track(project, author, *track)?.is_audio() {
+                return invalid("choose an audio track for an audio input");
+            }
+            if let Some(input) = input {
+                if input.device.trim().is_empty()
+                    || input.device.contains('\0')
+                    || input.channel == 0
+                    || (input.stereo && input.channel == u16::MAX)
+                {
+                    return invalid("choose an audio device and a channel starting at 1");
+                }
+                perf.arming.audio.insert(*track, input.clone());
+            } else {
+                perf.arming.audio.remove(track);
+                perf.arming.tracks.remove(track);
+            }
+        }
         Command::SetRecordSettings { settings } => {
             if settings
                 .grid

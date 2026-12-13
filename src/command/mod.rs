@@ -791,6 +791,11 @@ pub enum Command {
         track: TrackId,
         input: crate::model::RecordInput,
     },
+    /// Choose an audio device, channel and monitor mode. Clearing the input disarms the track.
+    SetAudioInput {
+        track: TrackId,
+        input: Option<crate::model::AudioInput>,
+    },
     /// Set input quantization and how to record over a playing clip.
     SetRecordSettings {
         settings: crate::model::RecordSettings,
@@ -845,6 +850,7 @@ impl Command {
                 | Command::Record { .. }
                 | Command::ArmTrack { .. }
                 | Command::SetRecordInput { .. }
+                | Command::SetAudioInput { .. }
                 | Command::SetRecordSettings { .. }
                 | Command::AuditionTake { .. }
                 | Command::RecordScene { .. }
@@ -2052,6 +2058,7 @@ pub fn apply(
         Command::Record { .. }
         | Command::ArmTrack { .. }
         | Command::SetRecordInput { .. }
+        | Command::SetAudioInput { .. }
         | Command::SetRecordSettings { .. }
         | Command::RecordScene { .. }
         | Command::RecordTimeline { .. } => {
