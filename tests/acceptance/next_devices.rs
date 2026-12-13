@@ -5,6 +5,8 @@ use crate::app::{App, Opts, SINE};
 use crate::producer::{log_since, project, rev, submit};
 
 const OCTAVE: &str = "clap:kapellmeister.test.octave";
+const DELAY: &str = "clap:kapellmeister.test.delay";
+const PLAIN: &str = "clap:kapellmeister.test.plain";
 
 #[test]
 #[ignore = "drives Browser drops into Scenes on a virtual display"]
@@ -115,6 +117,57 @@ fn ci_next_held_browser_insert() {
         (project(a)["tracks"][0]["inserts"][0]["plugin"] == OCTAVE).then_some(())
     });
     assert_eq!(rev(&app), created + 1);
+
+    // Both drags end on the same visible gap, but Undo can replace the
+    // neighbouring devices with new instances carrying the very same IDs.
+    let undo = || assert_eq!(app.post("/api/undo", json!({})).0, 200);
+    undo();
+    let insert =
+        |plugin| json!({"cmd":"add_insert","strip":{"kind":"track","track":0},"plugin":plugin});
+    let pair = || submit(&app, json!([insert(DELAY), insert(PLAIN)]));
+    pair();
+    let original = project(&app)["tracks"][0]["inserts"].clone();
+    let delay = format!("insert.{}.title", original[0]["id"]);
+    let plain = format!("insert.{}.title", original[1]["id"]);
+    let gap = || {
+        app.until("Delay and Plain drawn before the drop slot", 5.0, |a| {
+            let tree = a.tree();
+            (tree.by_id(&delay)?.name()? == "KM Test Delay"
+                && tree.by_id(&plain)?.name()? == "KM Test Plain")
+                .then_some(())?;
+            tree.by_id("device.chain.end")?.bounds
+        })
+    };
+    for source in [format!("browser.effects.{PLAIN}"), delay.clone()] {
+        let [left, top, right, bottom] = gap();
+        let (tx, ty) = ((left + right) / 2.0, (top + bottom) / 2.0);
+        let from = app.by_id(&source);
+        let (x, y) = from.center().unwrap();
+        let mut replaced = 0;
+        app.drag_then(&from, tx - x, ty - y, || {
+            undo();
+            app.until("the original devices disappear", 5.0, |a| {
+                a.tree().by_id(&delay).is_none().then_some(())
+            });
+            pair();
+            let [l, t, r, b] = gap();
+            assert!(
+                l < tx && tx < r && t < ty && ty < b,
+                "the release must hit the new slot"
+            );
+            assert_eq!(project(&app)["tracks"][0]["inserts"], original);
+            replaced = rev(&app);
+        });
+        // A later edit drains the release through the conductor.
+        submit(&app, json!([{"cmd":"set_tempo","bpm":135}]));
+        assert_eq!(project(&app)["tracks"][0]["inserts"], original, "{source}");
+        assert_eq!(
+            rev(&app),
+            replaced + 1,
+            "an old drag must not add an undo step"
+        );
+        undo();
+    }
 }
 
 #[test]
@@ -179,8 +232,6 @@ fn ci_next_device_chain() {
     let app = App::start(Opts::default());
     app.expand_rail("browser");
     app.fullscreen();
-    const DELAY: &str = "clap:kapellmeister.test.delay";
-    const PLAIN: &str = "clap:kapellmeister.test.plain";
     submit(
         &app,
         json!([
@@ -391,14 +442,29 @@ fn ci_next_device_chain() {
         (a.tree().by_id("modulator.minimum")?.value.as_deref()? == "0.125").then_some(())
     });
     click("modulator.remove");
-    app.until("the refreshed modulator is removed", 5.0, |a| {
-        // The project leaves out an empty list of modulators.
-        project(a)
-            .get("modulators")
-            .is_none_or(|m| m.as_array().is_some_and(Vec::is_empty))
-            .then_some(())
+    // Removing the modulator can narrow the instrument and shift every insert.
+    // Hit testing still uses the previous frame when the new bounds first appear.
+    let mut previous = None;
+    let options = app.until("the insert menu button settles after removal", 5.0, |a| {
+        let tree = a.tree();
+        if tree.by_id("device.0.mod.1").is_some()
+            || tree.by_id("modulator.remove").is_some()
+            || !project(a)
+                .get("modulators")
+                .is_none_or(|m| m.as_array().is_some_and(Vec::is_empty))
+        {
+            previous = None;
+            return None;
+        }
+        let button = tree.by_id(&format!("insert.{plain}.options"))?;
+        let bounds = button.bounds?;
+        let settled = previous
+            .replace((tree.frame, bounds))
+            .is_some_and(|(frame, rect)| frame < tree.frame && rect == bounds);
+        (settled && !button.disabled && a.client_contains(bounds, tree.pixels_per_point))
+            .then(|| button.clone())
     });
-    click(&format!("insert.{plain}.options"));
+    app.click(&options);
     click(&format!("insert.{plain}.remove"));
     app.until("the chain retains just the bypassed delay", 5.0, |a| {
         let p = project(a);
