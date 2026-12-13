@@ -26,6 +26,8 @@ The Producer can list projects and set a checkpoint, open, start or duplicate on
 
 ## Editing and playback
 
+In **Scenes**, drag an instrument or effect from the Browser onto a track header to load it there. Drop it on the line between columns to create a track with that device. One Undo removes both.
+
 In **Scenes** or **Timeline**, select a track to open its **Device chain** in Detail. Use **+** to choose an instrument. On its card, **Open editor** opens the plugin window and **All parameters** lets you search by name or group. Drag a knob to hear the change. Releasing it creates one undo step. Ctrl+click an instrument knob, or right-click it and choose **Lock for agents**. To lock a track or clip in **Scenes**, open the track header’s menu or right-click the clip cell and choose **Lock**. Ctrl+Z undoes and Ctrl+Shift+Z redoes. The transport sets the tempo, the time signature and the swing. At 100 % swing the off-beat sixteenth sits at three quarters of its pair.
 
 Undo, Redo and Go To keep a native editor open while the same plugin instance occupies its slot. Removing or replacing that instance closes its window. A project switch or app close shuts the editors to capture their sounds. If the operation is abandoned, each editor reopens if its original instance still owns the slot in the same project.

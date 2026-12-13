@@ -1,0 +1,308 @@
+//! A Browser drop belongs to the displayed track, or both sides of the gap.
+//! The drop point is the release position even if the pointer has moved since.
+use super::{
+    Created, Done, DragPayload, EditSelection, Frame, Project, Refusal, Workspace, named, t,
+};
+use crate::ui::next::devices;
+use egui::{DragAndDrop, PointerButton, Pos2, Rect, Stroke, Ui, pos2};
+use std::sync::{Arc, Weak};
+
+pub(super) struct Grid {
+    pub bounds: Rect,
+    pub first: f32,
+    pub header_end: f32,
+    pub pitch: f32,
+}
+
+#[derive(Debug, PartialEq)]
+enum Target {
+    Gap(usize),
+    Header(usize),
+}
+
+impl Grid {
+    fn seam(&self, index: usize) -> f32 {
+        (self.first + self.pitch * index as f32 - t::SPACE_XS * 0.5).max(self.first)
+    }
+
+    fn header(&self, index: usize) -> Rect {
+        let start = self.first + self.pitch * index as f32;
+        Rect::from_min_max(
+            pos2(start, self.bounds.top()),
+            pos2(start + self.pitch - t::SPACE_XS, self.header_end),
+        )
+    }
+
+    fn target(&self, pos: Pos2, tracks: usize) -> Option<Target> {
+        if !self.bounds.contains(pos) {
+            return None;
+        }
+        let column = (pos.x - self.first + t::SPACE_XS * 0.5) / self.pitch;
+        let gap = column.round() as usize;
+        if gap <= tracks && (pos.x - self.seam(gap)).abs() <= t::SPACE_SM {
+            return Some(Target::Gap(gap));
+        }
+        let track = column.floor() as usize;
+        (track < tracks && self.header(track).contains(pos)).then_some(Target::Header(track))
+    }
+
+    fn show(&self, ui: &Ui, target: &Target, valid: bool) {
+        let ink = if valid { t::HEAT } else { t::METER_CLIP };
+        let stroke = Stroke::new(t::STROKE_WIDTH, ink);
+        let painter = ui.painter_at(self.bounds);
+        match *target {
+            Target::Gap(gap) => {
+                let x = self.seam(gap).max(self.bounds.left() + t::HAIRLINE);
+                let top = self.bounds.top();
+                painter.vline(x, self.bounds.y_range(), stroke);
+                let span = x - t::SPACE_SM..=x + t::SPACE_SM;
+                painter.hline(span, top + t::HAIRLINE, stroke);
+                let id = format!("scenes.track.gap.{gap}");
+                let rect = self
+                    .bounds
+                    .with_min_x(x - t::SPACE_SM)
+                    .with_max_x(x + t::SPACE_SM);
+                let r = ui.interact(
+                    rect.intersect(self.bounds),
+                    ui.make_persistent_id(&id),
+                    egui::Sense::hover(),
+                );
+                r.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::Role::Label, valid, "Create track here")
+                });
+                named(r, &id);
+            }
+            Target::Header(index) => {
+                painter.rect_stroke(
+                    self.header(index),
+                    t::RADIUS_INNER,
+                    stroke,
+                    egui::StrokeKind::Inside,
+                );
+            }
+        }
+    }
+}
+
+type Reply = crossbeam_channel::Receiver<Result<Done, Refusal>>;
+
+#[derive(Clone, Default)]
+pub(super) struct PluginDrag {
+    source: Weak<DragPayload>,
+    order: Vec<Arc<()>>,
+    pending: Option<(EditSelection, Reply)>,
+    pub error: Option<String>,
+}
+
+impl PluginDrag {
+    fn valid(&self, project: &Project, target: &Target) -> bool {
+        let same = |i: usize| match (self.order.get(i), project.tracks.get(i)) {
+            (Some(old), Some(now)) => Arc::ptr_eq(old, &now.allocation),
+            (None, None) => true,
+            _ => false,
+        };
+        match *target {
+            Target::Gap(index) => same(index) && index.checked_sub(1).is_none_or(same),
+            Target::Header(index) => same(index),
+        }
+    }
+
+    pub fn show(&mut self, ui: &Ui, ws: &Workspace, frame: &Frame<'_>, grid: Grid) {
+        let Some(payload) = DragAndDrop::payload::<DragPayload>(ui.ctx()) else {
+            self.order.clear();
+            return;
+        };
+        let DragPayload::Plugin(plugin) = &*payload else {
+            return;
+        };
+        let project = frame.project;
+        if !self.source.ptr_eq(&Arc::downgrade(&payload)) {
+            self.source = Arc::downgrade(&payload);
+            self.order = project
+                .tracks
+                .iter()
+                .map(|t| t.allocation.clone())
+                .collect();
+            self.error = None;
+        }
+        let (position, released) = ui.input(|input| {
+            let up = input.events.iter().find_map(|e| match e {
+                egui::Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    ..
+                } => Some(*pos),
+                _ => None,
+            });
+            (up.or_else(|| input.pointer.interact_pos()), up.is_some())
+        });
+        let Some(pos) = position else { return };
+        let Some(target) = grid.target(pos, project.tracks.len()) else {
+            return;
+        };
+        if ui.ctx().layer_id_at(pos) != Some(ui.layer_id()) {
+            return;
+        }
+        let valid = self.valid(project, &target);
+        grid.show(ui, &target, valid);
+        if !released {
+            return;
+        }
+        DragAndDrop::clear_payload(ui.ctx());
+        if !valid {
+            self.error = Some("The track layout changed. Drop the plugin again.".into());
+            return;
+        }
+        let registry = &ws.engine.registry;
+        let epoch = frame.view.epoch();
+        let reply = match target {
+            Target::Gap(gap) => {
+                devices::drop_between_tracks(frame.handle, epoch, project, registry, gap, plugin)
+            }
+            Target::Header(index) => {
+                let track = &project.tracks[index];
+                let id = track.id;
+                let allocation = track.allocation.clone();
+                devices::drop_on_track(project, registry, id, plugin).map(|edit| {
+                    frame.handle.submit_checked(
+                        epoch,
+                        edit.transaction(),
+                        "The destination track changed. Drop the plugin again.",
+                        move |p| {
+                            p.track(id)
+                                .is_some_and(|t| Arc::ptr_eq(&t.allocation, &allocation))
+                        },
+                    )
+                })
+            }
+        };
+        match reply {
+            Some(reply) => self.pending = Some((ws.selection.clone(), reply)),
+            None => self.error = Some("Cannot place that plugin here.".into()),
+        }
+    }
+
+    pub fn poll(
+        &mut self,
+        handle: &super::Handle,
+        epoch: u64,
+        selection: &mut EditSelection,
+    ) -> bool {
+        let Some((selected, reply)) = self.pending.take() else {
+            return false;
+        };
+        let done = match reply.try_recv() {
+            Err(crossbeam_channel::TryRecvError::Empty) => {
+                self.pending = Some((selected, reply));
+                return false;
+            }
+            Err(crossbeam_channel::TryRecvError::Disconnected) => return false,
+            Ok(Err(why)) => {
+                self.error = Some(why.to_string());
+                return false;
+            }
+            Ok(Ok(done)) => done,
+        };
+        // Publication can follow the captured frame. Undo and a fresh
+        // allocation can also have reused this ID before we poll.
+        let current = handle.view();
+        if let Some(Created::Track(id)) = done.created.first()
+            && *selection == selected
+            && let Some(installed) = done.committed_tracks.iter().find(|t| t.id == *id)
+            && current.epoch() == epoch
+            && let Some(track) = current.session.project.track(*id)
+            && Arc::ptr_eq(&track.allocation, &installed.allocation)
+        {
+            selection.reconcile(|s| s.track(*id));
+            return true;
+        }
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        command::{At, Author, Command, Session, Transaction},
+        conductor,
+        model::TrackId,
+    };
+    use std::time::Duration;
+
+    #[test]
+    fn only_visible_gaps_and_live_headers_receive_the_plugin() {
+        let mut grid = Grid {
+            bounds: Rect::from_min_max(pos2(200., 40.), pos2(850., 600.)),
+            first: 200.,
+            header_end: 70.,
+            pitch: t::SCENE_TRACK_WIDTH + t::SPACE_XS,
+        };
+        assert_eq!(grid.target(pos2(201., 55.), 0), Some(Target::Gap(0)));
+        assert_eq!(grid.target(pos2(199., 55.), 2), None);
+        assert_eq!(
+            grid.target(grid.header(1).center(), 2),
+            Some(Target::Header(1))
+        );
+        assert_eq!(grid.target(grid.header(2).center(), 2), None);
+        assert_eq!(
+            grid.target(pos2(grid.seam(2), 300.), 2),
+            Some(Target::Gap(2))
+        );
+        assert_eq!(grid.target(pos2(grid.header(1).center().x, 300.), 2), None);
+        grid.first -= grid.pitch;
+        assert_eq!(grid.target(grid.header(0).center(), 2), None);
+        assert_eq!(
+            grid.target(grid.header(1).center(), 2),
+            Some(Target::Header(1))
+        );
+        assert_eq!(
+            grid.target(pos2(grid.seam(2), 50.), 2),
+            Some(Target::Gap(2))
+        );
+    }
+
+    #[test]
+    fn a_late_reply_cannot_select_a_reused_track_or_replace_a_new_selection() {
+        const WAIT: Duration = Duration::from_secs(3);
+        let (handle, _ports, _) = conductor::spawn(Session::default(), Box::new(|_| true));
+        let epoch = handle.view().epoch();
+        let create = || Transaction {
+            at: At::Now,
+            author: Author::User,
+            label: "Create".into(),
+            cmds: vec![Command::AddTrack {
+                name: "Sine".into(),
+                role: None,
+            }],
+        };
+        handle.submit(create()).recv_timeout(WAIT).unwrap().unwrap();
+        let done = handle
+            .submit_checked(epoch, create(), "gap changed", |_| true)
+            .recv_timeout(WAIT)
+            .unwrap()
+            .unwrap();
+        let poll = |selection: &mut EditSelection| {
+            let (send, reply) = crossbeam_channel::bounded(1);
+            send.send(Ok(done.clone())).unwrap();
+            let mut drop = PluginDrag {
+                pending: Some((EditSelection::default(), reply)),
+                ..Default::default()
+            };
+            drop.poll(&handle, epoch, selection)
+        };
+        let mut selection = EditSelection::default();
+        assert!(poll(&mut selection));
+        assert_eq!(selection.focus, super::super::Selection::Track(TrackId(1)));
+        selection.track(TrackId(0));
+        assert!(!poll(&mut selection));
+        assert_eq!(selection.focus, super::super::Selection::Track(TrackId(0)));
+        assert!(handle.undo().recv_timeout(WAIT).unwrap().is_some());
+        handle.submit(create()).recv_timeout(WAIT).unwrap().unwrap();
+        assert!(handle.view().session.project.track(TrackId(1)).is_some());
+        selection.clear();
+        assert!(!poll(&mut selection));
+        assert_eq!(selection, EditSelection::default());
+    }
+}

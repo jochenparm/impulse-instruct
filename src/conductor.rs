@@ -77,7 +77,7 @@ pub struct Done {
     pub(crate) added_note: Option<u32>,
     /// Absolute tick of the snapshot switch, or None for an immediate commit.
     pub landing_bar: Option<u64>,
-    /// Agent turns bind follow-ups to the assignments and instruments they just installed.
+    /// Agent follow-ups and checked track creation bind to the installed allocations.
     pub(crate) committed_tracks: Vec<Arc<Track>>,
     /// Tracks whose instrument allocation was created by this transaction.
     pub(crate) installed_instruments: BTreeSet<TrackId>,
@@ -3129,7 +3129,13 @@ impl Conductor {
             }
             Done {
                 rev: self.session.project.rev,
-                committed_tracks: if expect.is_some() {
+                committed_tracks: if expect.is_some()
+                    || (matches.is_some()
+                        && applied
+                            .created
+                            .iter()
+                            .any(|entry| matches!(entry, Created::Track(_))))
+                {
                     self.session.project.tracks.clone()
                 } else {
                     Vec::new()
