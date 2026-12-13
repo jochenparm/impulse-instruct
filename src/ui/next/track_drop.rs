@@ -5,7 +5,7 @@ use crate::{
     command::{Created, Refusal},
     conductor::{Done, Handle},
     engine::registry::Registry,
-    model::Project,
+    model::{Project, Track},
     ui::probe,
 };
 use egui::{DragAndDrop, PointerButton, Pos2, Rect, Stroke, Ui, pos2};
@@ -13,6 +13,7 @@ use std::sync::{Arc, Weak};
 
 pub(super) struct Frame<'a> {
     pub project: &'a Project,
+    pub visible: &'a [Arc<Track>],
     pub epoch: u64,
     pub handle: &'a Handle,
     pub registry: &'a Registry,
@@ -115,8 +116,8 @@ pub(super) struct PluginDrag {
 }
 
 impl PluginDrag {
-    fn valid(&self, project: &Project, target: &Target) -> bool {
-        let same = |i: usize| match (self.order.get(i), project.tracks.get(i)) {
+    fn valid(&self, visible: &[Arc<Track>], target: &Target) -> bool {
+        let same = |i: usize| match (self.order.get(i), visible.get(i)) {
             (Some(old), Some(now)) => Arc::ptr_eq(old, &now.allocation),
             (None, None) => true,
             _ => false,
@@ -138,11 +139,7 @@ impl PluginDrag {
         let project = frame.project;
         if !self.source.ptr_eq(&Arc::downgrade(&payload)) {
             self.source = Arc::downgrade(&payload);
-            self.order = project
-                .tracks
-                .iter()
-                .map(|t| t.allocation.clone())
-                .collect();
+            self.order = frame.visible.iter().map(|t| t.allocation.clone()).collect();
             self.error = None;
         }
         let (position, released) = ui.input(|input| {
@@ -162,7 +159,7 @@ impl PluginDrag {
             return;
         }
         let target = match &area {
-            Area::Scenes(grid) => grid.target(pos, project.tracks.len()),
+            Area::Scenes(grid) => grid.target(pos, frame.visible.len()),
             Area::Timeline { headers, append } => {
                 if append.contains(pos) {
                     Some(Target::Gap(headers.len()))
@@ -177,7 +174,7 @@ impl PluginDrag {
         let Some(target) = target else {
             return;
         };
-        let valid = self.valid(project, &target);
+        let valid = self.valid(frame.visible, &target);
         match area {
             Area::Scenes(grid) => grid.show(ui, &target, valid),
             Area::Timeline { headers, append } => {
@@ -205,10 +202,16 @@ impl PluginDrag {
         let epoch = frame.epoch;
         let reply = match target {
             Target::Gap(gap) => {
+                // A folded group can hide several project tracks before this gap.
+                let gap = frame
+                    .visible
+                    .get(gap)
+                    .and_then(|next| project.tracks.iter().position(|t| t.id == next.id))
+                    .unwrap_or(project.tracks.len());
                 devices::drop_between_tracks(frame.handle, epoch, project, registry, gap, plugin)
             }
             Target::Header(index) => {
-                let track = &project.tracks[index];
+                let track = &frame.visible[index];
                 let id = track.id;
                 let allocation = track.allocation.clone();
                 devices::drop_on_track(project, registry, id, plugin).map(|edit| {

@@ -118,6 +118,66 @@ impl Grid {
 }
 
 #[test]
+fn held_group_launch_does_not_transfer_to_a_new_scene_with_the_same_clips() {
+    let grid = Grid::new();
+    grid.apply(transaction(
+        "Group",
+        json!([{"cmd":"group_tracks","tracks":[TRACK.0],"name":"Keys"}]),
+    ));
+    let id = grid.handle.view().session.project.next_id;
+    let add_scene = || {
+        grid.apply(transaction(
+            "Scene",
+            json!([
+                {"cmd":"add_scene","name":"Hook"},
+                {"cmd":"set_scene_clip","scene":id,"track":TRACK.0,"clip":PULSE.0}
+            ]),
+        ))
+    };
+    let rect = Rect::from_min_size(pos2(40., 40.), vec2(180., 64.));
+    let paint = |events| {
+        let view = grid.handle.view();
+        let project = view.project_at(0.);
+        let frame = Frame {
+            view: &view,
+            project,
+            tick: 0,
+            playing: false,
+            slot: None,
+            sections: None,
+            section_at: None,
+            queued_at: None,
+            handle: &grid.handle,
+            at: At::NextBar,
+            created: Default::default(),
+        };
+        grid.screen.frame(events, |ui| {
+            group(
+                ui,
+                rect,
+                project.scene(SceneId(id)).unwrap(),
+                &project.tracks[0],
+                &frame,
+                &project.tracks[1..],
+            );
+        });
+    };
+    add_scene();
+    paint(vec![]);
+    paint(press(rect.center()));
+    assert_eq!(
+        grid.handle.undo().recv_timeout(WAIT).unwrap().as_deref(),
+        Some("Scene")
+    );
+    add_scene();
+    paint(release(rect.center()));
+    grid.assert_transport(None);
+    paint(press(rect.center()));
+    paint(release(rect.center()));
+    grid.assert_transport(Some(PULSE));
+}
+
+#[test]
 fn held_launch_refuses_a_recreated_clip_and_a_fresh_press_launches_it() {
     let mut grid = Grid::new();
     let pos = grid.press_launch("Launch Pulse");

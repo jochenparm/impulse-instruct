@@ -1088,6 +1088,7 @@ mod tests {
             engine: crate::api::EngineApi::default(),
             agent,
             selection: Default::default(),
+            groups: Default::default(),
             clipboard: Default::default(),
             editors: Default::default(),
             gallery: Default::default(),

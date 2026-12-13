@@ -216,6 +216,7 @@ fn gate_keyboard_reuse(replace: bool) {
         engine,
         agent,
         selection: Default::default(),
+        groups: Default::default(),
         clipboard: Default::default(),
         gallery: Default::default(),
         studio: Default::default(),

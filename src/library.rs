@@ -110,7 +110,7 @@ fn lock<T>(cell: &Mutex<T>) -> MutexGuard<'_, T> {
 
 // Undo can free a track number. Keep the allocation alive from the painted
 // button through a file read and the conductor commit. A rename is harmless.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub(crate) struct Destination {
     id: TrackId,
     allocation: Arc<()>,

@@ -15,6 +15,7 @@ pub(crate) enum Action {
     Copy,
     Paste,
     Duplicate,
+    Group,
     Split,
     Join,
     SelectNotes,
@@ -106,6 +107,7 @@ impl Action {
             Self::Copy => ("Edit", "edit.copy", "Copy", key(CMD, Key::C)),
             Self::Paste => ("Edit", "edit.paste", "Paste", key(CMD, Key::V)),
             Self::Duplicate => ("Edit", "edit.duplicate", "Duplicate", key(CMD, Key::D)),
+            Self::Group => ("Edit", "edit.group", "Group tracks", key(CMD, Key::G)),
             Self::Split => ("Edit", "edit.split", "Split placements", key(CMD, Key::E)),
             Self::Join => ("Edit", "edit.join", "Join placements", key(CMD, Key::J)),
             Self::SelectNotes => (
@@ -273,6 +275,7 @@ const ACTIONS: &[Action] = &[
     Action::Copy,
     Action::Paste,
     Action::Duplicate,
+    Action::Group,
     Action::Split,
     Action::Join,
     Action::SelectNotes,

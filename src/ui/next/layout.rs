@@ -142,7 +142,9 @@ pub(super) fn show(
             )
             .size_range(fitted(DETAIL_HEIGHT, root.available_height() * 0.6))
             .frame(style::panel())
-            .show(root, |ui| scenes::mixer(ui, workspace, frame_view));
+            .show(root, |ui| {
+                scenes::mixer(ui, workspace, frame_view, state.mixer_devices)
+            });
         state.mixer_height = Some(response.response.rect.height());
         identify_splitter(root, "mixer", "Resize mixer", "panel.mixer.resize");
     } else if state.detail && active.supports_detail() {

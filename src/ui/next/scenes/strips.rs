@@ -122,11 +122,19 @@ struct Mixer<'a> {
     project: &'a Project,
     view: &'a View,
     levels: Vec<Level>,
-    workspace: &'a Workspace,
+    workspace: &'a mut Workspace,
     edits: Edits,
+    devices: bool,
+    grouped: bool,
+    tree: &'a crate::model::TrackTree,
 }
 
-pub(in super::super) fn mixer(ui: &mut Ui, workspace: &mut Workspace, frame_view: &Arc<View>) {
+pub(in super::super) fn mixer(
+    ui: &mut Ui,
+    workspace: &mut Workspace,
+    frame_view: &Arc<View>,
+    devices: bool,
+) {
     let epoch = frame_view.epoch();
     let key = ui.make_persistent_id("channel-gestures");
     let frame = ui.ctx().cumulative_frame_nr();
@@ -139,7 +147,8 @@ pub(in super::super) fn mixer(ui: &mut Ui, workspace: &mut Workspace, frame_view
     edits.epoch = epoch;
     edits.frame = frame;
     let project = frame_view.project_at(workspace.handle.clock().1);
-    let channels = project.tracks.len() + project.buses.len();
+    let order = workspace.groups.rows(project);
+    let channels = order.tracks.len() + project.buses.len();
     let mut mixer = Mixer {
         project,
         view: frame_view,
@@ -151,6 +160,15 @@ pub(in super::super) fn mixer(ui: &mut Ui, workspace: &mut Workspace, frame_view
             .unwrap_or_default(),
         workspace,
         edits,
+        grouped: project.tracks.iter().any(|t| t.is_group()),
+        devices: devices
+            && (project
+                .tracks
+                .iter()
+                .any(|t| t.instrument.is_some() || !t.inserts.is_empty())
+                || project.buses.iter().any(|b| !b.inserts.is_empty())
+                || !project.master.inserts.is_empty()),
+        tree: &order.tree,
     };
     let area = ui.available_rect_before_wrap();
     let gap = t::SPACE_XS;
@@ -179,13 +197,14 @@ pub(in super::super) fn mixer(ui: &mut Ui, workspace: &mut Workspace, frame_view
                 let origin = ui.max_rect().min;
                 ui.set_min_size(vec2(extent, strip_size.y));
                 for index in visible(viewport.left(), viewport.width(), pitch, channels) {
-                    let channel = project
-                        .tracks
-                        .get(index)
-                        .map(Channel::Track)
-                        .unwrap_or_else(|| {
-                            Channel::Bus(&project.buses[index - project.tracks.len()])
-                        });
+                    let channel =
+                        order
+                            .tracks
+                            .get(index)
+                            .map(Channel::Track)
+                            .unwrap_or_else(|| {
+                                Channel::Bus(&project.buses[index - order.tracks.len()])
+                            });
                     let rect = Rect::from_min_size(
                         origin + egui::Vec2::X * pitch * index as f32,
                         strip_size,
@@ -194,6 +213,7 @@ pub(in super::super) fn mixer(ui: &mut Ui, workspace: &mut Workspace, frame_view
                         selected = Some(track);
                     }
                 }
+                order.brackets(ui, origin, pitch);
             });
         probe::mark(
             &row,
@@ -209,13 +229,98 @@ pub(in super::super) fn mixer(ui: &mut Ui, workspace: &mut Workspace, frame_view
         mixer.edits.drag = None;
     }
     ui.data_mut(|d| d.insert_temp(key, mixer.edits));
-    if let Some(id) = selected {
-        workspace.selection.track(id);
+    if let Some(track) = selected.and_then(|id| project.track(id)) {
+        workspace.selection.header(ui, track);
     }
     ui.advance_cursor_after_rect(area);
 }
 
 impl Mixer<'_> {
+    fn devices_row(&self, ui: &mut Ui, base: &str, channel: Channel<'_>) {
+        let (instrument, inserts) = match channel {
+            Channel::Track(t) => (t.instrument.as_ref().map(|s| s.plugin.as_str()), &t.inserts),
+            Channel::Bus(b) => (None, &b.inserts),
+            Channel::Master => (None, &self.project.master.inserts),
+        };
+        let plugins = self.workspace.engine.registry.list();
+        let mut names = instrument
+            .into_iter()
+            .chain(inserts.iter().map(|i| i.plugin.as_str()))
+            .map(|key| {
+                plugins
+                    .iter()
+                    .find(|p| p.key == key)
+                    .map_or(key, |p| p.desc.name.as_str())
+            })
+            .collect::<Vec<_>>()
+            .join(" · ");
+        if names.is_empty() {
+            names.push('—');
+        }
+        let row = ui.add(egui::Label::new(RichText::new(&names).size(t::CAPTION)).truncate());
+        named(row, &format!("{base}.devices")).on_hover_text(names);
+    }
+
+    fn destination(&mut self, ui: &mut Ui, tr: &Arc<Track>, base: &str) {
+        let project = self.project;
+        let span = &self.tree[&tr.id].range;
+        let dest = tr
+            .parent
+            .and_then(|id| project.track(id))
+            .map_or("Master", |t| t.name.as_str());
+        let target = format!("{base}.output");
+        let mut change = None;
+        let menu = egui::ComboBox::from_id_salt(&target)
+            .width(ui.available_width())
+            .truncate()
+            .selected_text(format!("→ {dest}"))
+            .show_ui(ui, |ui| {
+                let mut item = |group: Option<&Arc<Track>>| {
+                    let id = group.map(|t| t.id);
+                    let name = group.map_or("Master", |t| t.name.as_str());
+                    let tag = id.map_or_else(|| "master".to_owned(), |id| id.0.to_string());
+                    let click = named(
+                        ui.selectable_label(id == tr.parent, name),
+                        &format!("{target}.{tag}"),
+                    );
+                    if kit::clicked_on(
+                        &click,
+                        (
+                            self.view.epoch(),
+                            Owner::Track(tr.clone()),
+                            group.map(|g| Owner::Track(g.clone())),
+                        ),
+                    ) && id != tr.parent
+                    {
+                        change = Some(id);
+                        ui.close();
+                    }
+                };
+                item(None);
+                for group in project
+                    .tracks
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, g)| g.is_group() && !span.contains(i))
+                    .map(|(_, g)| g)
+                {
+                    item(Some(group));
+                }
+            });
+        probe::identify(&menu.response, &target);
+        if let Some(group) = change {
+            self.workspace.group_edit(
+                self.view,
+                project,
+                "Route track",
+                Command::SetTrackGroup {
+                    track: tr.id,
+                    group,
+                },
+            );
+        }
+    }
+
     fn strip(&mut self, ui: &mut Ui, rect: Rect, channel: Channel<'_>) -> Option<TrackId> {
         let (base, name, accent, gain, source, owner) = match channel {
             Channel::Track(tr) => (
@@ -275,6 +380,17 @@ impl Mixer<'_> {
                 } else {
                     top
                 };
+                let grouped = self.grouped;
+                let top =
+                    top + if self.devices {
+                        t::CAPTION + t::SPACE_SM
+                    } else {
+                        0.
+                    } + if grouped {
+                        t::BUTTON_HEIGHT + t::SPACE_XS
+                    } else {
+                        0.
+                    };
                 let fixed = top + t::BUTTON_HEIGHT + t::SPACE_XL + t::SPACE_XS * 3.0;
                 let fader = (controls.height() - fixed)
                     .max(t::FADER_CAP_HEIGHT + t::SPACE_XXL + t::CAPTION + t::SPACE_SM);
@@ -284,6 +400,12 @@ impl Mixer<'_> {
                 };
                 let top_rect = section(ui, top);
                 let mut first = child(ui, "sends", top_rect, top_rect);
+                if self.devices {
+                    self.devices_row(&mut first, &base, channel);
+                }
+                if grouped && let Channel::Track(tr) = channel {
+                    self.destination(&mut first, tr, &base);
+                }
                 if let Channel::Track(tr) = channel
                     && perf.arming.tracks.contains(&tr.id)
                 {
@@ -299,14 +421,6 @@ impl Mixer<'_> {
                 match channel {
                     Channel::Track(tr) if has_buses => self.sends(&mut first, tr, accent),
                     Channel::Bus(b) => {
-                        if let Some(insert) = b.inserts.first() {
-                            let plugins = self.workspace.engine.registry.list();
-                            let name = plugins
-                                .iter()
-                                .find(|p| p.key == insert.plugin)
-                                .map_or(insert.plugin.as_str(), |p| p.desc.name.as_str());
-                            first.add(egui::Label::new(name).truncate());
-                        }
                         let sends = self
                             .project
                             .tracks
@@ -429,6 +543,11 @@ impl Mixer<'_> {
         let mut tag = child(&mut panel, "title", title, title);
         tag.horizontal_centered(|ui| {
             if let Channel::Track(tr) = channel {
+                if tr.is_group() {
+                    let (rect, _) =
+                        ui.allocate_exact_size(vec2(t::SPACE_LG, t::BUTTON_HEIGHT), Sense::hover());
+                    self.workspace.groups.chevron(ui, tr, rect, &base);
+                }
                 if let Some(who) = &tr.owner {
                     let activity = self
                         .workspace
@@ -647,7 +766,7 @@ impl TrackControls<'_> {
             self.mix("Solo track", None, None, None, Some(!tr.mix.solo));
         }
         let armed = self.view.session.perf.armed(tr.id);
-        if toggle("arm", "Arm", Icon::Arm, armed) {
+        if !tr.is_group() && toggle("arm", "Arm", Icon::Arm, armed) {
             self.submit(
                 "Arm recording",
                 Command::ArmTrack {

@@ -193,6 +193,12 @@ pub fn drop_plugin(
     at: usize,
 ) -> Option<Gesture> {
     let entry = registry.get(plugin)?;
+    if let StripRef::Track { track } = strip
+        && project.track(track)?.is_group()
+        && (entry.desc.is_instrument || entry.desc.is_midi_effect)
+    {
+        return None;
+    }
     let name = entry.desc.name.clone();
     if entry.desc.is_instrument {
         let StripRef::Track { track } = strip else {

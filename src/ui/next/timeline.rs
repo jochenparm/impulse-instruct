@@ -162,6 +162,7 @@ pub(super) fn show(
     let Workspace {
         engine,
         handle,
+        groups,
         selection,
         timeline,
         ..
@@ -169,13 +170,17 @@ pub(super) fn show(
     state.detail |= timeline.plugins.poll(handle, view.epoch(), selection);
     let playhead = view.timeline_position(tick as u64);
     let project = view.project_at(tick);
+    let order = groups.rows(project);
     timeline.retain_drag(project, ui.ctx());
 
     egui::ScrollArea::vertical()
         .id_salt("timeline.content")
         .show(ui, |ui| {
             if let Some(error) = &timeline.plugins.error {
-                probe::identify(&ui.colored_label(METER_CLIP, error), "timeline.track.drop.error");
+                probe::identify(
+                    &ui.colored_label(METER_CLIP, error),
+                    "timeline.track.drop.error",
+                );
             }
             if !timeline.message.is_empty() {
                 ui.colored_label(METER_HOT, &timeline.message);
@@ -204,7 +209,14 @@ pub(super) fn show(
                 epoch: view.epoch(),
                 recording: timeline.record_options(view),
             };
-            axis = timeline.header(ui, axis, source, playhead, &mut state.timeline_zoom, selection);
+            axis = timeline.header(
+                ui,
+                axis,
+                source,
+                playhead,
+                &mut state.timeline_zoom,
+                selection,
+            );
             let upcoming = view
                 .upcoming
                 .as_ref()
@@ -241,22 +253,36 @@ pub(super) fn show(
             let mut rows = Vec::with_capacity(project.tracks.len());
             let mut headers = Vec::with_capacity(project.tracks.len());
             let mut sources = Vec::with_capacity(project.tracks.len());
-            for track in &project.tracks {
+            for track in order.tracks.iter() {
                 let (head, lane) = row(ui, labels, "", TIMELINE_TRACK_HEIGHT);
-                rows.push((track.as_ref(), lane));
+                if !track.is_group() {
+                    rows.push((track.as_ref(), lane));
+                }
                 let name = ui.interact(
                     head.with_max_y(head.bottom() - BUTTON_HEIGHT - SPACE_XS),
                     ui.scope_id().with(("timeline.track", track.id)),
                     Sense::click(),
                 );
                 probe::identify(&name, &format!("track.{}.select", track.id.0));
-                super::context::show(&name,project,|_|Some(super::context::Target::Track(track.id)),|_,_|{});
-                if kit::clicked_on(&name, (view.epoch(), crate::library::Destination::new(track))) {
+                super::context::show(
+                    &name,
+                    project,
+                    |_| Some(super::context::Target::Track(track.id)),
+                    |_, _| {},
+                );
+                if kit::clicked_on(
+                    &name,
+                    (view.epoch(), crate::library::Destination::new(track)),
+                ) {
                     state.detail = true;
-                    selection.track(track.id);
+                    selection.header(ui, track);
                 }
-                state.detail |=
-                    timeline.lane(ui, Axis { rect: lane, ..axis }, track, &frame, selection);
+                if track.is_group() {
+                    lanes::summary(ui, Axis { rect: lane, ..axis }, track, order.members(track));
+                } else {
+                    state.detail |=
+                        timeline.lane(ui, Axis { rect: lane, ..axis }, track, &frame, selection);
+                }
                 let painter = ui.painter_at(lane);
                 painter.vline(
                     axis.x(f64::from(timeline.cursor)),
@@ -270,7 +296,13 @@ pub(super) fn show(
                         Stroke::new(STROKE_WIDTH, TEXT),
                     );
                 }
-                let source = if frame.recording_lanes(ui, Axis { rect: lane, ..axis }, labels, track, tick) {
+                let source = if frame.recording_lanes(
+                    ui,
+                    Axis { rect: lane, ..axis },
+                    labels,
+                    track,
+                    tick,
+                ) {
                     None
                 } else {
                     timeline.take_lanes(ui, &frame, axis, labels, track, selection)
@@ -278,7 +310,14 @@ pub(super) fn show(
                 headers.push(name);
                 sources.push(source);
                 if let Some(future) = upcoming.and_then(|u| u.project.track(track.id)) {
-                    lanes::preview(ui, axis, labels, future, Some(track), frame.preview_color(future));
+                    lanes::preview(
+                        ui,
+                        axis,
+                        labels,
+                        future,
+                        Some(track),
+                        frame.preview_color(future),
+                    );
                 }
                 if view
                     .session
@@ -302,9 +341,19 @@ pub(super) fn show(
             timeline.finish_band(ui, axis, &rows, &frame, selection);
             // A later track or lane can change focus. Paint and announce every
             // header from the selection that won this frame.
-            for ((track, name), source) in project.tracks.iter().zip(&headers).zip(sources) {
-                let selected = matches!(selection.focus, Selection::Track(id) | Selection::Clip(id, _) if id == track.id);
-                lanes::track_header(timeline, ui, track, selected, name, &frame, source.as_ref());
+            for ((track, name), source) in order.tracks.iter().zip(&headers).zip(sources) {
+                let selected = selection.highlights(track.id);
+                lanes::track_header(
+                    timeline,
+                    ui,
+                    track,
+                    selected,
+                    name,
+                    &frame,
+                    source.as_ref(),
+                    groups,
+                    &order,
+                );
             }
             if let Some(upcoming) = upcoming {
                 for track in upcoming
@@ -319,12 +368,20 @@ pub(super) fn show(
             let append = timeline.append_lane(ui, labels, &frame, state, selection);
             let frame = track_drop::Frame {
                 project,
+                visible: &order.tracks,
                 epoch: view.epoch(),
                 handle,
                 registry: &engine.registry,
                 selection,
             };
-            timeline.plugins.show(ui, frame, track_drop::Area::Timeline { headers: &headers, append });
+            timeline.plugins.show(
+                ui,
+                frame,
+                track_drop::Area::Timeline {
+                    headers: &headers,
+                    append,
+                },
+            );
         });
 }
 

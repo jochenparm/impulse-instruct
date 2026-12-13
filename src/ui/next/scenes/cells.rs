@@ -404,6 +404,131 @@ fn recording_slot(
     );
 }
 
+#[derive(Clone)]
+struct GroupLaunch {
+    group: crate::library::Destination,
+    scene: Arc<()>,
+    cells: Vec<CellLaunch>,
+}
+
+impl PartialEq for GroupLaunch {
+    fn eq(&self, other: &Self) -> bool {
+        self.group == other.group
+            && Arc::ptr_eq(&self.scene, &other.scene)
+            && self.cells == other.cells
+    }
+}
+
+fn playing_cells(scene: &Scene, members: &[Arc<Track>]) -> Vec<CellLaunch> {
+    members
+        .iter()
+        .filter_map(|track| {
+            let clip = *scene.clips.get(&track.id)?;
+            let assigned = track.clips.iter().find(|c| c.id == clip)?;
+            Some(CellLaunch {
+                cell: Cell {
+                    track: track.id,
+                    scene: Some(scene.id),
+                    clip,
+                },
+                allocation: assigned.allocation.clone(),
+            })
+        })
+        .collect()
+}
+
+pub(super) fn group(
+    ui: &Ui,
+    rect: Rect,
+    scene: &Scene,
+    group: &Track,
+    frame: &Frame,
+    members: &[Arc<Track>],
+) {
+    let cells = playing_cells(scene, members);
+    let id = format!("scenes.group.{}.{}", scene.id.0, group.id.0);
+    let color = color(group);
+    let paint = ui.painter_at(rect);
+    paint.rect_filled(rect, t::RADIUS_INNER, color.gamma_multiply(0.15));
+    if cells.is_empty() {
+        return;
+    }
+    let label = format!(
+        "Launch {} in {} · {} clips",
+        group.name,
+        scene.name,
+        cells.len()
+    );
+    let active = frame.playing
+        && cells.iter().all(|c| {
+            frame
+                .view
+                .active_at(c.cell.track, frame.tick)
+                .is_some_and(|a| a.clip == c.cell.clip)
+        });
+    let button = action(ui, rect, &id, &label, active).on_hover_text(&label);
+    let center = pos2(rect.left() + t::SPACE_LG, rect.center().y);
+    triangle(
+        ui,
+        Rect::from_center_size(center, egui::Vec2::splat(t::BUTTON_HEIGHT)),
+        color,
+        active || button.hovered(),
+    );
+    let bars = rect
+        .shrink(t::SPACE_SM)
+        .with_min_x(rect.left() + t::BUTTON_HEIGHT);
+    let pitch = (bars.height() / cells.len() as f32).min(t::SPACE_SM);
+    let mut y = bars.center().y - pitch * cells.len() as f32 / 2.;
+    for cell in &cells {
+        let tr = frame.project.track(cell.cell.track).unwrap();
+        let strip = Rect::from_min_size(
+            pos2(bars.left(), y),
+            vec2(bars.width(), (pitch - t::HAIRLINE).max(t::HAIRLINE)),
+        );
+        paint.rect_filled(strip, t::RADIUS_MARKER, super::color(tr));
+        y += pitch;
+    }
+    let target = GroupLaunch {
+        group: crate::library::Destination::new(group),
+        scene: scene.allocation.clone(),
+        cells,
+    };
+    if let Some(pressed) = kit::clicked_target(&button, frame.view.epoch(), target) {
+        let scene_id = scene.id;
+        let group_id = group.id;
+        let mut cmds = pressed
+            .cells
+            .iter()
+            .map(|c| Command::LaunchClip { clip: c.cell.clip })
+            .collect::<Vec<_>>();
+        if !frame.playing {
+            cmds.push(Command::Play);
+        }
+        let tx = Transaction {
+            label: "Launch group".into(),
+            cmds,
+            author: Author::User,
+            at: frame.at,
+        };
+        frame.handle.submit_checked(
+            frame.view.epoch(),
+            tx,
+            "The group or its scene changed",
+            move |p| {
+                if !pressed.group.matches(p) {
+                    return false;
+                }
+                let Some(scene) = p.scene(scene_id) else {
+                    return false;
+                };
+                let span = p.track_tree()[&group_id].range.clone();
+                Arc::ptr_eq(&pressed.scene, &scene.allocation)
+                    && playing_cells(scene, &p.tracks[span.start + 1..span.end]) == pressed.cells
+            },
+        );
+    }
+}
+
 pub(super) fn draw(
     ui: &mut Ui,
     rect: Rect,
