@@ -581,7 +581,7 @@ impl Handle {
         let content = &next.initial;
         let rev = expected.unwrap_or_else(|| self.0.conductor.view().session.project.rev);
         let mut project = content.project.clone();
-        next.journal.media.set_rate(self.0.sample_rate);
+        next.journal.media.begin_session(self.0.sample_rate);
         next.journal
             .media
             .hydrate(&mut project, &next.journal.status().dir);

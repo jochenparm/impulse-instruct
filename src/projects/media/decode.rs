@@ -112,7 +112,7 @@ fn converted(source: &MediaRef, pcm: &Arc<Pcm>, rate: u32) -> Result<Arc<Pcm>, S
         .process_all(&input, frames, None)
         .map_err(|why| why.to_string())?
         .take_data();
-    let count = source.at_rate(source.frames, rate).max(1);
+    let count = source.at_rate(source.frames, rate);
     let mut samples = result.as_chunks::<2>().0.to_vec();
     samples.resize(count, [0.; 2]);
     let mut prepared = Pcm::new(rate, samples);
@@ -136,40 +136,31 @@ pub(crate) fn prepare(data: Vec<u8>, rate: u32) -> Result<MediaRef, String> {
     Ok(source)
 }
 
-fn apply(
-    project: &mut Project,
-    mut prepare: impl FnMut(&MediaRef) -> Result<Option<Arc<Pcm>>, String>,
-) -> Result<(), String> {
-    for track in &mut project.tracks {
-        if !track.is_audio() {
-            continue;
-        }
-        for clip in &mut Arc::make_mut(track).clips {
-            let Some(audio) = &mut Arc::make_mut(clip).audio else {
-                continue;
-            };
-            let pcm = prepare(&audio.media)?;
-            Arc::make_mut(audio).media.pcm = pcm;
-        }
-    }
-    Ok(())
+fn media_mut(project: &mut Project) -> impl Iterator<Item = &mut MediaRef> {
+    project
+        .tracks
+        .iter_mut()
+        .filter(|track| track.is_audio())
+        .flat_map(|track| &mut Arc::make_mut(track).clips)
+        .filter_map(|clip| Arc::make_mut(clip).audio.as_mut())
+        .map(|audio| &mut Arc::make_mut(audio).media)
 }
 
 pub fn at_rate(project: &Project, rate: u32) -> Result<Project, String> {
+    use std::collections::btree_map::Entry;
     let mut copy = project.clone();
-    let mut done = BTreeMap::new();
-    apply(&mut copy, |source| {
-        let Some(pcm) = source.pcm() else {
-            return Ok(None);
-        };
-        let key = super::name(source)?;
-        if let Some(ready) = done.get(&key) {
-            return Ok(Some(Arc::clone(ready)));
+    let mut done = BTreeMap::<String, Arc<Pcm>>::new();
+    for source in media_mut(&mut copy) {
+        let Some(pcm) = source.pcm() else { continue };
+        if pcm.sample_rate == rate {
+            continue;
         }
-        let ready = converted(source, pcm, rate)?;
-        done.insert(key, ready.clone());
-        Ok(Some(ready))
-    })?;
+        let ready = match done.entry(super::name(source)?) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => entry.insert(converted(source, pcm, rate)?),
+        };
+        source.pcm = Some(ready.clone());
+    }
     Ok(copy)
 }
 
@@ -181,8 +172,10 @@ pub(in crate::projects) struct Pool {
 }
 
 impl Pool {
-    pub fn set_rate(&self, rate: u32) {
+    pub fn begin_session(&self, rate: u32) {
         self.rate.get_or_init(|| rate);
+        // An external edit can require reopening the same journal.
+        self.cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 
     pub fn hydrate(&self, project: &mut Project, root: &Path) {
@@ -199,19 +192,19 @@ impl Pool {
                 return Ok(pcm);
             }
             let bytes = super::read(root, source)?;
-            let prepared = prepare(bytes, rate)?;
+            let mut prepared = prepare(bytes, rate)?;
             if prepared != *source {
                 return Err("audio properties differ from the project".into());
             }
-            let pcm = prepared.pcm.expect("prepared above");
-            cache.insert(key, (source.clone(), Arc::downgrade(&pcm)));
+            let pcm = prepared.pcm.take().expect("prepared above");
+            cache.insert(key, (prepared, Arc::downgrade(&pcm)));
             Ok(pcm)
         };
-        let _ = apply(project, |source| {
-            Ok(load(source)
+        for source in media_mut(project) {
+            source.pcm = load(source)
                 .map_err(|why| log::warn!("{}: {why}", source.sha256))
-                .ok())
-        });
+                .ok();
+        }
     }
 }
 
@@ -220,14 +213,66 @@ mod tests {
     use super::*;
     use base64::{Engine as _, engine::general_purpose::STANDARD};
 
+    const WAVE: &str =
+        "UklGRjAAAABXQVZFZm10IBAAAAABAAIARKwAABCxAgAEABAAZGF0YQwAAAAAQADAACAA4AAAABA=";
+
+    #[test]
+    fn reloading_a_source_never_keeps_the_old_recording_alive() {
+        let root = crate::projects::recovery::staging_dir(&std::env::temp_dir()).unwrap();
+        let data = STANDARD.decode(WAVE).unwrap();
+        let loaded = prepare(data.clone(), 44100).unwrap();
+        super::super::store(&root, &loaded, &data).unwrap();
+        let old = Arc::downgrade(loaded.pcm().unwrap());
+        let mut project =
+            crate::tests::project_folder_tests::with_audio(crate::model::AudioClip::new(loaded))
+                .project;
+        let pool = Pool::default();
+        pool.begin_session(48000);
+        pool.hydrate(&mut project, &root);
+        let source = &project.tracks[0].clips[0].audio.as_ref().unwrap().media;
+        assert_eq!(source.pcm().unwrap().sample_rate, 48000);
+        assert!(old.upgrade().is_none());
+        let live = Arc::downgrade(source.pcm().unwrap());
+        let held = project.clone();
+        std::fs::remove_dir_all(&root).unwrap();
+        pool.begin_session(48000);
+        pool.hydrate(&mut project, &root);
+        assert!(
+            project.tracks[0].clips[0]
+                .audio
+                .as_ref()
+                .unwrap()
+                .media
+                .pcm()
+                .is_none()
+        );
+        assert!(live.upgrade().is_some());
+        drop(held);
+        assert!(live.upgrade().is_none());
+    }
+
+    #[test]
+    fn a_subframe_recording_still_has_one_audible_frame() {
+        let pcm = Arc::new(Pcm::new(192000, vec![[0.5, -0.5]]));
+        let source = MediaRef {
+            sha256: "1a".repeat(32),
+            ext: "aiff".into(),
+            frames: 1,
+            sample_rate: 192000,
+            channels: 2,
+            pcm: Some(pcm.clone()),
+        };
+        let output = converted(&source, &pcm, 48000).unwrap();
+        assert_eq!(source.at_rate(0, 48000)..source.at_rate(1, 48000), 0..1);
+        assert_eq!(output.samples.len(), 1);
+        assert!(output.samples[0][0] > 0. && output.samples[0][1] < 0.);
+    }
+
     #[test]
     fn stereo_source_frames_survive_all_three_containers() {
         // The same three signed 16-bit stereo frames, in file order.
         for (ext, file) in [
-            (
-                "wav",
-                "UklGRjAAAABXQVZFZm10IBAAAAABAAIARKwAABCxAgAEABAAZGF0YQwAAAAAQADAACAA4AAAABA=",
-            ),
+            ("wav", WAVE),
             (
                 "aiff",
                 "Rk9STQAAAFxBSUZGQ09NVAAAABoAAedEwcMAAAAQUHJvY2Vzc2VkIGJ5IFNvWENPTU0AAAASAAIAAAADABBADqxEAAAAAAAAU1NORAAAABQAAAAAAAAAAEAAwAAgAOAAAAAQAA==",
