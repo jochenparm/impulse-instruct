@@ -343,7 +343,7 @@ impl Panel {
             if p.automatable && kit::button(ui, &format!("{name}.modulate"), "Modulation").clicked()
             {
                 actions.modulation = Some(modulation::Edit::parameter(
-                    chain.track.id,
+                    chain.track,
                     device,
                     p.id,
                     p.name.clone(),
