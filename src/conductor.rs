@@ -125,6 +125,20 @@ pub const STOPPED: &str = "the request was stopped, so nothing was applied";
 /// Why an interactive project replacement must wait for the take to end.
 pub const RECORDING: &str = "a take is being recorded: stop the song first";
 
+const RECORDING_MOVE: &str =
+    "only the user may move through history while recording is armed or a take is pending";
+
+pub(crate) fn recording_conflict(session: &Session, author: &Author) -> Option<&'static str> {
+    session.perf.record?;
+    if session.perf.playing {
+        Some(RECORDING)
+    } else {
+        author
+            .automated()
+            .then_some("only the user may switch projects while a track is armed")
+    }
+}
+
 /// Why a project replacement must wait for a take that ended to land.
 pub const TAKE_PENDING: &str = "the last take is still being written: try again";
 
@@ -330,6 +344,7 @@ pub enum Request {
     GoTo(u64, Sender<Option<String>>, Option<u64>),
     MoveHistory(CursorAction, u64, Sender<Result<Option<String>, String>>),
     WatchHistory(
+        Author,
         CursorAction,
         u64,
         tokio::sync::watch::Sender<Option<HistoryOutcome>>,
@@ -1333,13 +1348,14 @@ impl Handle {
 
     pub(crate) fn watch_history(
         &self,
+        author: Author,
         action: CursorAction,
     ) -> tokio::sync::watch::Receiver<Option<HistoryOutcome>> {
         let (reply, result) = tokio::sync::watch::channel(None);
         let epoch = self.edit_epoch.unwrap_or_else(|| self.view().epoch());
         let _ = self
             .requests
-            .send(Request::WatchHistory(action, epoch, reply));
+            .send(Request::WatchHistory(author, action, epoch, reply));
         result
     }
 
@@ -1608,7 +1624,7 @@ pub(crate) type AfterCursor = Box<dyn Fn(u64, u64, CursorReady) + Send>;
 enum CursorReply {
     Label(Sender<Option<String>>),
     Detailed(Sender<Result<Option<String>, String>>),
-    Watched(tokio::sync::watch::Sender<Option<HistoryOutcome>>),
+    Watched(Author, tokio::sync::watch::Sender<Option<HistoryOutcome>>),
 }
 
 impl CursorReply {
@@ -1621,7 +1637,7 @@ impl CursorReply {
                 // A detailed caller also waits for confirmation from the editor.
                 let _ = reply.send(warning.map_or(result, Err));
             }
-            Self::Watched(reply) => {
+            Self::Watched(_, reply) => {
                 let outcome =
                     result.map(|label| label.map(|label| CompletedMove { label, warning }));
                 reply.send_replace(Some(outcome));
@@ -2202,9 +2218,12 @@ impl Conductor {
                 None,
                 Some(CursorReply::Detailed(reply)),
             ),
-            Request::WatchHistory(action, epoch, reply) => {
-                self.request_cursor(action, Some(epoch), None, Some(CursorReply::Watched(reply)))
-            }
+            Request::WatchHistory(author, action, epoch, reply) => self.request_cursor(
+                action,
+                Some(epoch),
+                None,
+                Some(CursorReply::Watched(author, reply)),
+            ),
             Request::CheckpointNamed {
                 epoch,
                 step,
@@ -2289,8 +2308,8 @@ impl Conductor {
             } => {
                 let result = if self.closing_since.is_some() {
                     Err(CLOSING)
-                } else if self.session.perf.playing && self.session.perf.record.is_some() {
-                    Err(RECORDING)
+                } else if let Some(why) = recording_conflict(&self.session, &author) {
+                    Err(why)
                 } else if self.shared.take_pending.load(Ordering::Acquire) {
                     Err(TAKE_PENDING)
                 } else if self.session.project.rev != rev {
@@ -2420,6 +2439,12 @@ impl Conductor {
             .map_err(|_| crate::projects::journal::WRITER_STOPPED.to_owned())
     }
 
+    fn recording_blocks_move(&self, reply: Option<&CursorReply>) -> bool {
+        matches!(reply, Some(CursorReply::Watched(author, _)) if author.automated())
+            && (self.session.perf.record.is_some()
+                || self.shared.take_pending.load(Ordering::Acquire))
+    }
+
     fn request_cursor(
         &mut self,
         action: CursorAction,
@@ -2431,6 +2456,8 @@ impl Conductor {
             Err(CLOSING.to_owned())
         } else if epoch.is_some_and(|e| e != self.epoch()) {
             Err(REPLACED.to_owned())
+        } else if self.recording_blocks_move(reply.as_ref()) {
+            Err(RECORDING_MOVE.into())
         } else {
             self.finish_deferred_sounds();
             if revision.is_some_and(|r| r != self.session.project.rev) {
@@ -2496,6 +2523,8 @@ impl Conductor {
             Err(CLOSING.to_owned())
         } else if self.epoch() != load.epoch {
             Err(REPLACED.to_owned())
+        } else if self.recording_blocks_move(load.reply.as_ref()) {
+            Err(RECORDING_MOVE.into())
         } else if self.session.project.rev != load.revision {
             Err("Another edit landed while this history step was loading.".into())
         } else {

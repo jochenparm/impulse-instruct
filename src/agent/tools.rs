@@ -729,7 +729,9 @@ fn write(
     args: Map<String, Value>,
 ) -> Result<Value, String> {
     if USER_ONLY.contains(&name) {
-        return Err(format!("only the user may use {name}"));
+        return Err(
+            "only the user may lock, unlock, route MIDI, bind controllers and arm tracks".into(),
+        );
     }
     let replaces = |e: &Effect| {
         matches!(

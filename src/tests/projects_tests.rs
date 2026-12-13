@@ -745,6 +745,21 @@ fn pending_midi_takes_and_active_recording_keep_the_outgoing_project_selected() 
     pending.store(false, Ordering::Release);
     edit(
         &conductor,
+        vec![Command::Record {
+            track: Some(TrackId(0)),
+        }],
+    );
+    for author in [Author::Agent("Producer".into()), Author::Mcp] {
+        assert!(
+            projects
+                .open("Empty", author)
+                .unwrap_err()
+                .contains("armed")
+        );
+        assert_eq!(projects.status().name, source);
+    }
+    edit(
+        &conductor,
         vec![
             Command::Record {
                 track: Some(TrackId(0)),

@@ -45,6 +45,12 @@ pub enum Author {
     Osc,
 }
 
+impl Author {
+    pub(crate) fn automated(&self) -> bool {
+        matches!(self, Self::Agent(_) | Self::Mcp)
+    }
+}
+
 impl std::fmt::Display for Author {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -984,7 +990,6 @@ pub fn apply(
         mut project,
         mut perf,
     } = session;
-    let automated = matches!(author, Author::Agent(_) | Author::Mcp);
     let was_playing = perf.playing;
     let mut created = None;
     match cmd {
@@ -1010,7 +1015,7 @@ pub fn apply(
         Command::RemoveTrack { track } => {
             let t = writable_track(&project, author, *track)?;
             if perf.record == Some(*track) {
-                if automated {
+                if author.automated() {
                     return invalid("only the user may remove an armed track");
                 }
                 perf.record = None;
@@ -1680,7 +1685,7 @@ pub fn apply(
         }
         Command::Stop => perf.playing = false,
         Command::Record { track } => {
-            if automated {
+            if author.automated() {
                 return invalid("only the user may arm or disarm a track");
             }
             if let Some(track) = track {
@@ -1724,7 +1729,7 @@ pub fn apply(
         }
     }
     // Launching a scene or a song can start a take just as Play can.
-    if automated && perf.record.is_some() && was_playing != perf.playing {
+    if author.automated() && perf.record.is_some() && was_playing != perf.playing {
         return invalid("only the user may start or stop recording");
     }
     Ok((Session { project, perf }, created))

@@ -13,6 +13,7 @@ use axum::{Extension, Json, Router, routing::get, routing::post};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::command::Author;
 use crate::conductor::{CursorAction, Handle, HistoryOutcome, REPLACED, View};
 
 // An old snapshot may queue behind project writes. Its receipt survives this HTTP deadline.
@@ -151,6 +152,7 @@ impl Receipts {
     fn relative(
         &mut self,
         handle: &Handle,
+        author: Author,
         direction: Direction,
         body: Relative,
     ) -> Result<(u64, Move), (StatusCode, String)> {
@@ -183,7 +185,7 @@ impl Receipts {
         let request = Move {
             epoch,
             target: Target::Relative(direction),
-            result: handle.in_epoch(epoch).watch_history(action),
+            result: handle.in_epoch(epoch).watch_history(author, action),
         };
         let id = self.remember(request.clone());
         self.active.insert(direction, id);
@@ -239,11 +241,12 @@ impl Moves {
     pub(super) async fn undo_redo(
         &self,
         handle: &Handle,
+        author: Author,
         direction: Direction,
         body: Relative,
         wait: Duration,
     ) -> Answer {
-        let (id, mut request) = self.lock().relative(handle, direction, body)?;
+        let (id, mut request) = self.lock().relative(handle, author, direction, body)?;
         let Some(answer) = request.wait(wait).await else {
             return Ok(request.receipt(id, None));
         };
@@ -287,7 +290,13 @@ pub(super) fn tree(view: &View) -> Value {
 
 /// Go to a step or checkpoint: `{"step", "label"}` of the step now current,
 /// or the refusal (409; 400 for a body that names no single target).
-pub(super) async fn go_to(handle: &Handle, moves: &Moves, body: GoTo, wait: Duration) -> Answer {
+pub(super) async fn go_to(
+    handle: &Handle,
+    moves: &Moves,
+    author: Author,
+    body: GoTo,
+    wait: Duration,
+) -> Answer {
     let view = handle.view();
     let epoch = body.epoch.unwrap_or_else(|| view.epoch());
     if epoch != view.epoch() {
@@ -316,7 +325,7 @@ pub(super) async fn go_to(handle: &Handle, moves: &Moves, body: GoTo, wait: Dura
         },
         result: handle
             .in_epoch(epoch)
-            .watch_history(CursorAction::GoTo(step)),
+            .watch_history(author, CursorAction::GoTo(step)),
     };
     drop(view);
     if let Some(answer) = request.wait(wait).await {
@@ -340,7 +349,7 @@ async fn post_goto(
     body: axum::body::Bytes,
 ) -> Response {
     let outcome = match serde_json::from_slice(&body) {
-        Ok(body) => go_to(&handle, &moves, body, WAIT).await,
+        Ok(body) => go_to(&handle, &moves, Author::Api, body, WAIT).await,
         Err(e) => Err((StatusCode::BAD_REQUEST, e.to_string())),
     };
     response(outcome, StatusCode::SERVICE_UNAVAILABLE)
@@ -367,7 +376,9 @@ async fn post_relative(
             {
                 Err((StatusCode::BAD_REQUEST, "supply move_id only once".into()))
             } else {
-                moves.undo_redo(&handle, direction, body, WAIT).await
+                moves
+                    .undo_redo(&handle, Author::Api, direction, body, WAIT)
+                    .await
             }
         }
         Err(e) => Err((StatusCode::BAD_REQUEST, e.to_string())),
@@ -431,6 +442,7 @@ mod tests {
         let pending = moves
             .undo_redo(
                 &handle,
+                Author::Api,
                 Direction::Undo,
                 Relative::default(),
                 Duration::ZERO,
@@ -445,7 +457,7 @@ mod tests {
             move_id: Some(id),
         };
         let completed = moves
-            .undo_redo(&handle, Direction::Undo, retry, wait)
+            .undo_redo(&handle, Author::Api, Direction::Undo, retry, wait)
             .await
             .unwrap();
         assert!(
@@ -491,6 +503,7 @@ mod tests {
             let submit = |move_id| {
                 moves.undo_redo(
                     &handle,
+                    Author::Api,
                     direction,
                     Relative {
                         epoch: None,
@@ -516,7 +529,7 @@ mod tests {
             };
             assert_eq!(
                 moves
-                    .undo_redo(&handle, wrong, retry, wait)
+                    .undo_redo(&handle, Author::Api, wrong, retry, wait)
                     .await
                     .unwrap_err()
                     .0,
@@ -551,7 +564,7 @@ mod tests {
             );
             // A new call is now free to take one more step.
             moves
-                .undo_redo(&handle, direction, Relative::default(), wait)
+                .undo_redo(&handle, Author::Api, direction, Relative::default(), wait)
                 .await
                 .unwrap();
             assert_eq!(handle.view().session.project.rev, start + 2);
@@ -592,6 +605,7 @@ mod tests {
             let pending = go_to(
                 &handle,
                 &moves,
+                Author::Api,
                 GoTo {
                     step: Some(target),
                     checkpoint: None,
