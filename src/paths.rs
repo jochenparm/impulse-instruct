@@ -32,6 +32,16 @@ pub fn km_host() -> PathBuf {
         .unwrap_or(beside)
 }
 
+/// Serialize preference edits across windows. The directory survives atomic file replacement.
+pub(crate) fn lock_settings(dir: &Path) -> Result<std::fs::File, String> {
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let directory = std::fs::File::open(dir).map_err(|e| e.to_string())?;
+    directory
+        .try_lock()
+        .map_err(|e| format!("Could not lock settings: {e}"))?;
+    Ok(directory)
+}
+
 /// Publish the complete file atomically. An existing destination is preserved unless replacement is requested.
 pub(crate) fn write_file(path: &Path, bytes: &[u8], replace: bool) -> std::io::Result<()> {
     static NEXT: AtomicU64 = AtomicU64::new(0);

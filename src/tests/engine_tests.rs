@@ -1062,6 +1062,9 @@ fn a_device_takes_the_engine_over_only_at_its_rate_its_own_channels_first() {
     ];
     assert_eq!(offered_at(&card, 48_000, 2), Some((2, buffers(32, 2048))));
     assert_eq!(offered_at(&card, 48_000, 6), Some((6, buffers(64, 4096))));
+    let mixed = [card[0], card[2]];
+    assert_eq!(offered_at(&mixed, 48_000, 2), Some((6, buffers(64, 4096))));
+    assert_eq!(offered_at(&mixed[1..], 48_000, 2), None);
 }
 
 #[test]

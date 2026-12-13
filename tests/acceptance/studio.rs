@@ -1065,6 +1065,24 @@ fn ci_next_studio_audio_preferences() {
         .then_some(())
     });
     assert_eq!(app.get("/api/engine").1["audio"]["sample_rate"], running);
+    // A saved rate for the next start must not defer a live buffer edit.
+    let (status, response) = app.post("/api/audio/device", json!({"frames":512}));
+    assert_eq!(status, 200, "{response}");
+    assert_eq!(response["switched"], "now", "{response}");
+    assert_eq!(response["audio"]["sample_rate"], running);
+    assert_eq!(response["audio"]["frames"], 512);
+    app.until(
+        "the buffer changed and the pending rate stayed selected",
+        5.,
+        |a| {
+            let t = a.tree();
+            (t.by_id(&rate_id)?.toggled == Some(true)
+                && t.by_id("studio.audio.playing")?
+                    .name()?
+                    .contains("512 frames"))
+            .then_some(())
+        },
+    );
     let extra = app.dir.join("extra");
     std::fs::create_dir(&extra).unwrap();
     std::fs::write(extra.join("broken.clap"), "invalid plugin").unwrap();

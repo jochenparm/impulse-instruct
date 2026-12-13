@@ -475,9 +475,7 @@ pub enum Unready {
     Failed(String),
 }
 
-/// The channel count and buffer sizes a device offers at `rate`, its own
-/// channel count (`channels`) and 32-bit float first; `None` when it does
-/// not play at `rate`.
+/// The callback writes f32. Among compatible formats prefer the card's channel count.
 pub fn offered_at(
     offered: &[SupportedStreamConfigRange],
     rate: u32,
@@ -485,13 +483,11 @@ pub fn offered_at(
 ) -> Option<(u16, SupportedBufferSize)> {
     offered
         .iter()
-        .filter(|r| (r.min_sample_rate()..=r.max_sample_rate()).contains(&rate))
-        .max_by_key(|r| {
-            (
-                r.channels() == channels,
-                r.sample_format() == SampleFormat::F32,
-            )
+        .filter(|r| {
+            r.sample_format() == SampleFormat::F32
+                && (r.min_sample_rate()..=r.max_sample_rate()).contains(&rate)
         })
+        .max_by_key(|r| r.channels() == channels)
         .map(|r| (r.channels().max(1), *r.buffer_size()))
 }
 
@@ -504,7 +500,7 @@ fn prepare_at(wanted: Option<&str>, frames: Option<u32>, rate: u32) -> Result<Pr
     let offered = output_configs(&device).map_err(Unready::Failed)?;
     let Some((channels, buffers)) = offered_at(&offered, rate, own.channels()) else {
         return Err(Unready::Rate(format!(
-            "{} does not play at {rate} Hz, the rate the plugins run at",
+            "{} does not support 32-bit float at {rate} Hz",
             info.name
         )));
     };
@@ -781,13 +777,8 @@ impl Audio {
     ) -> Result<(), String> {
         let path = dir.join(SETTINGS_FILE);
         let bytes = serde_json::to_vec_pretty(settings).map_err(|e| e.to_string())?;
-        // A probe may take seconds. Serialize the final check and atomic replacement
-        // across windows on the directory, whose inode survives renaming the file.
-        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-        let directory = File::open(dir).map_err(|e| e.to_string())?;
-        directory
-            .try_lock()
-            .map_err(|e| format!("Could not lock audio settings: {e}"))?;
+        // A probe may take seconds. Check again before replacing the file.
+        let _lock = crate::paths::lock_settings(dir)?;
         if read_settings(dir)? != *saved {
             return Err("Audio settings changed while the output was being prepared. Check them and apply again.".into());
         }
@@ -837,32 +828,33 @@ impl Audio {
             let (min, max) = (FRAMES.start(), FRAMES.end());
             return Err(format!("frames must be {min} to {max}, not {frames}"));
         }
+        let rate_changed = settings.sample_rate != saved.sample_rate;
+        if let Some(rate) = settings.sample_rate
+            && (rate_changed || settings.audio_device != saved.audio_device)
+        {
+            prepare_at(wanted, frames, rate).map_err(|e| match e {
+                Unready::Rate(why) | Unready::Failed(why) => why,
+            })?;
+        }
         let Some(old) = output.as_mut() else {
             self.keep_device(data_dir, &saved, &settings)?;
             let why = "no audio device plays now".into();
             return Ok(Switched::NextStart { why });
         };
-        let rate = settings.sample_rate.unwrap_or(old.info.sample_rate);
         let chains_changed = settings.parallel_chains != saved.parallel_chains
             || settings.chain_cores != saved.chain_cores;
-        if chains_changed
+        if (chains_changed || rate_changed)
             && settings.audio_device == saved.audio_device
             && frames == saved.frames
-            && settings.sample_rate == saved.sample_rate
         {
             self.keep_device(data_dir, &saved, &settings)?;
             return Ok(Switched::NextStart {
-                why: "The plugin chains are assigned at startup".into(),
+                why: "The sample rate and plugin cores are set at startup".into(),
             });
         }
-        let prepared = match prepare_at(wanted, frames, rate) {
-            Ok(_) if rate != old.info.sample_rate => {
-                self.keep_device(data_dir, &saved, &settings)?;
-                return Ok(Switched::NextStart {
-                    why: "The plugin sample rate is set at startup".into(),
-                });
-            }
-            Err(Unready::Rate(why)) if settings.sample_rate.is_some() => return Err(why),
+        // A pending rate belongs to the next start. A live handoff always uses the
+        // rate of the current engine, including subsequent buffer-only changes.
+        let prepared = match prepare_at(wanted, frames, old.info.sample_rate) {
             Ok(prepared) => prepared,
             Err(Unready::Rate(why)) => {
                 self.keep_device(data_dir, &saved, &settings)?;
