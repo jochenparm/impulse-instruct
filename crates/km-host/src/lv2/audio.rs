@@ -241,10 +241,14 @@ pub struct Shared {
     pub midi_out: Option<usize>,
     pub patch: Option<usize>,
     pub time: Option<usize>,
-    pub audio_in: usize,
-    /// Audio inputs fed from the chain (none for an instrument); the rest,
-    /// side chains, hear silence.
-    pub main_in: usize,
+    pub inputs: Vec<Input>,
+}
+
+#[derive(Clone, Copy)]
+pub enum Input {
+    Main(usize),
+    Key(usize),
+    Silent,
 }
 
 /// The plugin instance and the buffers one cycle works with.
@@ -258,6 +262,7 @@ pub struct Audio {
     pub quiet: Vec<f32>,
     /// Left and right mixed, for a plugin with one input.
     pub mono: Vec<f32>,
+    pub mono_key: Vec<f32>,
     pub max_frames: usize,
     /// The control output values the main thread has been told.
     pub seen: Vec<f32>,
@@ -315,10 +320,12 @@ impl Audio {
             right.fill(0.0);
             return false;
         }
-        if s.main_in == 1 {
-            let stereo = block.input[0].iter().zip(block.input[1]);
-            for (mono, (l, r)) in self.mono.iter_mut().zip(stereo) {
-                *mono = 0.5 * (l + r);
+        for (mono, input) in [
+            (&mut self.mono, block.input),
+            (&mut self.mono_key, block.key),
+        ] {
+            if !mono.is_empty() {
+                crate::backend::copy_input(&mut mono[..frames], input, true, 0);
             }
         }
 
@@ -435,13 +442,17 @@ impl Audio {
             }
         }
 
-        let input = block.input;
-        let (mono, quiet) = (&self.mono[from..to], &self.quiet[..to - from]);
         let ports = PortConnections {
-            audio_inputs: (0..s.audio_in).map(|i| match (i < s.main_in, s.main_in) {
-                (true, 1) => mono,
-                (true, _) => &input[i][from..to],
-                (false, _) => quiet,
+            audio_inputs: s.inputs.iter().map(|&port| match port {
+                Input::Main(ch) => self
+                    .mono
+                    .get(from..to)
+                    .unwrap_or(&block.input[ch][from..to]),
+                Input::Key(ch) => self
+                    .mono_key
+                    .get(from..to)
+                    .unwrap_or(&block.key[ch][from..to]),
+                Input::Silent => &self.quiet[..to - from],
             }),
             audio_outputs: self
                 .outs

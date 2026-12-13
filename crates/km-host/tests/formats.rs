@@ -190,6 +190,29 @@ fn vst3_sidechain_folds_both_channels_into_the_mono_aux_bus() {
     assert_eq!(s.key_channels, 1);
 }
 
+#[cfg(feature = "lv2")]
+#[test]
+fn lv2_sidechain_preserves_port_order_and_offsets_across_control_changes() {
+    let (helper, desc) = Plugin::Lv2.load_id("urn:kapellmeister:test-zkey");
+    assert!(!desc.is_instrument);
+    let mut s = Session::activate(Plugin::Lv2, helper, 64);
+    // SAFETY: the app owns the samples until the first cycle starts.
+    unsafe {
+        let input = &mut *s.chain.buffer_ptr(0);
+        input[0][7..10].fill(0.5);
+        input[1][7..10].fill(-0.25);
+        let key = &mut *s.chain.stages[0].key_ptr();
+        key[0][7] = 0.75;
+        key[1][7] = 0.25;
+        key[0][8] = 1.;
+        key[1][9] = -1.;
+    }
+    let [l, r] = s.run(&[event(8, EV_PARAM, 0, 0.5)]);
+    assert_eq!(&l[7..10], &[0.125, 0., 0.25]);
+    assert_eq!(&r[7..10], &[-0.1875, -0.125, 0.]);
+    assert_eq!(s.key_channels, 2);
+}
+
 /// A helper whose plugin is the last stage of a chain.
 struct Session {
     plugin: Plugin,
