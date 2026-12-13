@@ -132,6 +132,12 @@ impl DeviceProfile {
         message: Option<&str>,
         checked: bool,
     ) -> Result<(), String> {
+        // The review file is replaced atomically. Lock the stable chart across check and write.
+        let file = profile_path(dir, id)?;
+        let chart = std::fs::File::open(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+        chart
+            .try_lock()
+            .map_err(|e| format!("Cannot lock {} for review: {e}", file.display()))?;
         let mut current = self.check_current(dir, id)?;
         if let Some(name) = message {
             if !self
@@ -150,7 +156,7 @@ impl DeviceProfile {
         } else {
             current.review.profile = checked;
         }
-        let path = profile_path(dir, id)?.with_extension("review");
+        let path = file.with_extension("review");
         let data = serde_json::to_vec(&current.review).map_err(|e| e.to_string())?;
         crate::paths::write_file(&path, &data, true)
             .map_err(|e| format!("{}: {e}", path.display()))?;
