@@ -85,8 +85,8 @@
     ] .
 
 @prefix pg: <http://lv2plug.in/ns/ext/port-groups#> .
-<urn:kapellmeister:key> a pg:StereoGroup ; pg:sideChainOf <urn:kapellmeister:main> .
-<urn:kapellmeister:main> a pg:StereoGroup .
+<urn:kapellmeister:key> a pg:StereoGroup ; lv2:symbol "key" ; pg:sideChainOf <urn:kapellmeister:main> .
+<urn:kapellmeister:main> a pg:StereoGroup ; lv2:symbol "main" .
 
 # Alternate main and key inputs to exercise host port ordering.
 <urn:kapellmeister:test-zkey>
@@ -96,19 +96,23 @@
     lv2:requiredFeature urid:map ;
     lv2:port [
         a lv2:InputPort , lv2:AudioPort ;
-        lv2:index 0 ; lv2:symbol "main_l" ; lv2:name "Main L" ;
+        lv2:index 0 ; lv2:symbol "main_r" ; lv2:name "Main R" ;
+        lv2:designation pg:right ;
         pg:group <urn:kapellmeister:main>
     ] , [
         a lv2:InputPort , lv2:AudioPort ;
-        lv2:index 1 ; lv2:symbol "key_l" ; lv2:name "Key L" ;
-        lv2:portProperty lv2:isSideChain
+        lv2:index 1 ; lv2:symbol "key_r" ; lv2:name "Key R" ;
+        lv2:designation pg:right ;
+        lv2:portProperty lv2:isSideChain ; pg:group <urn:kapellmeister:key>
     ] , [
         a lv2:InputPort , lv2:AudioPort ;
-        lv2:index 2 ; lv2:symbol "main_r" ; lv2:name "Main R" ;
+        lv2:index 2 ; lv2:symbol "main_l" ; lv2:name "Main L" ;
+        lv2:designation pg:left ;
         pg:group <urn:kapellmeister:main>
     ] , [
         a lv2:InputPort , lv2:AudioPort ;
-        lv2:index 3 ; lv2:symbol "key_r" ; lv2:name "Key R" ;
+        lv2:index 3 ; lv2:symbol "key_l" ; lv2:name "Key L" ;
+        lv2:designation pg:left ;
         pg:group <urn:kapellmeister:key>
     ] , [
         a lv2:OutputPort , lv2:AudioPort ;
