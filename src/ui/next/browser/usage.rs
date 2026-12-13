@@ -46,7 +46,7 @@ impl Usage {
         }
     }
 
-    pub(super) fn label(&self, plugin: &str) -> &str {
-        self.labels.get(plugin).map_or("Not in use", String::as_str)
+    pub(super) fn label(&self, plugin: &str) -> Option<&str> {
+        self.labels.get(plugin).map(String::as_str)
     }
 }

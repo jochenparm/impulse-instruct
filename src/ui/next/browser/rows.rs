@@ -175,14 +175,19 @@ impl Browser {
                 self.audition(engine, item, source, rate);
             }
         }
-        let midi;
-        let usage = if item.midi_effect {
-            midi = format!("MIDI · {}", self.usage.label(&item.key));
-            midi.as_str()
-        } else if item.group.plugin() {
-            self.usage.label(&item.key)
+        let usage = if item.group.plugin() {
+            self.usage.label(&item.key).unwrap_or(&item.description)
         } else {
             &item.description
+        };
+        let midi;
+        let usage = if item.midi_effect && !usage.is_empty() {
+            midi = format!("MIDI · {usage}");
+            &midi
+        } else if item.midi_effect {
+            "MIDI effect"
+        } else {
+            usage
         };
         let row = list_button(ui, &id, item, usage, selected);
         if active {

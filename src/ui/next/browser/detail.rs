@@ -7,7 +7,6 @@ use super::{
     catalog::{Group, Item},
 };
 use crate::{
-    agent::sounds::{Sound, Sounds},
     api::engine::EngineApi,
     command::{At, Author, Command, Transaction},
     conductor::{Handle, View},
@@ -95,19 +94,31 @@ impl Details<'_> {
                 }
                 Group::Styles => {
                     if let Some(style) = StyleCatalog::get().find_by_id(&item.key) {
-                        ui.label(&style.brief);
+                        ui.collapsing("Style notes", |ui| ui.label(&style.brief));
                     }
                 }
                 _ => {}
             }
         }
-        let track = target(ui, project, self.selection);
+        let track = ui
+            .horizontal(|ui| {
+                if let Some(instrument) = target_track(project, self.selection.focus)
+                    .and_then(|track| track.instrument.as_ref())
+                {
+                    browser.keep_button(ui, self.view.epoch(), instrument);
+                }
+                target(ui, project, self.selection)
+            })
+            .inner;
         let busy = browser.operation.is_some() || browser.loading.is_some();
         let Some(track) = track else {
+            browser.save = None;
             if let Some(item) = item.filter(|i| matches!(i.group, Group::Sounds | Group::Presets)) {
                 self.audition(ui, browser, item);
             }
-            if kit::button(ui, "browser.track.add", "Add track").clicked() {
+            let add = kit::icon_action(ui, "browser.track.add", "Add track", Icon::Add)
+                .on_hover_text("Add track");
+            if kit::clicked_on(&add, self.view.epoch()) {
                 self.command(
                     browser,
                     None,
@@ -157,16 +168,22 @@ impl Details<'_> {
                 Group::Styles => {
                     if let Some(player) = &track.owner {
                         let label = format!("Set style for {player}");
-                        if ui
+                        let apply = ui
                             .add_enabled_ui(!busy, |ui| {
                                 target_action(ui, "browser.style.apply", &label)
                             })
-                            .inner
-                            .clicked()
-                        {
+                            .inner;
+                        let choice = (
+                            self.view.epoch(),
+                            Destination::new(track),
+                            player.clone(),
+                            project.styles.get(player).cloned(),
+                            item.key.clone(),
+                        );
+                        if kit::clicked_on(&apply, choice) {
                             self.command(
                                 browser,
-                                None,
+                                Some(track),
                                 label,
                                 Command::SetStyle {
                                     player: player.clone(),
@@ -181,58 +198,7 @@ impl Details<'_> {
                 _ => {}
             }
         }
-        if let Some(instrument) = &track.instrument {
-            let toggle = kit::pill(ui, "browser.save.form", "Keep sound…", browser.save).clicked();
-            if browser.save {
-                for (id, name, value) in [
-                    ("browser.save.name", "Sound name", &mut browser.name),
-                    (
-                        "browser.save.tags",
-                        "Tags, separated by commas",
-                        &mut browser.tags,
-                    ),
-                ] {
-                    let response = ui
-                        .add(
-                            egui::TextEdit::singleline(value)
-                                .id_salt(id)
-                                .hint_text(name)
-                                .desired_width(ui.available_width()),
-                        )
-                        .accessible_name(name);
-                    probe::identify(&response, id);
-                }
-                if ui
-                    .add_enabled_ui(
-                        !busy
-                            && !browser.name.trim().is_empty()
-                            && self.engine.supervisor.is_some(),
-                        |ui| kit::button(ui, "browser.save", "Keep sound"),
-                    )
-                    .inner
-                    .clicked()
-                {
-                    let sound = Sound {
-                        name: browser.name.trim().into(),
-                        plugin: instrument.plugin.clone(),
-                        role: format!("{:?}", track.role).to_lowercase(),
-                        author: "you".into(),
-                        tags: browser
-                            .tags
-                            .split(',')
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_owned)
-                            .collect(),
-                    };
-                    self.save(browser, track.id, sound);
-                }
-            }
-            if toggle {
-                browser.save = !browser.save;
-                ui.ctx().request_repaint();
-            }
-        }
+        browser.keep_form(ui, self, track, busy);
     }
 
     pub(super) fn load(&mut self, browser: &mut Browser, track: &Track, item: &Item) {
@@ -284,6 +250,13 @@ impl Details<'_> {
     }
 
     fn command(&self, browser: &mut Browser, track: Option<&Track>, label: String, cmd: Command) {
+        let style = match &cmd {
+            Command::SetStyle { player, .. } => Some((
+                player.clone(),
+                self.view.session.project.styles.get(player).cloned(),
+            )),
+            _ => None,
+        };
         let tx = Transaction {
             at: At::Now,
             author: Author::User,
@@ -292,11 +265,18 @@ impl Details<'_> {
         };
         let reply = if let Some(track) = track {
             let target = Destination::new(track);
+            let id = track.id;
             self.handle.submit_checked(
                 self.view.epoch(),
                 tx,
-                "The destination track changed. Choose a track again.",
-                move |project| target.matches(project),
+                "The destination track changed. Check its player and try again.",
+                move |project| {
+                    target.matches(project)
+                        && style.as_ref().is_none_or(|(player, before)| {
+                            project.track(id).and_then(|t| t.owner.as_ref()) == Some(player)
+                                && project.styles.get(player) == before.as_ref()
+                        })
+                },
             )
         } else {
             self.handle.submit(tx)
@@ -307,28 +287,6 @@ impl Details<'_> {
                 .map_err(|why| why.to_string())?
                 .map_err(|why| why.to_string())?;
             Ok(label)
-        }));
-    }
-
-    fn save(&self, browser: &mut Browser, track: TrackId, sound: Sound) {
-        let Some(supervisor) = self.engine.supervisor.clone() else {
-            return;
-        };
-        let (handle, home, epoch) = (
-            self.handle.clone(),
-            self.engine.data_dir.clone(),
-            self.view.epoch(),
-        );
-        browser.operation = Some(Job::spawn("keep sound", move || {
-            if handle.view().epoch() != epoch {
-                return Err("The project changed".into());
-            }
-            let bytes = supervisor.state_for(track, &sound.plugin)?;
-            if handle.view().epoch() != epoch {
-                return Err("The project changed".into());
-            }
-            Sounds::at(&home).save(&sound, &bytes)?;
-            Ok(format!("Kept {}", sound.name))
         }));
     }
 
@@ -412,13 +370,12 @@ impl Details<'_> {
             Group::Files => ("Export copy…", Action::PickExport),
             _ => return,
         };
-        if ui
+        let button = ui
             .add_enabled_ui(self.projects.ready(&projects), |ui| {
                 kit::button(ui, "browser.file.open", label)
             })
-            .inner
-            .clicked()
-        {
+            .inner;
+        if kit::clicked_on(&button, (self.view.epoch(), item.group, item.key.clone())) {
             self.projects.request(ui.ctx(), &projects, action);
         }
     }
@@ -459,15 +416,14 @@ fn target<'a>(
         .show_ui(ui, |ui| {
             for track in &project.tracks {
                 let id = format!("browser.target.{}", track.id.0);
-                if kit::track_chip(
+                let chip = kit::track_chip(
                     ui,
                     &id,
                     &track.name,
                     tokens::TRACKS[usize::from(track.color)].1,
                     current.id == track.id,
-                )
-                .clicked()
-                {
+                );
+                if kit::clicked_on(&chip, Destination::new(track)) {
                     // Re-selecting this track still takes precedence over a pending drop.
                     selection.track(track.id);
                 }
@@ -491,6 +447,65 @@ mod tests {
     #[test]
     fn a_browser_choice_from_the_old_frame_cannot_load_onto_a_reused_track_id() {
         refuse_replaced_track(true);
+    }
+
+    #[test]
+    fn a_style_choice_cannot_overwrite_a_new_assignment_or_player_edit() {
+        use crate::{command::Session, conductor};
+        use std::time::Duration;
+
+        let wait = Duration::from_secs(2);
+        let (handle, _clock, _) = conductor::spawn(Session::default(), Box::new(|_| true));
+        let apply = |cmds| {
+            handle
+                .submit(Transaction {
+                    at: At::Now,
+                    author: Author::User,
+                    label: "Band".into(),
+                    cmds,
+                })
+                .recv_timeout(wait)
+                .unwrap()
+                .unwrap();
+        };
+        let owner = |name: &str| Command::SetOwner {
+            track: TrackId(0),
+            owner: Some(name.into()),
+        };
+        let style = |name: &str| Command::SetStyle {
+            player: "Nina".into(),
+            style: Some(name.into()),
+        };
+        apply(vec![
+            Command::AddTrack {
+                name: "Bass".into(),
+                role: None,
+            },
+            owner("Nina"),
+        ]);
+        for update in [style("other"), owner("Lena")] {
+            let drawn = handle.view();
+            apply(vec![update]);
+            let before = handle.view();
+            let mut browser = Browser::default();
+            Details {
+                engine: &Default::default(),
+                handle: &handle,
+                projects: &mut Default::default(),
+                selection: &mut Default::default(),
+                view: &drawn,
+            }
+            .command(
+                &mut browser,
+                Some(&drawn.session.project.tracks[0]),
+                "Assign style".into(),
+                style("acid_classic"),
+            );
+            let why = browser.operation.unwrap().wait(wait).unwrap().unwrap_err();
+            assert!(why.contains("destination track changed"), "{why}");
+            assert_eq!(handle.view().history_cursor, before.history_cursor);
+            assert_eq!(handle.view().session.project.styles["Nina"], "other");
+        }
     }
 
     #[test]
