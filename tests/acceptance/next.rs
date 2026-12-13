@@ -173,6 +173,8 @@ fn ci_next_window_state() {
         } else {
             app.click(&app.by_id(toggle));
         }
+        // The next click depends on the new layout, especially the track under Detail.
+        app.by_id(splitter);
     }
     for ((toggle, id, _, _), before) in panels.into_iter().zip(expanded) {
         app.until(&format!("{id} restored to {before:?}"), 10.0, |app| {
