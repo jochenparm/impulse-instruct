@@ -51,6 +51,57 @@ impl<T: Copy> Lag<T> {
     }
 }
 
+/// A scheduled control travels to an audio insert with the sample it
+/// describes. Manual knob changes are drained separately and stay immediate.
+#[derive(Default)]
+pub(super) struct ParameterDelay {
+    delay: usize,
+    frame: u64,
+    pending: std::collections::VecDeque<(u64, km_ipc::shm::Event)>,
+}
+
+impl ParameterDelay {
+    pub fn new(delay: usize) -> Self {
+        if delay == 0 {
+            return Self::default();
+        }
+        // Room for a burst at the stage limit plus the intervening samples.
+        Self {
+            delay,
+            frame: 0,
+            pending: std::collections::VecDeque::with_capacity(km_ipc::shm::MAX_EVENTS + delay),
+        }
+    }
+
+    pub fn adopt(&mut self, old: &mut Self) {
+        if self.delay == old.delay {
+            std::mem::swap(self, old);
+        }
+    }
+
+    pub fn advance(&mut self, events: &mut Vec<km_ipc::shm::Event>, frames: usize) {
+        if self.delay == 0 {
+            return;
+        }
+        let due = self.frame + self.delay as u64;
+        for event in events.drain(..) {
+            if self.pending.len() == self.pending.capacity() {
+                break;
+            }
+            self.pending
+                .push_back((due + u64::from(event.offset), event));
+        }
+        let end = self.frame + frames as u64;
+        while let Some((at, mut event)) = self.pending.pop_front_if(|(at, _)| *at < end) {
+            if events.len() < events.capacity() {
+                event.offset = (at - self.frame) as u32;
+                events.push(event);
+            }
+        }
+        self.frame = end;
+    }
+}
+
 pub(super) type Sends = std::collections::BTreeMap<BusId, Lag<f32>>;
 
 pub(super) struct Positions(Vec<f64>);

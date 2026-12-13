@@ -45,6 +45,7 @@ pub struct Stage {
     /// Which insert it is; `None` for an instrument.
     pub insert: Option<InsertId>,
     pub(super) before: usize,
+    pub(super) controls: automation::ParameterDelay,
     pub(super) key: Option<usize>,
 }
 
@@ -443,8 +444,28 @@ pub(super) struct Cycle<'a> {
 }
 
 impl ChainPlan {
+    pub(super) fn align(&mut self, input: usize, hold: usize) {
+        if hold > 0 {
+            self.hold = Some(automation::Lag::new(hold));
+        }
+        let first = self.midi_path().len();
+        for stage in &mut self.stages[first..] {
+            stage.controls = automation::ParameterDelay::new(input + hold + stage.before);
+        }
+    }
+
     fn adopt(&mut self, old: Option<&mut Self>) {
-        if let (Some(delay), Some(old)) = (&mut self.hold, old)
+        let Some(old) = old else { return };
+        for stage in &mut self.stages {
+            if let Some(prior) = old
+                .stages
+                .iter_mut()
+                .find(|s| s.helper_instance == stage.helper_instance)
+            {
+                stage.controls.adopt(&mut prior.controls);
+            }
+        }
+        if let Some(delay) = &mut self.hold
             && self
                 .stages
                 .iter()
@@ -497,7 +518,7 @@ impl ChainPlan {
             self.status.late();
             return false;
         }
-        let Some(first) = self.stages.first() else {
+        let Some(first) = self.stages.first().map(|stage| stage.slot) else {
             return false;
         };
         if Instant::now() >= cycle.deadline {
@@ -506,7 +527,8 @@ impl ChainPlan {
         }
         let midi_len = self.midi_path().len();
         let reset = midi_len != 0 && self.status.reset_notes.swap(false, Ordering::Relaxed);
-        for (k, stage) in self.stages.iter().enumerate() {
+        let mut stages = self.stages.iter_mut().enumerate().peekable();
+        while let Some((k, stage)) = stages.next() {
             let words = &self.chain.stages[stage.slot];
             if let Some(key) = stage.key {
                 // SAFETY: the previous cycle is idle. No stage can wake
@@ -527,7 +549,7 @@ impl ChainPlan {
             let next = if k + 1 == midi_len && self.hold.is_some() {
                 TAIL
             } else {
-                self.stages.get(k + 1).map_or(TAIL, |n| n.slot as u32)
+                stages.peek().map_or(TAIL, |(_, n)| n.slot as u32)
             };
             words.next.store(next, Ordering::Relaxed);
             scratch.clear();
@@ -641,6 +663,7 @@ impl ChainPlan {
                 }
                 scratch.push(event);
             }
+            stage.controls.advance(scratch, cycle.frames);
             stage.parameters.drain_after(scratch, prefix);
             // SAFETY: the chain is idle (checked above), so the app owns
             // every stage's events.
@@ -669,7 +692,7 @@ impl ChainPlan {
         // SAFETY: as above.
         unsafe { write_transport(&self.chain, cycle.transport) };
         self.status.started.store(cycle.number, Ordering::Relaxed);
-        start_cycle(&self.chain, cycle.number, first.slot);
+        start_cycle(&self.chain, cycle.number, first);
         true
     }
 
@@ -1189,6 +1212,7 @@ mod tests {
             .enumerate()
             .map(|(slot, insert)| Stage {
                 before: 0,
+                controls: Default::default(),
                 key: None,
                 helper_instance: slot as u64,
                 slot,

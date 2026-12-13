@@ -138,6 +138,7 @@ fn instrument_with_knob() -> ChainPlan {
         chain: Arc::new(chain),
         stages: vec![Stage {
             before: 0,
+            controls: Default::default(),
             key: None,
             helper_instance: 1,
             slot: 0,
@@ -267,6 +268,7 @@ fn a_full_midi_effect_input_leaves_the_instruments_own_automation_budget_intact(
         0,
         Stage {
             before: 0,
+            controls: Default::default(),
             key: None,
             helper_instance: 2,
             slot: 1,

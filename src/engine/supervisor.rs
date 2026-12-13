@@ -428,6 +428,7 @@ fn chain_plan(
             parameters: s.parameters.clone(),
             insert: s.insert,
             before: latency,
+            controls: Default::default(),
             key,
         });
         latency += s.latency as usize;

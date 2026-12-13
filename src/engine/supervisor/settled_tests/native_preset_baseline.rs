@@ -113,6 +113,7 @@ fn check_gesture(loaded: f64, replace: fn(&mut Slot), editor: bool) {
         chain: Arc::new(chain),
         stages: vec![Stage {
             before: 0,
+            controls: Default::default(),
             key: None,
             helper_instance: slot.helper_instance,
             slot: 0,
