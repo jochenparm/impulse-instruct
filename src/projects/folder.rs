@@ -93,6 +93,8 @@ struct TrackDoc {
     owner: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     instrument: Option<Instrument>,
+    #[serde(default)]
+    instrument_step: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     midi_out: Option<MidiOut>,
     #[serde(default)]
@@ -282,6 +284,9 @@ fn format_track(track: &Track) -> Result<Vec<u8>, String> {
     }
     if let Some(instrument) = &track.instrument {
         push_field(&mut out, &mut first, "instrument", instrument)?;
+        if let Some(step) = instrument.installed_at {
+            push_field(&mut out, &mut first, "instrument_step", &step)?;
+        }
     }
     if let Some(midi_out) = &track.midi_out {
         push_field(&mut out, &mut first, "midi_out", midi_out)?;
@@ -572,7 +577,10 @@ pub(super) fn read_project(files: &Files) -> Result<Project, String> {
                     role: doc.role,
                     owner: doc.owner,
                     assignment: Default::default(),
-                    instrument: doc.instrument,
+                    instrument: doc.instrument.map(|mut instrument| {
+                        instrument.installed_at = doc.instrument_step;
+                        instrument
+                    }),
                     midi_out: doc.midi_out,
                     mix: doc.mix,
                     inserts: doc.inserts,

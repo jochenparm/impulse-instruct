@@ -35,6 +35,33 @@ fn content() -> Content {
 }
 
 #[test]
+fn folder_history_distinguishes_a_reinstalled_instrument_from_the_same_install() {
+    use std::sync::Arc;
+    let mut original = content();
+    let legacy = files(&original).unwrap();
+    let track = TrackId(0);
+    let installed = Arc::make_mut(&mut original.project.tracks[0])
+        .instrument
+        .as_mut()
+        .unwrap();
+    installed.installed_at = Some(8);
+    let restored = read(&files(&original).unwrap()).unwrap();
+    let instrument = original.project.instrument(track).unwrap();
+    let mut loaded = restored.project.instrument(track).unwrap().clone();
+    assert!(loaded.same_install(instrument));
+    assert_ne!(loaded.instance(), instrument.instance());
+    loaded.retain_instance(instrument);
+    assert_eq!(loaded.instance(), instrument.instance());
+    loaded.installed_at = Some(10);
+    assert!(!loaded.same_install(instrument));
+    let old = read(&legacy).unwrap();
+    let unidentified = old.project.instrument(track).unwrap();
+    assert!(!unidentified.same_install(instrument));
+    assert!(!unidentified.same_install(unidentified));
+    assert_eq!(files(&old).unwrap(), legacy);
+}
+
+#[test]
 fn a_project_folder_reads_back_exactly_what_was_written() {
     let content = content();
     let map = files(&content).unwrap();

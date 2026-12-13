@@ -3325,7 +3325,7 @@ impl Conductor {
                     tx.author.clone(),
                     &tx.label,
                     &before.project,
-                    &session.project,
+                    &mut session.project,
                 );
                 let entry = log_entry(&tx, &before.project, self.last_rev);
                 log::info!(
@@ -3448,6 +3448,19 @@ impl Conductor {
 
     /// Make `project` (from undo or redo) the current one, as a new revision.
     fn restore(&mut self, mut snapshot: Snapshot, label: String) {
+        for track in &mut snapshot.project.tracks {
+            if let Some(saved) = &track.instrument
+                && let Some(live) = self.session.project.instrument(track.id)
+                && saved.same_install(live)
+                && saved.instance() != live.instance()
+            {
+                Arc::make_mut(track)
+                    .instrument
+                    .as_mut()
+                    .unwrap()
+                    .retain_instance(live);
+            }
+        }
         if let (Some(writer), Some(stamp)) = (&self.cursor_writer, self.sounds.stamp()) {
             let (capture, sounds) = crate::projects::sound::CursorCapture::new(
                 self.epoch(),

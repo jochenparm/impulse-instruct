@@ -295,7 +295,21 @@ impl ProjectHistory {
         self.tree.cursor()
     }
 
-    pub fn edit(&mut self, author: Author, label: &str, before: &Project, after: &Project) {
+    pub fn edit(&mut self, author: Author, label: &str, before: &Project, after: &mut Project) {
+        // Step numbers remain unique across Undo branches and app restarts.
+        for track in &mut after.tracks {
+            if track
+                .instrument
+                .as_ref()
+                .is_some_and(|i| i.installed_at.is_none())
+            {
+                Arc::make_mut(track)
+                    .instrument
+                    .as_mut()
+                    .unwrap()
+                    .installed_at = Some(self.tree.next_id());
+            }
+        }
         // A first native gesture can reveal a knob value missing from the saved model.
         self.tree.restore(
             self.cursor(),
@@ -692,9 +706,9 @@ mod tests {
         event.bytes = None;
         event.deferred = Some(a);
         assert!(!history.settle(&event));
-        let replacement = project();
+        let mut replacement = project();
         assert!(history.finish_departing(&p, &replacement).is_some());
-        history.edit(Author::Api, "Replace track", &p, &replacement);
+        history.edit(Author::Api, "Replace track", &p, &mut replacement);
         assert!(history.finish_deferred(&p).is_none());
         assert!(history.sounds.seeds().is_empty());
     }

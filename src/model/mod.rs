@@ -172,11 +172,14 @@ pub struct MidiOut {
 
 /// The plugin a track's notes play: a key from the plugin registry,
 /// `<format>:<id>`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct Instrument {
-    /// Undo snapshots retain this allocation. Project files store only plugin data.
+    /// Runtime identity is never read from a project file.
     #[serde(skip)]
     allocation: Arc<()>,
+    /// Folder history only. A replacement can reuse both the track id and plugin key.
+    #[serde(skip)]
+    pub(crate) installed_at: Option<u64>,
     #[serde(skip)]
     pub(crate) knob_players: mixer::KnobPlayers,
     pub plugin: String,
@@ -185,10 +188,17 @@ pub struct Instrument {
     pub params: BTreeMap<u32, f64>,
 }
 
+impl PartialEq for Instrument {
+    fn eq(&self, other: &Self) -> bool {
+        self.plugin == other.plugin && self.params == other.params
+    }
+}
+
 impl Instrument {
     pub fn new(plugin: String) -> Self {
         Self {
             allocation: Arc::default(),
+            installed_at: None,
             knob_players: Default::default(),
             plugin,
             params: BTreeMap::new(),
@@ -197,6 +207,16 @@ impl Instrument {
 
     pub(crate) fn instance(&self) -> mixer::InsertInstance {
         mixer::InsertInstance(self.allocation.clone())
+    }
+
+    pub(crate) fn same_install(&self, other: &Self) -> bool {
+        self.installed_at.is_some()
+            && self.installed_at == other.installed_at
+            && self.plugin == other.plugin
+    }
+
+    pub(crate) fn retain_instance(&mut self, current: &Self) {
+        self.allocation.clone_from(&current.allocation);
     }
 
     /// An immediate installation is applied to both sides of a pending bar.
