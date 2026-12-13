@@ -317,25 +317,58 @@ pub fn avatar(ui: &mut Ui, id: &str, name: &str, color: Color32) -> Response {
     })
 }
 
+fn paint_light(ui: &Ui, center: egui::Pos2, active: bool) {
+    let radius = (tokens::SPACE_SM - tokens::HAIRLINE) * 0.5;
+    if active {
+        ui.painter()
+            .circle_filled(center, radius, tokens::METER_SAFE);
+    } else {
+        ui.painter().circle_stroke(
+            center,
+            radius,
+            Stroke::new(tokens::HAIRLINE, tokens::TEXT_MUTED),
+        );
+    }
+}
+
 /// A compact status light for routing rows with their own text labels.
 pub fn activity_light(ui: &mut Ui, id: &str, active: bool) -> Response {
     let name = if active { "Active" } else { "Inactive" };
     named(ui, id, name, |ui| {
         let (rect, r) = ui.allocate_exact_size(Vec2::splat(tokens::SPACE_SM), Sense::hover());
-        let radius = (rect.width() - tokens::HAIRLINE) * 0.5;
-        if active {
-            ui.painter()
-                .circle_filled(rect.center(), radius, tokens::METER_SAFE);
-        } else {
-            ui.painter().circle_stroke(
-                rect.center(),
-                radius,
-                Stroke::new(tokens::HAIRLINE, tokens::TEXT_MUTED),
-            );
-        }
+        paint_light(ui, rect.center(), active);
         r.widget_info(|| WidgetInfo::labeled(Role::Label, r.enabled(), name));
         r
     })
+}
+
+/// A route can be enabled even while its port is offline. The activity
+/// light on the row below the matrix describes the live connection.
+pub fn route_button(
+    ui: &mut Ui,
+    id: &str,
+    from: &str,
+    to: &str,
+    enabled: Option<bool>,
+) -> Response {
+    let action = match enabled {
+        Some(true) => "Remove enabled route",
+        Some(false) => "Remove disabled route",
+        None => "Add route",
+    };
+    let name = format!("{action} from {from} to {to}");
+    let button = Button::new("")
+        .small()
+        .min_size(Vec2::splat(tokens::SPACE_XL));
+    let response = press(ui, id, &name, button, tokens::RADIUS_PILL);
+    let center = response.rect.center();
+    if let Some(on) = enabled {
+        paint_light(ui, center, on);
+    } else {
+        ui.painter()
+            .circle_filled(center, tokens::HAIRLINE, tokens::TEXT_MUTED);
+    }
+    response.on_hover_text(name)
 }
 
 pub fn status_pill(ui: &mut Ui, id: &str, name: &str, color: Color32) -> Response {
