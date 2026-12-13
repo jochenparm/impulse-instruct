@@ -60,7 +60,7 @@ impl Browser {
         busy: bool,
     ) {
         let Some(draft) = &mut self.save else { return };
-        // The destination chooser above the fields can change the track in this frame.
+        // Check the instance again at the point of use before scheduling a capture.
         let Some(instrument) = track
             .instrument
             .as_ref()
