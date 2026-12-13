@@ -133,12 +133,19 @@ fn ci_next_held_browser_insert() {
         app.until("Delay and Plain drawn before the drop slot", 5.0, |a| {
             let tree = a.tree();
             (tree.by_id(&delay)?.name()? == "KM Test Delay"
-                && tree.by_id(&plain)?.name()? == "KM Test Plain")
+                && tree.by_id(&plain)?.name()? == "KM Test Plain"
+                && tree.by_id(&delay)?.center()?.0 < tree.by_id(&plain)?.center()?.0)
                 .then_some(())?;
             tree.by_id("device.chain.end")?.bounds
         })
     };
-    for source in [format!("browser.effects.{PLAIN}"), delay.clone()] {
+    let first = format!("insert.{}", original[0]["id"].as_u64().unwrap());
+    let grip = format!("{first}.grip");
+    for source in [
+        format!("browser.effects.{PLAIN}"),
+        delay.clone(),
+        grip.clone(),
+    ] {
         let [left, top, right, bottom] = gap();
         let (tx, ty) = ((left + right) / 2.0, (top + bottom) / 2.0);
         let from = app.by_id(&source);
@@ -169,9 +176,18 @@ fn ci_next_held_browser_insert() {
         undo();
     }
 
+    let [l, t, r, b] = gap();
+    let handle = app.by_id(&grip);
+    let (x, y) = handle.center().unwrap();
+    app.drag(&handle, (l + r) / 2.0 - x, (t + b) / 2.0 - y);
+    app.until("the grip moves Delay after Plain", 5.0, |a| {
+        (project(a)["tracks"][0]["inserts"][1] == original[0]).then_some(())
+    });
+    undo();
+    assert_eq!(project(&app)["tracks"][0]["inserts"], original);
+
     // The title, position, plugin and number can all be identical after
     // Undo. Neither the power button nor the open menu owns the replacement.
-    let first = format!("insert.{}", original[0]["id"].as_u64().unwrap());
     let options = format!("{first}.options");
     for action in ["bypass", "down", "remove"] {
         gap();
@@ -243,6 +259,9 @@ fn ci_next_midi_effect_chain() {
         let sine = tree.by_id("device.0.card")?.center()?;
         (midi.0 < sine.0).then_some(())
     });
+    let tree = app.tree();
+    assert!(tree.by_id(&format!("insert.{id}.sidechain")).is_none());
+    assert!(tree.by_id("device.0.sidechain").is_none());
     app.shot("midi-effect");
 
     submit(
@@ -377,6 +396,13 @@ fn ci_next_device_chain() {
     );
     // Both KM Test Delay and KM Test Plain delay the signal by 100 frames.
     latency(200);
+    let tree = app.tree();
+    for id in [plain, delay] {
+        let input = tree.by_id(&format!("insert.{id}.sidechain")).unwrap();
+        assert!(input.disabled);
+        let status = tree.by_id(&format!("insert.{id}.status")).unwrap();
+        assert!(input.bounds.unwrap()[2] <= status.bounds.unwrap()[0]);
+    }
     let instrument = app.by_id("device.0.card").center().unwrap();
     let delay_card = app.by_id(&format!("insert.{delay}.card"));
     let plain_title = app.by_id(&format!("insert.{plain}.title"));

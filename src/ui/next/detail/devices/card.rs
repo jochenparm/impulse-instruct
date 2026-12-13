@@ -127,7 +127,18 @@ pub(super) fn header(
         return;
     };
     ui.horizontal(|ui| {
-        if let Place::Insert(_) = d.place {
+        ui.spacing_mut().item_spacing.x = tokens::SPACE_XS;
+        if let Place::Insert(insert) = d.place {
+            let grip = ui
+                .add_sized(
+                    vec2(tokens::ICON_SIZE, tokens::BUTTON_HEIGHT),
+                    egui::Label::new(Icon::Grip.text().color(tokens::TEXT_MUTED))
+                        .sense(Sense::drag()),
+                )
+                .on_hover_cursor(egui::CursorIcon::Grab)
+                .on_hover_text("Drag to move this device");
+            identify(&grip, &format!("{name}.grip"), &format!("Move {}", d.name));
+            grip.dnd_set_drag_payload(insert);
             let button = kit::icon_button(
                 ui,
                 &format!("{name}.bypass"),
@@ -199,7 +210,7 @@ fn options(
     target: &Target,
 ) {
     let epoch = chain.view.epoch();
-    let menu = menu(ui, Icon::Collapse.text(), |ui| {
+    let menu = menu(ui, Icon::More.text(), |ui| {
         let strip = StripRef::Track {
             track: chain.track.id,
         };
@@ -314,7 +325,34 @@ pub(super) fn status(ui: &mut Ui, chain: &Chain<'_>, d: &Device, name: &str) -> 
             text.push_str(why);
         }
     }
-    kit::status_pill(ui, &format!("{name}.status"), &text, color)
+    let pill = |ui: &mut Ui| kit::status_pill(ui, &format!("{name}.status"), &text, color);
+    let audio_effect = matches!(d.place, Place::Insert(id)
+        if chain.track.inserts.iter().any(|i| i.id == id && !i.midi_effect));
+    if !audio_effect
+        || !status.is_some_and(|s| s.state == SlotState::Running && !s.late && s.message.is_none())
+    {
+        return pill(ui);
+    }
+    // Reserve room for the audio input until sidechain routing is available.
+    // The modulation cable must clear both the input and the status pill.
+    ui.allocate_ui_with_layout(
+        vec2(ui.available_width(), tokens::SPACE_XL),
+        Layout::right_to_left(Align::Center),
+        |ui| {
+            ui.spacing_mut().interact_size.y = tokens::SPACE_XL;
+            let status = pill(ui);
+            let stub = Button::new(RichText::new("Sidechain").size(tokens::CAPTION))
+                .fill(tokens::RAISED)
+                .stroke(Stroke::NONE);
+            let input = ui
+                .add_enabled(false, stub)
+                .on_disabled_hover_text("Sidechain routing is not available yet");
+            identify(&input, &format!("{name}.sidechain"), "Sidechain");
+            kit::dashed(ui, input.rect, tokens::LINE_STRONG);
+            status.union(input)
+        },
+    )
+    .inner
 }
 
 /// The recessed end of the chain: drop a plugin here, or pick one.
