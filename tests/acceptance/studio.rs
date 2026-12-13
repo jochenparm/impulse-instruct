@@ -290,6 +290,9 @@ fn ci_next_studio_routes_and_devices() {
     let switch = format!("route.{route}.enabled");
     let status = format!("route.{route}.status");
     let rules = format!("route.{route}.rules");
+    let cell = format!(r#"route.port "Missing Studio keys".track {track}"#);
+    let enabled = app.by_id(&cell);
+    assert!(enabled.name().unwrap().starts_with("Remove enabled route"));
     click(&switch);
     app.until("project route disabled", 5.0, |app| {
         (app.get("/api/project").1["project"]["routes"][0]["enabled"] == false).then_some(())
@@ -298,7 +301,13 @@ fn ci_next_studio_routes_and_devices() {
     // shorter "off" label moves the Rules button within the same row.
     let rules = app.until("disabled route reaches the window", 10.0, |app| {
         let tree = app.tree();
-        if tree.by_id(&switch)?.name()? != "On" || tree.by_id(&status)?.name()? != "off" {
+        if tree.by_id(&switch)?.name()? != "On"
+            || tree.by_id(&status)?.name()? != "off"
+            || !tree
+                .by_id(&cell)?
+                .name()?
+                .starts_with("Remove disabled route")
+        {
             return None;
         }
         tree.by_id(&rules).cloned()

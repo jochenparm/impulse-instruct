@@ -52,6 +52,54 @@ fn the_send_destination_is_painted_below_its_dial() {
 }
 
 #[test]
+fn midi_matrix_cells_distinguish_enabled_disabled_and_empty_without_font_symbols() {
+    let mut size = None;
+    for (enabled, action) in [
+        (Some(true), "Remove enabled route"),
+        (Some(false), "Remove disabled route"),
+        (None, "Add route"),
+    ] {
+        let ctx = context();
+        let mut center = egui::Pos2::ZERO;
+        let output = frame(&ctx, RawInput::default(), |ui| {
+            let cell = route_button(ui, "cell", "Keys", "Lead", enabled);
+            center = cell.rect.center();
+            assert_eq!(cell.rect.size(), *size.get_or_insert(cell.rect.size()));
+        });
+        let update = output.platform_output.accesskit_update.unwrap();
+        let (_, button) = update
+            .nodes
+            .iter()
+            .find(|(_, n)| n.author_id() == Some("cell"))
+            .unwrap();
+        assert_eq!(button.role(), Role::Button);
+        assert_eq!(
+            button.label().unwrap(),
+            format!("{action} from Keys to Lead")
+        );
+        let mark = output
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Circle(circle) if circle.center == center => Some(circle),
+                _ => None,
+            })
+            .expect("draw the state at the button centre");
+        match enabled {
+            Some(true) => {
+                assert!(mark.radius > tokens::HAIRLINE);
+                assert_eq!(mark.fill, tokens::METER_SAFE);
+            }
+            Some(false) => {
+                assert!(mark.radius > tokens::HAIRLINE && mark.stroke.width > 0.0);
+                assert_eq!(mark.fill, Color32::TRANSPARENT);
+            }
+            None => assert_eq!(mark.radius, tokens::HAIRLINE),
+        }
+    }
+}
+
+#[test]
 fn controls_expose_their_name_id_bounds_role_and_live_state() {
     let ctx = context();
     let mut gain = 0.5;
