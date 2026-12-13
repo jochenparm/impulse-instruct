@@ -61,8 +61,16 @@ pub(super) enum Cursor {
     Lane(ClipId, ParamTarget, u32),
 }
 
+/// Keep the occurrence's meter while editing notes or points inside a clip.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Origin {
+    Scene(SceneId),
+    Timeline(Placement),
+}
+
 #[derive(Clone, Debug, Default)]
 pub(super) struct EditSelection {
+    pub origin: Option<Origin>,
     pub focus: Selection,
     pub items: Items,
     pub cursor: Option<Cursor>,
@@ -72,7 +80,10 @@ pub(super) struct EditSelection {
 // Two selections can describe the same objects even after another gesture.
 impl PartialEq for EditSelection {
     fn eq(&self, other: &Self) -> bool {
-        self.focus == other.focus && self.items == other.items && self.cursor == other.cursor
+        self.origin == other.origin
+            && self.focus == other.focus
+            && self.items == other.items
+            && self.cursor == other.cursor
     }
 }
 
@@ -90,6 +101,7 @@ impl EditSelection {
 
     pub fn clear(&mut self) {
         self.new_choice();
+        self.origin = None;
         self.focus = Selection::None;
         self.items = Items::None;
         self.cursor = None;
@@ -235,6 +247,7 @@ impl EditSelection {
         if let Some(cell) = start.or_else(|| selected.first().copied()) {
             self.new_choice();
             self.focus = Selection::Clip(cell.track, cell.clip);
+            self.origin = cell.scene.map(Origin::Scene);
             self.cursor = cell.cursor();
             self.items = Items::Clips(selected);
         } else {
@@ -254,13 +267,14 @@ impl EditSelection {
         if count == cells.len()
             || cells.iter().any(|c| {
                 self.focus == Selection::Clip(c.track, c.clip)
-                    && (insertion.is_some() || self.cursor == c.cursor())
+                    && self.origin == c.scene.map(Origin::Scene)
             })
         {
             return;
         }
         if let Some(first) = cells.first() {
             self.focus = Selection::Clip(first.track, first.clip);
+            self.origin = first.scene.map(Origin::Scene);
             self.cursor = insertion.or_else(|| first.cursor());
         } else {
             self.clear();
@@ -299,6 +313,7 @@ impl EditSelection {
         if let Some((track, p)) = start.or_else(|| selected.first().copied()) {
             self.new_choice();
             self.focus = Selection::Clip(track, p.clip);
+            self.origin = Some(Origin::Timeline(p));
             self.cursor = Some(Cursor::Timeline(track, u64::from(p.start)));
             self.items = Items::Placements(selected);
         } else {

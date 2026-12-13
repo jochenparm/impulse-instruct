@@ -37,13 +37,7 @@ pub(super) fn menu(
         }
     });
     named(append.response, "song.add-scene");
-    let current = view
-        .session
-        .perf
-        .song
-        .as_ref()
-        .filter(|s| !s.timeline && playing && tick >= s.start)
-        .and_then(|s| p.song.slot_at(p.meter().bar_of(tick - s.start)));
+    let current = super::super::clip_meter::current_slot(view, p, playing, tick).map(|(i, _)| i);
     ScrollArea::vertical()
         .max_height(t::DETAIL_HEIGHT)
         .show(ui, |ui| {

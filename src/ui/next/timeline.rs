@@ -42,8 +42,7 @@ pub(super) struct Timeline {
     locator_at: Option<(u64, u32)>,
     loop_draft: Option<controls::LoopDraft>,
     section_bars: u16,
-    tempo_bar: u32,
-    bpm: f64,
+    map: controls::MapEditor,
     message: String,
     changes: Vec<crossbeam_channel::Receiver<Result<Done, crate::command::Refusal>>>,
     committed: Vec<Done>,
@@ -73,8 +72,7 @@ impl Default for Timeline {
             locator_at: None,
             loop_draft: None,
             section_bars: 1,
-            tempo_bar: 2,
-            bpm: 120.0,
+            map: controls::MapEditor::default(),
             message: String::new(),
             changes: Vec::new(),
             committed: Vec::new(),
@@ -166,14 +164,13 @@ pub(super) fn show(
             if !timeline.message.is_empty() {
                 ui.colored_label(METER_HOT, &timeline.message);
             }
-            let bar = project.tempo.bar_ticks();
             let labels = TIMELINE_LABEL_WIDTH.min(ui.available_width() / 3.0);
             let available = ui.available_rect_before_wrap();
             let lanes = Rect::from_min_max(
                 pos2(available.left() + labels, available.top()),
                 available.max,
             );
-            let scale = Scale::timeline(bar);
+            let scale = Scale::Timeline(project.meter());
             let mut axis = scale.axis(timeline.first, state.timeline_zoom, lanes);
             if let Some(pos) = ui
                 .ctx()
@@ -201,12 +198,7 @@ pub(super) fn show(
                     .join(", ");
                 let landing = upcoming.landing_bar;
                 let bars = view.bars(tick);
-                let (num, den) = bars.signature_at(tick as u64);
-                let remaining = super::preview::countdown(
-                    landing - tick as u64,
-                    crate::model::bar_ticks(num, den),
-                    num,
-                );
+                let remaining = super::preview::countdown_between(bars, tick as u64, landing);
                 let label = format!("{who} · bar {} · in {remaining}", bars.bar_of(landing) + 1);
                 if agent_preview {
                     kit::agent_badge(ui, "timeline.upcoming", &label);
@@ -376,6 +368,9 @@ impl Timeline {
                     .last()
                     .map_or(0.0, |c| f64::from(c.tick)),
             )
+            .max(project.meter_changes.last().map_or(0.0, |change| {
+                meter.tick_of_bar(u64::from(change.bar - 1)) as f64
+            }))
             .max(axis.first + axis.span)
             .max(meter.tick_of_bar(16) as f64);
         let all = Axis {
@@ -426,15 +421,13 @@ impl Timeline {
         zoom: &mut f32,
         selection: &mut EditSelection,
     ) -> (Axis, Response) {
-        let bar = project.tempo.bar_ticks();
         let meter = project.meter();
         let (axis, response) = time_axis::ruler(
             ui,
             "timeline.ruler",
             axis,
-            Scale::timeline(bar),
+            Scale::Timeline(project.meter()),
             zoom,
-            meter,
             time_axis::Wheel::Arrangement,
         );
         self.first = axis.first;

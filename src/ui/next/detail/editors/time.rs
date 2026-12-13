@@ -31,7 +31,7 @@ impl Viewport {
         row.min.x += left;
         row.max.x -= right;
         if row.is_positive() {
-            let scale = Scale::clip(ctx.bar, ctx.clip.len);
+            let scale = Scale::Clip(ctx.meter, ctx.clip.len);
             let axis = scale.axis(self.first, *zoom, row);
             self.first = time_axis::ruler(
                 ui,
@@ -39,13 +39,6 @@ impl Viewport {
                 axis,
                 scale,
                 zoom,
-                crate::model::Meter {
-                    num: ctx.tempo.num,
-                    den: ctx.tempo.den,
-                    changes: &[],
-                    start: 0,
-                    cycle: None,
-                },
                 if ctx.crowded {
                     time_axis::Wheel::ScrollingEditor
                 } else {
@@ -67,7 +60,7 @@ impl Viewport {
         folded: Option<&[u8]>,
     ) -> Axis {
         let len = ctx.clip.len;
-        let scale = Scale::clip(ctx.bar, len);
+        let scale = Scale::Clip(ctx.meter, len);
         let mut axis = scale.axis(self.first, *zoom, rect);
         if canvas.hovered()
             && let Some(p) = canvas.hover_pos()
@@ -246,12 +239,17 @@ mod tests {
     use super::*;
     #[test]
     fn zoom_anchors_the_pointer_and_stops_at_clip_bounds() {
-        let scale = Scale::clip(3840, 15360);
+        let meter = super::super::tests::changing_meter(0);
+        let scale = Scale::Clip(meter, 15360);
         let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(100.0, 30.0));
         let a = scale.axis(1920.0, 1.0, rect);
         let b = scale.zoom_at(a, 25.0, 2.0);
-        assert_eq!(a.first + a.span * 0.25, b.first + b.span * 0.25);
+        assert_eq!(a.span, 2640.0); // half of the 4/4 bar and half of the 3/8 bar
+        assert!((a.first + a.span * 0.25 - b.first - b.span * 0.25).abs() < 1e-5);
+        assert_eq!(scale.axis(3840.0, 1.0, rect).span, 1440.0);
         assert_eq!(scale.zoom_at(b, 100.0, 0.125).first, 0.0);
+        let last = Scale::Clip(super::super::tests::changing_meter(3839), 15360);
+        assert_eq!(last.axis(0.0, 16.0, rect).span, 1.0);
     }
     #[test]
     fn folded_rows_round_trip_every_scale_at_both_ends_of_the_keyboard() {

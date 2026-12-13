@@ -491,21 +491,23 @@ impl View {
             .map(|(active, _)| active)
     }
 
-    /// The sounding clip's local tick, including the source offset of a split
-    /// arrangement placement. A scene or live launch starts from zero.
-    pub(crate) fn clip_phase_at(
+    /// Local tick and original launch adjusted for the trim of a split
+    /// placement. A scene or live launch starts from zero.
+    pub(crate) fn clip_phase_and_origin_at(
         &self,
         track: TrackId,
         clip: &crate::model::Clip,
         tick: u64,
-    ) -> Option<u32> {
+    ) -> Option<(u32, i64)> {
         let (active, offset) = self.active_with_offset(track, tick)?;
         if active.clip != clip.id {
             return None;
         }
         let len = u64::from(clip.len.max(1));
         let elapsed = tick.checked_sub(active.launch)? % len;
-        Some(((elapsed + u64::from(offset)) % len) as u32)
+        let offset = u64::from(offset) % len;
+        let phase = ((elapsed + offset) % len) as u32;
+        Some((phase, active.launch as i64 - offset as i64))
     }
 
     fn active_with_offset(&self, track: TrackId, tick: u64) -> Option<(crate::model::Active, u32)> {
