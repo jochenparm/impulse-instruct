@@ -82,7 +82,7 @@ pub(super) fn show(ui: &mut Ui, workspace: &mut Workspace, view: &crate::conduct
                         crate::ui::probe::identify(&group.header_response, "studio.track-output");
                     });
                     card(ui, |ui| {
-                        studio.routing.show(ui, &view.session.project, handle);
+                        studio.routing.show(ui, view, handle);
                     });
                 }
                 Page::Devices => {
