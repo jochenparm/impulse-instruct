@@ -300,7 +300,11 @@ impl Rig {
 
     /// Start playing; returns the left channel from the song's first frame.
     fn play(&mut self, blocks: usize) -> Vec<f32> {
-        self.submit(vec![Command::Play]);
+        self.play_with(Command::Play, blocks)
+    }
+
+    fn play_with(&mut self, command: Command, blocks: usize) -> Vec<f32> {
+        self.submit(vec![command]);
         let until = Instant::now() + Duration::from_secs(5);
         loop {
             // The block that took the Play message starts the song.

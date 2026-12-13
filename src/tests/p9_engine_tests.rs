@@ -393,11 +393,14 @@ fn audition_reaches_the_device_but_stays_out_of_listening_and_stems() {
     let stem = rig.supervisor.stem(track).unwrap();
     rig.sync();
     let start = stem.written();
-    rig.submit(vec![Command::AuditionTake {
+    let audition = Command::AuditionTake {
         clip,
         take: Some(TakeId(1)),
-    }]);
-    assert!(first_sound(&rig.run(60)).is_some());
+    };
+    let heard = rig.play_with(audition, 60);
+    assert_eq!(first_sound(&heard), Some(NOTE + LATENCY));
+    assert_cosine(&heard, NOTE + LATENCY, 0.5);
+    assert_eq!(stem.written(), start, "the ring pauses during the solo");
     rig.submit(vec![Command::AuditionTake { clip, take: None }]);
     rig.run(4);
     assert!(stem.written() > start, "the ring resumes after the switch");
