@@ -1,11 +1,10 @@
 //! The clip's name and length in the editor's header.
 use super::{ClipMeter, ClipView, control, tokens};
 use crate::{
-    command::{At, Author, Command, MAX_CLIP_TICKS, Transaction},
-    model::{Clip, Project, SIXTEENTH},
+    command::{Command, MAX_CLIP_TICKS},
+    model::SIXTEENTH,
 };
 use egui::{DragValue, Id, Key, TextEdit, Ui};
-use std::sync::Arc;
 
 #[derive(Default)]
 pub(super) struct Header {
@@ -13,32 +12,6 @@ pub(super) struct Header {
     // after a rename cancels just the name edit, leaving a length drag alone.
     name: Option<(Id, String)>,
     length: Option<(Id, f64)>,
-}
-
-/// Another edit can land between the last paint and the conductor reading the command.
-fn submit(
-    ctx: &ClipView<'_>,
-    label: &str,
-    cmd: Command,
-    unchanged: impl Fn(&Project, &Clip) -> bool + Send + 'static,
-) {
-    let id = ctx.clip.id;
-    let allocation = ctx.clip.allocation.clone();
-    ctx.handle.submit_checked(
-        ctx.epoch,
-        Transaction {
-            author: Author::User,
-            at: At::Now,
-            label: label.into(),
-            cmds: vec![cmd],
-        },
-        "The clip or the edited field changed",
-        move |project| {
-            project.clip(id).is_some_and(|(_, live)| {
-                Arc::ptr_eq(&live.allocation, &allocation) && unchanged(project, live)
-            })
-        },
-    );
 }
 
 /// Whole bars end on the song's bar line, including for trimmed placements.
@@ -85,8 +58,7 @@ impl Header {
             if !ui.input(|i| i.key_pressed(Key::Escape)) && !typed.is_empty() && typed != clip.name
             {
                 let original = clip.name.clone();
-                submit(
-                    ctx,
+                ctx.submit(
                     "Rename clip",
                     Command::RenameClip {
                         clip: clip.id,
@@ -138,8 +110,7 @@ impl Header {
                 let original = clip.len;
                 let signature = (ctx.project.tempo.num, ctx.project.tempo.den);
                 let changes = ctx.project.meter_changes.clone();
-                submit(
-                    ctx,
+                ctx.submit(
                     "Set clip length",
                     Command::SetClipLength { clip: clip.id, len },
                     move |p, live| {

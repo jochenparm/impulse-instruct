@@ -6,6 +6,7 @@ use crate::{
 use serde_json::{Value, json};
 
 mod draw;
+mod expression;
 mod grid_keys;
 mod note_actions;
 

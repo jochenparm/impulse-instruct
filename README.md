@@ -50,6 +50,8 @@ Shift-click to add or remove a note from the selection. Right-click a selected n
 
 In the same Clip editor, switch to **Steps** to paint sixteenth notes. On a drum track a row shows what its pitch plays, as the track's drum map names it; right-click a row's name to name that pitch, or to give a track without names the General MIDI ones. Agents read the same names. In **Scenes**, assign one clip per track to a scene and use the row’s launch button to start it on the next bar. Empty cells leave their tracks playing. Open **Song chain** to add scenes, set each slot’s length in bars and reorder the slots. **Play song** follows the chain. **Loop** wraps it to the first slot.
 
+Choose **MIDI** beside the piano-roll tools to show two lanes below velocity. Pick a controller, pitch bend, channel aftertouch, key pressure or program changes from either menu. Clips with recorded MIDI events open with their lanes visible. Click to add a point on the grid, drag it to change its time and value, or right-click to remove it. Click a point to enter an exact value. Shift-click a point to switch its outgoing line to a step or back. Program changes always step. Each gesture is one Undo.
+
 For clip automation, select **Automation** in the Clip editor, then choose an instrument or insert parameter. Click the graph to place or select a point, adjust its tick and value, and choose **Apply point**. Values use the plugin's own units. Each edit is one undo step. Saved lanes remain editable when the plugin is offline.
 
 To transpose notes or add an arpeggiator, select a track and choose a plugin marked **MIDI** under **Effects** in the Browser. You can also drag it onto the track or its device chain. Each block passes through the MIDI effects, the instrument and then the audio effects. A MIDI effect waits for an instrument on that track. Bypassing or reordering MIDI effects releases held notes.
@@ -129,8 +131,8 @@ Kapellmeister is at 0.9. What it does not do:
 
 - It runs on Linux only.
 - Tracks hold MIDI: there are no audio tracks and no audio recording.
-- There is no CV output, no MPE or per-note expression output and no MIDI 2.0.
-- Plugins that only process MIDI are not hosted, and sends are after the fader only.
+- There is no CV output, MPE or MIDI 2.0.
+- Sends are after the fader only.
 - An LV2 plugin whose own interface is not an X11 one (Gtk, Qt, external) gets the generic knob panel only.
 - Some LV2 plugins, including Surge XT, omit their parameter values. Undo in their native window may lack the first value.
 - Network MIDI works through the system service `rtpmidid` only; the app has no RTP-MIDI of its own (see [Network MIDI on Ubuntu](docs/network-midi.md)).
@@ -260,6 +262,14 @@ Positions are ticks, 960 to a quarter note.
 Use `add_midi_effect` with `track` and an installed MIDI effect’s `plugin` key. The optional zero-based `at` is an insert position. Omit it to append to the MIDI effects. Moving an insert keeps it on its side of the instrument. A chain connects the first MIDI input and output of each effect and forwards up to 1,024 events per block. The effect can replace or filter notes, so only its output reaches the next device.
 
 `set_mix` accepts a track and any of `gain` (0–2, with 1 at unity), `pan` (−1 to 1), `mute` and `solo`. For `set_param`, send the track, its current plugin key, the parameter ID and a value in the plugin's own units. The parameter list for a running instrument gives its IDs, ranges and steps.
+
+Use `set_midi_lane` over HTTP or MCP to replace one lane. An empty list clears it. For example, this opens a filter across the first beat of clip 1.
+
+```json
+{"cmd":"set_midi_lane","clip":1,"lane":{"kind":"cc","controller":74},"points":[{"tick":0,"value":32,"shape":"linear"},{"tick":960,"value":110}]}
+```
+
+Other lane kinds are `pitch_bend` (−8192 to 8191), `channel_pressure`, `poly_pressure` (include `key`) and `program`. Other MIDI values, key numbers and controllers range from 0 to 127. The default shape is `step`. When editing a shortened clip, include its hidden points with `allow_tail: true` to keep them for later.
 
 ## OSC
 
