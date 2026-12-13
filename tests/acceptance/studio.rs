@@ -3,6 +3,29 @@ use super::app::{App, Opts, SINE};
 use super::keyboard::Keyboard;
 use serde_json::json;
 
+fn start_capture(app: &App) -> String {
+    app.click(&app.by_id("monitor.capture"));
+    // The path can appear in the frame that still offers the start action.
+    app.until("the monitor to offer Stop capture", 5., |app| {
+        let tree = app.tree();
+        let button = tree.by_id("monitor.capture")?;
+        if button.name()? != "Stop capture" || button.toggled != Some(true) {
+            return None;
+        }
+        Some(tree.by_id("monitor.capture.path")?.name()?.to_owned())
+    })
+}
+
+fn stop_capture(app: &App) {
+    app.click(&app.by_id("monitor.capture"));
+    app.until("capture stopped", 5., |app| {
+        let tree = app.tree();
+        (tree.by_id("monitor.capture")?.toggled == Some(false)
+            && tree.by_id("monitor.capture.path").is_none())
+        .then_some(())
+    });
+}
+
 #[test]
 #[ignore = "a private MIDI keyboard and the Studio window"]
 fn local_next_studio_monitor_sweep() {
@@ -23,8 +46,7 @@ fn local_next_studio_monitor_sweep() {
         assert_eq!(routes["ports"].as_array()?.len(), 1);
         Some(dest)
     });
-    click("monitor.capture");
-    let file = app.by_id("monitor.capture.path").name().unwrap().to_owned();
+    let file = start_capture(&app);
     for value in [13, 29, 55, 96] {
         keyboard.control_to(dest, 1, 71, value);
     }
@@ -96,13 +118,7 @@ fn local_next_studio_monitor_sweep() {
     app.shot("studio-monitor-paused");
     click("monitor.pause");
     app.by_id(&latest);
-    click("monitor.capture");
-    app.until("capture complete", 5., |app| {
-        app.tree()
-            .by_id("monitor.capture.path")
-            .is_none()
-            .then_some(())
-    });
+    stop_capture(&app);
     let values: Vec<_> = std::fs::read_to_string(file)
         .unwrap()
         .lines()
@@ -635,16 +651,8 @@ fn ci_next_studio_routes_and_devices() {
     app.until("monitor paused", 5.0, |app| {
         (app.tree().by_id("monitor.pause")?.name()? == "Resume").then_some(())
     });
-    click("monitor.capture");
-    let captured = app.by_id("monitor.capture.path");
-    assert!(captured.name().unwrap().ends_with(".jsonl"));
-    click("monitor.capture");
-    app.until("capture stopped", 5.0, |app| {
-        app.tree()
-            .by_id("monitor.capture.path")
-            .is_none()
-            .then_some(())
-    });
+    assert!(start_capture(&app).ends_with(".jsonl"));
+    stop_capture(&app);
     app.shot("studio-monitor");
 
     click("studio.routing");
