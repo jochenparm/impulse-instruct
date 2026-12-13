@@ -586,15 +586,8 @@ impl Graph {
             }
             self.paint(&paint, line, ink.gamma_multiply(0.38));
             if let Some(ride) = pass.preview(track, line.target, tick.saturating_add(1)) {
-                self.paint(
-                    &paint,
-                    &ride,
-                    if ride.as_ref() == line {
-                        ink
-                    } else {
-                        METER_CLIP
-                    },
-                );
+                let written = pass.written_ticks(track, line.target, tick.saturating_add(1));
+                self.paint_line(&paint, &ride, ink, written);
             }
             paint.text(
                 rect.left_top() + vec2(SPACE_SM, SPACE_XS),
@@ -669,6 +662,17 @@ impl Graph {
     }
 
     fn paint(&self, paint: &Painter, line: &TimelineLane, ink: Color32) {
+        self.paint_line(paint, line, ink, |_| false);
+    }
+
+    fn paint_line(
+        &self,
+        paint: &Painter,
+        line: &TimelineLane,
+        ink: Color32,
+        written: impl Fn(u32) -> bool,
+    ) {
+        let color = |tick| if written(tick) { METER_CLIP } else { ink };
         let Some(first) = line.points.first() else {
             return;
         };
@@ -684,6 +688,8 @@ impl Graph {
             if a.x > rect.right() || b.x < rect.left() {
                 continue;
             }
+            let ink = color(pair[0].tick);
+            let stroke = Stroke::new(STROKE_WIDTH, ink);
             let middle = a.lerp(b, 0.5);
             let control = pos2(middle.x, middle.y + (b.y - a.y) * pair[0].curve as f32 / 2.);
             paint.add(egui::epaint::QuadraticBezierShape::from_points_stroke(
@@ -709,7 +715,7 @@ impl Graph {
         for &point in &line.points {
             let p = self.pos(point);
             if rect.contains(p) {
-                paint.circle_filled(p, SPACE_XS, ink);
+                paint.circle_filled(p, SPACE_XS, color(point.tick));
             }
         }
     }
