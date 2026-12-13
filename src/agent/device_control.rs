@@ -49,7 +49,7 @@ pub(super) fn list_device_parameters(
         .definition()
         .parameters
         .iter()
-        .map(|(name, param)| parameter_row(name, param, profile.reviewed()))
+        .map(|(name, param)| parameter_row(name, param, profile.sysex_reviewed(name)))
         .filter(|row| matches(row, query))
         .collect();
     Ok(listing(rows, "device parameters"))
@@ -74,7 +74,7 @@ pub(super) fn profile_overview(dir: &Path) -> Result<String, String> {
                     .parameters
                     .iter()
                     .take(3)
-                    .map(|(name, p)| parameter_row(name, p, profile.reviewed()))
+                    .map(|(name, p)| parameter_row(name, p, profile.sysex_reviewed(name)))
                     .collect::<Vec<_>>()
                     .join(", ");
                 format!("{id} ({})  {sample}", def.name)

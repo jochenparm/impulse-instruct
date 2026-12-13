@@ -53,13 +53,22 @@ fn generated_sysex_needs_review_of_the_device_file() {
     assert!(encode_param(&loaded, "shape", 2, 129).is_err());
     saved["reviewed"] = true.into();
     std::fs::write(&file, saved.to_string()).unwrap();
-    let reviewed = load_profile(&dir, "synth").unwrap();
+    let mut reviewed = load_profile(&dir, "synth").unwrap();
     assert_eq!(reviewed.definition().name, "Rack synth");
     assert_eq!(
         encode_param(&reviewed, "shape", 2, 129).unwrap(),
         [[240, 125, 2, 1, 1, 1, 247]]
     );
 
+    reviewed
+        .set_review(&dir, "synth", Some("shape"), false)
+        .unwrap();
+    assert_eq!(reviewed, load_profile(&dir, "synth").unwrap());
+    saved["device"]["name"] = json!("Edited rack synth");
+    std::fs::write(&file, saved.to_string()).unwrap();
+    let edited = load_profile(&dir, "synth").unwrap();
+    assert!(!edited.reviewed());
+    assert!(encode_param(&edited, "shape", 2, 129).is_err());
     saved["device"]["parameters"]["shape"]["message"]["template"] = json!([125, 248, "value_lsb"]);
     std::fs::write(&file, saved.to_string()).unwrap();
     assert!(load_profile(&dir, "synth").is_err());
@@ -69,6 +78,56 @@ fn generated_sysex_needs_review_of_the_device_file() {
             .contains("invalid device profile ID")
     );
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn studio_reviews_bind_to_one_message_and_the_exact_file() {
+    let dir = std::env::temp_dir().join(format!("km-review-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut device = definition();
+    device["parameters"]["level"] = device["parameters"]["shape"].clone();
+    device["parameters"]["level"]["message"]["template"][2] = json!(2);
+    let file = dir.join("synth.json");
+    let bytes = json!({"device":device}).to_string();
+    std::fs::write(&file, &bytes).unwrap();
+    let mut current = load_profile(&dir, "synth").unwrap();
+    current.set_review(&dir, "synth", None, true).unwrap();
+    assert!(current.reviewed());
+    assert!(encode_param(&current, "shape", 2, 1).is_err());
+    let mut stale = load_profile(&dir, "synth").unwrap();
+    current
+        .set_review(&dir, "synth", Some("shape"), true)
+        .unwrap();
+    assert!(
+        stale
+            .set_review(&dir, "synth", Some("level"), true)
+            .is_err()
+    );
+    let mut loaded = load_profile(&dir, "synth").unwrap();
+    assert_eq!(
+        encode_param(&loaded, "shape", 2, 1).unwrap(),
+        [[240, 125, 2, 1, 0, 1, 247]]
+    );
+    assert!(encode_param(&loaded, "level", 2, 1).is_err());
+    loaded
+        .set_review(&dir, "synth", Some("shape"), false)
+        .unwrap();
+    assert!(encode_param(&loaded, "shape", 2, 1).is_err());
+    loaded
+        .set_review(&dir, "synth", Some("shape"), true)
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), bytes);
+    device["parameters"]["shape"]["message"]["template"][2] = json!(9);
+    std::fs::write(&file, json!({"device":device}).to_string()).unwrap();
+    assert!(
+        loaded
+            .set_review(&dir, "synth", Some("level"), true)
+            .is_err()
+    );
+    let replaced = load_profile(&dir, "synth").unwrap();
+    assert!(!replaced.reviewed());
+    assert!(encode_param(&replaced, "shape", 2, 1).is_err());
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -175,7 +234,13 @@ fn midi_device_reaches_a_software_port_with_reviewed_sysex_and_a_named_monitor_r
     }
     shared
         .midi(MidiRequest::Device {
-            port: port.into(),
+            port: shared
+                .routing()
+                .ports
+                .iter()
+                .find(|p| p.output && p.name == port)
+                .unwrap()
+                .clone(),
             param,
         })
         .unwrap();

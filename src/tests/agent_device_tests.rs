@@ -192,7 +192,7 @@ fn named_parameter_lands_once_and_failed_or_incomplete_calls_send_nothing() {
         assert_eq!(
             inbox.recv_timeout(WAIT).unwrap(),
             MidiRequest::Device {
-                port: "Desk:sink".into(),
+                port: handle.shared().routing().ports[0].clone(),
                 param: expected
             }
         );

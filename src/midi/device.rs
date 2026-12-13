@@ -1,19 +1,19 @@
-//! Named hardware parameters. A generated definition can only create an unreviewed
-//! profile. SysEx becomes available when the user sets `reviewed` in the device file.
+//! Named hardware controls. Only the user can approve SysEx, in Studio or in the file.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 /// The longest SysEx frame, F0 to F7, a parameter may use. The MIDI monitor
 /// keeps this much of every packet, so it sees any parameter's whole frame.
 pub const SYSEX_FRAME_MAX: usize = 256;
 
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DeviceDefinition {
     pub name: String,
@@ -27,6 +27,8 @@ pub struct DeviceDefinition {
 #[derive(Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Parameter {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
     pub min: u16,
     pub max: u16,
     /// Device files store SysEx payloads without the leading F0 or trailing F7.
@@ -63,10 +65,21 @@ pub enum Variable {
     ValueMsb,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, PartialEq, Serialize)]
 pub struct DeviceProfile {
-    reviewed: bool,
+    #[serde(rename = "reviewed")]
+    legacy_reviewed: bool,
     device: DeviceDefinition,
+    #[serde(skip)]
+    review: Review,
+}
+
+// Keep a user's decisions separate from generated files and handwritten charts.
+#[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+struct Review {
+    digest: [u8; 32],
+    profile: bool,
+    sysex: BTreeSet<String>,
 }
 
 impl DeviceProfile {
@@ -90,8 +103,9 @@ impl DeviceProfile {
             param.check().map_err(|why| format!("{name}: {why}"))?;
         }
         Ok(Self {
-            reviewed: false,
+            legacy_reviewed: false,
             device,
+            review: Review::default(),
         })
     }
 
@@ -100,7 +114,56 @@ impl DeviceProfile {
     }
 
     pub fn reviewed(&self) -> bool {
-        self.reviewed
+        self.review.profile
+    }
+
+    pub fn sysex_reviewed(&self, name: &str) -> bool {
+        self.review.sysex.contains(name)
+    }
+
+    pub(crate) fn digest(&self) -> [u8; 32] {
+        self.review.digest
+    }
+
+    pub(crate) fn set_review(
+        &mut self,
+        dir: &Path,
+        id: &str,
+        message: Option<&str>,
+        checked: bool,
+    ) -> Result<(), String> {
+        let mut current = self.check_current(dir, id)?;
+        if let Some(name) = message {
+            if !self
+                .device
+                .parameters
+                .get(name)
+                .is_some_and(|p| matches!(p.message, Message::Sysex { .. }))
+            {
+                return Err(format!("unknown SysEx parameter {name}"));
+            }
+            if checked {
+                current.review.sysex.insert(name.into());
+            } else {
+                current.review.sysex.remove(name);
+            }
+        } else {
+            current.review.profile = checked;
+        }
+        let path = profile_path(dir, id)?.with_extension("review");
+        let data = serde_json::to_vec(&current.review).map_err(|e| e.to_string())?;
+        crate::paths::write_file(&path, &data, true)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        self.review = current.review;
+        Ok(())
+    }
+
+    fn check_current(&self, dir: &Path, id: &str) -> Result<Self, String> {
+        let current = load_profile(dir, id)?;
+        if &current != self {
+            return Err("Device profile changed. Reload profiles before continuing.".into());
+        }
+        Ok(current)
     }
 }
 
@@ -178,7 +241,31 @@ pub fn load_profile(dir: &Path, id: &str) -> Result<DeviceProfile, String> {
         serde_json::from_slice(&data).map_err(|e| format!("{}: {e}", file.display()))?;
     let mut profile =
         DeviceProfile::unreviewed(stored.device).map_err(|e| format!("{}: {e}", file.display()))?;
-    profile.reviewed = stored.reviewed;
+    profile.legacy_reviewed = stored.reviewed;
+    let digest = Sha256::digest(&data).into();
+    profile.review.digest = digest;
+    let path = file.with_extension("review");
+    match std::fs::read(&path) {
+        Ok(bytes) => {
+            let review: Review =
+                serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+            if review.digest == digest {
+                profile.review = review;
+            }
+            // Editing a legacy chart must never undo a user's revocation.
+            return Ok(profile);
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    }
+    if stored.reviewed {
+        profile.review.profile = true;
+        for (name, p) in &profile.device.parameters {
+            if matches!(p.message, Message::Sysex { .. }) {
+                profile.review.sysex.insert(name.clone());
+            }
+        }
+    }
     Ok(profile)
 }
 
@@ -213,8 +300,8 @@ pub fn encode_param(
             cc(38, lsb),
         ],
         Message::Sysex { template } => {
-            if !profile.reviewed {
-                return Err("review this device profile before sending SysEx".into());
+            if !profile.sysex_reviewed(name) {
+                return Err("review this SysEx message before sending it".into());
             }
             let mut bytes = Vec::with_capacity(template.len() + 2);
             bytes.push(0xF0);
@@ -251,14 +338,49 @@ pub fn list_profiles(dir: &Path) -> Result<Vec<String>, String> {
     Ok(ids)
 }
 
-/// The MIDI thread only takes device messages produced by a named parameter.
+/// The MIDI thread only takes messages produced by a named parameter or program.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ParameterSend {
     pub(super) label: std::sync::Arc<str>,
     pub(super) messages: Vec<Vec<u8>>,
 }
 
+#[cfg(test)]
+#[test]
+fn program_changes_use_only_named_programs_on_the_chosen_channel() {
+    let profile = DeviceProfile::unreviewed(DeviceDefinition {
+        name: "Rack synth".into(),
+        programs: BTreeMap::from([(7, "Warm Pad".into())]),
+        parameters: BTreeMap::new(),
+    })
+    .unwrap();
+    let program = ParameterSend::program(&profile, 15, 7).unwrap();
+    assert_eq!(program.messages, [[0xcf, 7]]);
+    assert_eq!(&*program.label, "Rack synth · Warm Pad");
+    assert!(ParameterSend::program(&profile, 16, 7).is_err());
+    assert!(ParameterSend::program(&profile, 0, 8).is_err());
+}
+
 impl ParameterSend {
+    pub(crate) fn program(
+        profile: &DeviceProfile,
+        channel: u8,
+        number: u8,
+    ) -> Result<Self, String> {
+        let device = profile.definition();
+        let name = device
+            .programs
+            .get(&number)
+            .ok_or_else(|| format!("unknown program {number}"))?;
+        if channel > 15 {
+            return Err("MIDI channel must be in 0..=15".into());
+        }
+        Ok(Self {
+            label: format!("{} · {name}", device.name).into(),
+            messages: vec![vec![0xC0 | channel, number]],
+        })
+    }
+
     pub fn prepare(
         profile: &DeviceProfile,
         name: &str,
@@ -296,11 +418,28 @@ pub(crate) fn send_in(
     let profile = load_profile(dir, id)?;
     let param = ParameterSend::prepare(&profile, name, channel, value)?;
     let status = shared.routing();
-    if super::router::find(status.ports.iter().filter(|p| p.output), port).is_none() {
-        return Err(format!("no MIDI output destination named {port}"));
+    let outputs = status.ports.iter().filter(|p| p.output);
+    let port = super::router::find_port(outputs, port)
+        .ok_or_else(|| format!("no MIDI output destination named {port}"))?;
+    shared.midi(super::io::MidiRequest::Device {
+        port: port.clone(),
+        param,
+    })
+}
+
+pub(crate) fn send_displayed(
+    shared: &crate::conductor::Shared,
+    id: &str,
+    displayed: &DeviceProfile,
+    port: &super::router::PortInfo,
+    param: ParameterSend,
+) -> Result<(), String> {
+    displayed.check_current(&profile_dir(), id)?;
+    if !port.output || !shared.routing().ports.contains(port) {
+        return Err(format!("MIDI output {} is no longer available", port.name));
     }
     shared.midi(super::io::MidiRequest::Device {
-        port: port.into(),
+        port: port.clone(),
         param,
     })
 }
