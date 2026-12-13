@@ -137,8 +137,13 @@ pub(super) fn show(
                 RichText::new(format!("{percent:.0} %")).monospace().small(),
             );
         });
-        ui.horizontal_wrapped(|ui| adjustments(ui, agent, view, jam, None));
+        ui.horizontal_wrapped(|ui| adjustments(ui, agent, view, jam, Controls::Band));
     });
+}
+
+pub(in crate::ui::next) enum Controls<'a> {
+    Band,
+    Stage(Option<&'a crate::model::Scene>),
 }
 
 /// Both the pinned Jam card and the performance controls bind actions to
@@ -148,17 +153,33 @@ pub(in crate::ui::next) fn adjustments(
     agent: &agent::Handle,
     view: &conductor::View,
     jam: &JamCard,
-    stage: Option<&str>,
+    controls: Controls<'_>,
 ) {
     let section = jam
         .sections
         .as_ref()
         .filter(|s| jam.running && s.can_adjust);
     let held = section.is_some_and(|s| s.held);
-    let shown = section.map(|s| (view.epoch(), jam.generation, s.start_bar, s.current, held));
+    // A manual launch can change what Stage is playing while the leader
+    // still schedules the same section. Use its displayed scene for both
+    // the label and the press, without invalidating a press on a tempo edit.
+    let (stage, sounding) = match controls {
+        Controls::Band => (false, None),
+        Controls::Stage(scene) => (true, scene),
+    };
+    let shown = section.map(|s| {
+        (
+            view.epoch(),
+            jam.generation,
+            s.start_bar,
+            s.current,
+            held,
+            sounding.map(|scene| (scene.id, view.cursor_revision)),
+        )
+    });
     let extend = ui
         .add_enabled_ui(section.is_some() && !held, |ui| {
-            if stage.is_some() {
+            if stage {
                 action(
                     ui,
                     "stage.jam.extend",
@@ -182,12 +203,13 @@ pub(in crate::ui::next) fn adjustments(
         );
     }
     let label = if held { "Release hold" } else { "Hold section" };
-    if stage.is_none() {
+    if !stage {
         super::wrap_action(ui, label);
     }
     let hold = ui
         .add_enabled_ui(section.is_some(), |ui| {
-            if let Some(name) = stage {
+            if stage {
+                let name = sounding.map_or("", |s| s.name.as_str());
                 let text = if held || name.is_empty() {
                     label.into()
                 } else {
