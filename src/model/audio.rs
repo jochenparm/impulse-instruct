@@ -168,8 +168,15 @@ pub struct TakeTiming {
 
 impl TakeTiming {
     pub(crate) fn at(project: &super::Project, start: u32, len: u32) -> Self {
-        let map = &project.tempo_changes;
-        let bpm = super::tempo::tempo_at(map, project.tempo.bpm, f64::from(start));
+        Self::range(&project.tempo_changes, project.tempo.bpm, start, len)
+    }
+
+    pub(crate) fn slice(&self, start: u32, len: u32) -> Self {
+        Self::range(&self.changes, self.bpm, start, len)
+    }
+
+    fn range(map: &[super::TempoChange], base: f64, start: u32, len: u32) -> Self {
+        let bpm = super::tempo::tempo_at(map, base, f64::from(start));
         let mut changes = Vec::new();
         for change in map.iter().filter(|c| c.tick > start) {
             let tick = change.tick - start;

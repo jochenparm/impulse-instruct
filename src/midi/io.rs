@@ -966,6 +966,11 @@ impl Routing {
                 {
                     self.preview_dirty = true;
                 }
+                self.preview_dirty |=
+                    self.take
+                        .as_mut()
+                        .unwrap()
+                        .observe(view, &self.shared, anchor, tick);
                 self.take_end = tick;
             }
             return;
@@ -974,11 +979,16 @@ impl Routing {
             self.shared.recording.show(None, 0);
         }
         if let Some(take) = self.take.take()
-            && let Some(pass) = take.finish(self.take_end, view.bars(self.take_end))
+            && let Some(reply) = take.commit(
+                self.take_end,
+                view.bars(self.take_end),
+                &self.handle,
+                self.epoch,
+                self.takes + 1,
+            )
         {
             self.takes += 1;
-            self.landing
-                .push(self.handle.record_take(self.epoch, self.takes, pass));
+            self.landing.push(reply);
         }
         self.take_end = 0.0;
         self.take = Pass::begin(&view.session);

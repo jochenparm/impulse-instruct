@@ -1,6 +1,8 @@
 //! One clock and one undoable edit for all tracks of a recording pass.
 
+mod audio;
 mod timeline;
+pub(crate) use audio::Peak;
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -63,6 +65,7 @@ pub struct FinishedPass {
 enum Capture {
     Clip(Recording),
     Timeline(timeline::Recorded),
+    Audio(TrackId, crate::model::SceneId, audio::Part),
 }
 
 impl FinishedPass {
@@ -73,6 +76,17 @@ impl FinishedPass {
             let recording = match recording {
                 Capture::Timeline(recorded) => {
                     recorded.place(&mut cmds, number, &mut next_id);
+                    continue;
+                }
+                Capture::Audio(track, scene, audio) => {
+                    let clip = ClipId(next_id);
+                    next_id += 1;
+                    cmds.push(audio.command(track, number));
+                    cmds.push(Command::SetSceneClip {
+                        scene,
+                        track,
+                        clip: Some(clip),
+                    });
                     continue;
                 }
                 Capture::Clip(recording) => recording,
@@ -208,6 +222,7 @@ impl Monitor {
 
 pub(crate) struct Draft {
     pass: Destination,
+    pub peaks: BTreeMap<TrackId, Vec<Peak>>,
     pub notes: BTreeMap<TrackId, Vec<DraftNote>>,
     pub playback: BTreeMap<TrackId, Vec<crate::sequencer::render::TrackPlay>>,
 }
@@ -221,6 +236,7 @@ pub(crate) struct DraftNote {
 pub(crate) struct Pass {
     destination: Destination,
     takes: BTreeMap<TrackId, Take>,
+    audio: Option<Result<audio::Audio, String>>,
 }
 
 impl Pass {
@@ -231,18 +247,21 @@ impl Pass {
         }
         if let Some(pass) = &perf.timeline_pass {
             return Some(Self {
+                audio: None,
                 destination: Destination::Timeline(pass.clone()),
                 takes: pass.tracks.keys().map(|&id| (id, Take::new(id))).collect(),
             });
         }
         if let Some(pass) = &perf.scene_pass {
             return Some(Self {
+                audio: None,
                 destination: Destination::Scene(pass.clone()),
                 takes: pass.slots.keys().map(|&id| (id, Take::new(id))).collect(),
             });
         }
         let track = session.project.track(perf.record?)?;
         Some(Self {
+            audio: None,
             destination: Destination::Studio(track.id, track.allocation.clone()),
             takes: BTreeMap::from([(track.id, Take::new(track.id))]),
         })
@@ -285,6 +304,7 @@ impl Pass {
             _ => BTreeMap::new(),
         };
         Some(Draft {
+            peaks: self.peaks(),
             pass: self.destination.clone(),
             playback,
             notes,
