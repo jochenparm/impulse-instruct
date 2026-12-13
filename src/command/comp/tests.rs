@@ -379,3 +379,82 @@ fn a_cut_releases_only_the_previous_pass_pedals_and_bend_unless_the_next_takes_o
             .contains(&event(sustain, 0, 0))
     );
 }
+
+#[test]
+fn the_scene_refuses_a_comp_before_any_notes_can_be_recorded_into_it() {
+    use crate::model::SceneId;
+    let scene = SceneId(2);
+    let s = apply_tx(
+        multi(),
+        &transaction(vec![
+            Command::AddScene {
+                name: "Chorus".into(),
+            },
+            Command::SetSceneClip {
+                scene,
+                track: TRACK,
+                clip: Some(CLIP),
+            },
+            Command::ArmTrack {
+                track: TRACK,
+                armed: true,
+            },
+            Command::LaunchScene { scene },
+        ]),
+        0,
+    )
+    .unwrap()
+    .session;
+    let record = Command::RecordScene { scene: Some(scene) };
+    assert!(
+        matches!(apply(s.clone(), &record, &Author::User, 0), Err(crate::command::Refusal::Invalid(reason)) if reason.contains("flatten"))
+    );
+    let flat = edit(s, Command::FlattenComp { clip: CLIP });
+    assert!(
+        apply(flat, &record, &Author::User, 0)
+            .unwrap()
+            .0
+            .perf
+            .recording()
+    );
+}
+
+#[test]
+fn take_edits_follow_clip_locks_and_ownership_and_the_player_can_see_the_pass_numbers() {
+    use crate::{
+        command::{Refusal, digest::summarize},
+        model::LockTarget,
+    };
+    let owned = edit(
+        multi(),
+        Command::SetOwner {
+            track: TRACK,
+            owner: Some("Keys".into()),
+        },
+    );
+    let locked = edit(
+        owned.clone(),
+        Command::Lock {
+            target: LockTarget::Clip(CLIP),
+        },
+    );
+    let player = Author::Agent("Keys".into());
+    for cmd in [
+        pick(2, 20, 50),
+        delete(1),
+        Command::FlattenComp { clip: CLIP },
+    ] {
+        assert!(matches!(
+            apply(owned.clone(), &cmd, &Author::Agent("Other".into()), 0),
+            Err(Refusal::NotYours { .. })
+        ));
+        assert!(matches!(
+            apply(locked.clone(), &cmd, &player, 0),
+            Err(Refusal::Locked(_))
+        ));
+        assert!(apply(owned.clone(), &cmd, &player, 0).is_ok());
+    }
+    let s = edit(edit(owned, delete(2)), pick(1, 20, 50));
+    let text = summarize(&s.project, &s.perf, Some(TRACK));
+    assert!(text.contains("takes 1, 3") && text.contains("take 1 at ticks 20..50"));
+}

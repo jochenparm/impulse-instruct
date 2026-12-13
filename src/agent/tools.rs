@@ -51,14 +51,17 @@ fn user_only(name: &str) -> bool {
 
 /// The commands a player is offered: its own clips and notes, its cell in a
 /// scene, and its own sound.  Everything else is the Producer's or the user's.
-const PLAYER_COMMANDS: [&str; 22] = [
+const PLAYER_COMMANDS: &[&str] = &[
     "add_clip",
     "add_notes",
+    "delete_take",
     "duplicate_clip",
     "edit_notes",
+    "flatten_comp",
     "fold_to_scale",
     "humanize",
     "move_notes",
+    "pick_take",
     "quantize",
     "remove_clip",
     "remove_notes",
