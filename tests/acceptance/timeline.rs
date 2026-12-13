@@ -760,8 +760,26 @@ fn ci_next_timeline_refused_move_keeps_selection() {
     });
     assert_eq!(app.get("/api/project").1, project);
     assert_eq!(app.get("/api/log").1, log);
-    app.click(&app.by_id("timeline.arrange"));
-    app.click(&app.by_id("timeline.placement"));
+    let placements = |start| {
+        // The API can report a move before the window has adopted the new selection.
+        let selected = format!("timeline.placement.{track}.{start}");
+        let menu = app.until(&format!("Arrange with {selected} selected"), 5., |app| {
+            let tree = app.tree();
+            (tree.by_id(&selected)?.toggled == Some(true)
+                && tree.by_id("timeline.placement").is_none())
+            .then_some(())?;
+            tree.by_id("timeline.arrange").cloned()
+        });
+        app.click(&menu);
+        let item = app.until(&format!("Placements for {selected}"), 10., |app| {
+            app.tree()
+                .by_id("timeline.placement")
+                .filter(|n| n.bounds.is_some())
+                .cloned()
+        });
+        app.click(&item);
+    };
+    placements(0);
     assert_eq!(
         app.by_id("timeline.placement.start").value.as_deref(),
         Some("0")
@@ -793,14 +811,7 @@ fn ci_next_timeline_refused_move_keeps_selection() {
         },
     );
     app.click(&remaining);
-    app.until("the surviving block is selected", 5.0, |app| {
-        (app.tree().by_id(&remaining_id)?.toggled == Some(true)).then_some(())
-    });
-    let placements = || {
-        app.click(&app.by_id("timeline.arrange"));
-        app.click(&app.by_id("timeline.placement"));
-    };
-    placements();
+    placements(bar);
     let start = 5760;
     app.click(&app.by_id("timeline.placement.start"));
     app.key("ctrl+a");
@@ -820,7 +831,7 @@ fn ci_next_timeline_refused_move_keeps_selection() {
             .then_some(())
         },
     );
-    placements();
+    placements(start);
     app.click(&app.by_id("timeline.placement.remove"));
     app.until(
         "the moved placement remains selected for Remove",
