@@ -1652,18 +1652,22 @@ fn spawn_checked(session: Session, known: PluginCheck) -> (Handle, ClockPorts, J
     (handle, ports, thread)
 }
 
-/// Give the tracks `after` holds and `before` does not, in their order, the
-/// allocations in `tracks`; a track beyond them adds its own to `tracks`.
-// shortcut: pairs by order, which holds while every command that adds tracks
-// appends them (AddTrack, ImportMidi); pair by command position once one inserts.
+/// Pair new tracks in creation order across a preview and its replay. IDs
+/// increase within each transaction even if a later track is inserted to
+/// the left of an earlier one, or the two snapshots start at different IDs.
 fn adopt_track_allocations(before: &Project, after: &mut Project, tracks: &mut Vec<Arc<()>>) {
-    let added = after.tracks.iter_mut().filter(|t| {
-        !before
-            .tracks
-            .iter()
-            .any(|b| Arc::ptr_eq(&b.allocation, &t.allocation))
-    });
-    for (at, track) in added.enumerate() {
+    let mut added: Vec<_> = after
+        .tracks
+        .iter_mut()
+        .filter(|t| {
+            !before
+                .tracks
+                .iter()
+                .any(|b| Arc::ptr_eq(&b.allocation, &t.allocation))
+        })
+        .collect();
+    added.sort_unstable_by_key(|t| t.id.0);
+    for (at, track) in added.into_iter().enumerate() {
         match tracks.get(at) {
             Some(allocation) => Arc::make_mut(track).allocation = allocation.clone(),
             None => tracks.push(track.allocation.clone()),

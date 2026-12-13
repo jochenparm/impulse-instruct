@@ -5,10 +5,14 @@
 //! the instrument and audio effects follow it. The model stores inserts
 //! together, without counting the instrument itself.
 
+use std::sync::Arc;
+
+use crossbeam_channel::Receiver;
 use km_ipc::wire::ParamInfo;
 
 use crate::agent::profile::{Profile, worth};
-use crate::command::{At, Author, Command, Transaction};
+use crate::command::{At, Author, Command, Refusal, Transaction};
+use crate::conductor::{Done, Handle};
 use crate::engine::registry::Registry;
 use crate::engine::supervisor::SlotKey;
 use crate::model::{InsertId, MAX_INSERTS, ModTarget, Modulator, Project, StripRef, TrackId};
@@ -220,6 +224,68 @@ pub fn drop_on_track(
     let strip = StripRef::Track { track };
     let end = chain(project, strip, registry).len();
     drop_plugin(project, registry, strip, plugin, end)
+}
+
+/// Create a track in the painted gap and load its device in one Undo step.
+/// The caller passes the frame's project and epoch together. A gap of zero
+/// precedes the first track and a gap of `tracks.len()` appends.
+pub(crate) fn drop_between_tracks(
+    handle: &Handle,
+    epoch: u64,
+    project: &Project,
+    registry: &Registry,
+    gap: usize,
+    plugin: &str,
+) -> Option<Receiver<Result<Done, Refusal>>> {
+    if gap > project.tracks.len() {
+        return None;
+    }
+    let desc = registry.get(plugin)?.desc;
+    let name = desc.name;
+    let label = format!("New track with {name}");
+    let create = match project.tracks.get(gap) {
+        Some(right) => Command::InsertTrack {
+            name,
+            role: None,
+            before: right.id,
+        },
+        None => Command::AddTrack { name, role: None },
+    };
+    let track = TrackId(project.next_id);
+    let assign = if desc.is_instrument {
+        Command::SetInstrument {
+            track,
+            plugin: Some(plugin.to_owned()),
+        }
+    } else {
+        add_effect(StripRef::Track { track }, plugin, desc.is_midi_effect, None)?
+    };
+    let tx = Gesture {
+        label,
+        cmds: vec![create, assign],
+    }
+    .transaction();
+    // Both sides identify a gap. Preserve it across renames, but refuse
+    // even a same-named replacement with a recycled ID after Undo.
+    let positions = [gap.checked_sub(1), Some(gap)];
+    let neighbors = positions.map(|i| i.and_then(|i| project.tracks.get(i)).cloned());
+    Some(handle.submit_checked(
+        epoch,
+        tx,
+        "The track gap changed. Drop the plugin again.",
+        move |current| {
+            current.next_id == track.0
+                && positions.iter().zip(&neighbors).all(|(at, painted)| {
+                    match (at.and_then(|i| current.tracks.get(i)), painted) {
+                        (Some(now), Some(then)) => {
+                            now.id == then.id && Arc::ptr_eq(&now.allocation, &then.allocation)
+                        }
+                        (None, None) => true,
+                        _ => false,
+                    }
+                })
+        },
+    ))
 }
 
 /// An insert dragged to position `at` of its own chain.  `None` when it
