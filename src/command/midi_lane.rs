@@ -94,38 +94,49 @@ pub(super) fn region(clip: &Clip, offset: u32, mut len: u32, mut dest: u32) -> V
     let mut start = offset % clip.len;
     while len > 0 {
         let count = len.min(clip.len - start);
-        let end = start + count;
-        for (&lane, points) in &lanes {
-            let first = points.partition_point(|p| p.tick < start);
-            let after = points.partition_point(|p| p.tick < end);
-            let at = events.len();
-            let event = |mut point: MidiPoint| {
-                point.tick = dest + (point.tick - start);
-                MidiEvent { lane, point }
-            };
-            if first > 0 && points.get(first).is_none_or(|p| p.tick != start) {
-                events.push(event(MidiPoint::at(points, start).unwrap()));
-            }
-            events.extend(points[first..after].iter().copied().map(event));
-            let Some(last) = events[at..].last_mut() else {
-                continue;
-            };
-            // End a cut ramp here so it cannot interpolate into a gap or the next clip.
-            if last.point.shape == MidiShape::Linear {
-                if after < points.len() && last.point.tick < dest + count - 1 {
-                    let tick = start + (last.point.tick - dest);
-                    *last = event(MidiPoint::at(points, tick).unwrap());
-                    let value = MidiPoint::at(points, end - 1).unwrap().value;
-                    events.push(event(MidiPoint::new(end - 1, value, MidiShape::Step)));
-                } else {
-                    last.point = MidiPoint::new(last.point.tick, last.point.value, MidiShape::Step);
-                }
-            }
-        }
+        append_slice(&mut events, &lanes, start, count, dest);
         start = 0;
         len -= count;
         dest += count;
     }
     events.sort_unstable_by_key(MidiEvent::order);
     events
+}
+
+/// Chase expression at a cut and finish any ramp before the next slice.
+pub(super) fn append_slice(
+    events: &mut Vec<MidiEvent>,
+    lanes: &std::collections::BTreeMap<MidiLane, Vec<MidiPoint>>,
+    start: u32,
+    count: u32,
+    dest: u32,
+) {
+    let end = start + count;
+    for (&lane, points) in lanes {
+        let first = points.partition_point(|p| p.tick < start);
+        let after = points.partition_point(|p| p.tick < end);
+        let at = events.len();
+        let event = |mut point: MidiPoint| {
+            point.tick = dest + (point.tick - start);
+            MidiEvent { lane, point }
+        };
+        if first > 0 && points.get(first).is_none_or(|p| p.tick != start) {
+            events.push(event(MidiPoint::at(points, start).unwrap()));
+        }
+        events.extend(points[first..after].iter().copied().map(event));
+        let Some(last) = events[at..].last_mut() else {
+            continue;
+        };
+        // End a cut ramp here so it cannot interpolate into a gap or the next clip.
+        if last.point.shape == MidiShape::Linear {
+            if after < points.len() && last.point.tick < dest + count - 1 {
+                let tick = start + (last.point.tick - dest);
+                *last = event(MidiPoint::at(points, tick).unwrap());
+                let value = MidiPoint::at(points, end - 1).unwrap().value;
+                events.push(event(MidiPoint::new(end - 1, value, MidiShape::Step)));
+            } else {
+                last.point = MidiPoint::new(last.point.tick, last.point.value, MidiShape::Step);
+            }
+        }
+    }
 }

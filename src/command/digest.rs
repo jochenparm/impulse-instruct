@@ -323,6 +323,19 @@ pub fn describe(cmd: &Command, project: &Project) -> String {
         Command::RecordTakes { track, takes, .. } => {
             format!("recorded {} takes on {}", takes.len(), track_name(*track))
         }
+        Command::PickTake {
+            clip,
+            take,
+            from,
+            to,
+        } => format!(
+            "picked take {} of {} from tick {from} to {to}",
+            take.0,
+            clip_name(*clip)
+        ),
+        Command::DeleteTake { clip, take } => {
+            format!("deleted take {} of {}", take.0, clip_name(*clip))
+        }
         Command::FlattenComp { clip } => format!("flattened the takes in {}", clip_name(*clip)),
         Command::RemoveClip { clip } => format!("removed {}", clip_name(*clip)),
         Command::RenameClip { clip, name } => {
