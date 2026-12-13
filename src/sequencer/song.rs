@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use super::render::TrackPlay;
+use super::render::{TrackPlay, audio::Source};
 use crate::model::{
     Active, Cycle, LaneTarget, Meter, Performance, Project, SongTransport, TimelineLane, TrackId,
     TrackTree,
@@ -110,7 +110,7 @@ impl SongPlay {
                             track,
                             clip,
                             len: c.len.max(1),
-                            audio: c.audio.clone(),
+                            audio: Source::for_clip(owner, c),
                             notes: c.notes.clone(),
                             launch: length,
                             duration: None,
@@ -171,7 +171,7 @@ impl SongPlay {
                         launch: u64::from(p.start),
                         duration: Some(p.len),
                         offset: p.offset,
-                        audio: clip.audio.clone(),
+                        audio: Source::for_clip(track, clip),
                         notes: clip.notes.clone(),
                         automation: Arc::new(
                             clip.automation

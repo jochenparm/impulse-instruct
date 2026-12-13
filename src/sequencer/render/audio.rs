@@ -6,10 +6,28 @@ use crate::model::{
     tempo::{Pace, seconds_between, tempo_at},
 };
 
+use std::sync::Arc;
+
+/// A track number can be reused after Undo while the previous plan is live.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Source {
+    owner: Arc<()>,
+    clip: Arc<AudioClip>,
+}
+
+impl Source {
+    pub(crate) fn for_clip(track: &crate::model::Track, clip: &crate::model::Clip) -> Option<Self> {
+        Some(Self {
+            clip: clip.audio.clone()?,
+            owner: track.allocation.clone(),
+        })
+    }
+}
+
 pub(crate) struct Piece<'a> {
     pub(super) snap: &'a PlaybackSnapshot,
     pub(super) track: &'a TrackPlay,
-    pub(super) clip: &'a AudioClip,
+    pub(super) source: &'a Source,
     pub(super) launch: u64,
     pub(super) span: &'a Span,
 }
@@ -17,6 +35,9 @@ pub(crate) struct Piece<'a> {
 impl Piece<'_> {
     pub(crate) fn track(&self) -> TrackId {
         self.track.track
+    }
+    pub(crate) fn belongs_to(&self, owner: &Arc<()>) -> bool {
+        Arc::ptr_eq(&self.source.owner, owner)
     }
     pub(crate) fn epoch(&self) -> u64 {
         self.snap.epoch
@@ -81,7 +102,7 @@ impl Voice {
             return;
         }
         let track = piece.track;
-        let Some(native) = Native::new(piece.clip, track.len, rate) else {
+        let Some(native) = Native::new(&piece.source.clip, track.len, rate) else {
             return;
         };
         let sample = block + start as u64;

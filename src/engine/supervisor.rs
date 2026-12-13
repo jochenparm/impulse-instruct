@@ -554,6 +554,7 @@ pub fn mix_plan(project: &Project, running: &[Running], taps: &Taps, fed: &Feeds
             let audible = tree[&t.id].audible;
             Strip {
                 track: t.id,
+                owner: t.allocation.clone(),
                 chain,
                 mix: t.mix,
                 fader: super::automation::Lag::new(latency),
