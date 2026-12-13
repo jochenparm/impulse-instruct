@@ -584,24 +584,29 @@ fn graphical_rules(app: &App, route: u64) {
         });
     });
     assert_eq!(saved()[0]["then"][0]["semitones"], 7);
-    let extreme = json!([{"when":{}, "then":[
-        {"action":"transpose","semitones":-128},
-        {"action":"velocity","min":1,"max":127,"gamma":500.0},
-        {"action":"velocity","min":1,"max":127,"gamma":0.001}
-    ]}]);
+    // A replacement may be published while the window still paints the previous
+    // rule target. Give the import a distinct count so each wait observes its own row.
+    app.until("the replacement rule is displayed", 5., |app| {
+        (app.tree().by_id(&id)?.name()? == "Rules (1)").then_some(())
+    });
+    let extreme = json!([
+        {"when":{}, "then":[
+            {"action":"transpose","semitones":-128},
+            {"action":"velocity","min":1,"max":127,"gamma":500.0}
+        ]},
+        {"when":{}, "then":[{"action":"velocity","min":1,"max":127,"gamma":0.001}]}
+    ]);
     crate::producer::submit(
         app,
         json!([{"cmd":"set_route","route":route,"rules":extreme}]),
     );
     let before = saved();
-    let frame = app.tree().frame;
-    app.until("the imported rules are displayed", 5., |app| {
-        let tree = app.tree();
-        (tree.frame > frame && tree.by_id(&id)?.name()? == "Rules (1)").then_some(())
+    app.until("both imported rules are displayed", 5., |app| {
+        (app.tree().by_id(&id)?.name()? == "Rules (2)").then_some(())
     });
     click("");
-    for (i, field) in ["transpose", "gamma", "gamma"].iter().enumerate() {
-        let chip = format!(".0.action.{i}");
+    for (row, i, field) in [(0, 0, "transpose"), (0, 1, "gamma"), (1, 0, "gamma")] {
+        let chip = format!(".{row}.action.{i}");
         click(&chip);
         let popup = format!("{id}{chip}.{field}");
         app.by_id(&popup);
