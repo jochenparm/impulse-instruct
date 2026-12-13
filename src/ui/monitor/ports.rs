@@ -2,6 +2,7 @@
 //! to the same project as the frame that displays their names.
 use super::*;
 use crate::command::{At, Author, Command, Transaction};
+use crate::library::Destination;
 use egui::{ComboBox, Label};
 
 impl MonitorPanel {
@@ -26,7 +27,25 @@ impl MonitorPanel {
                 .entry((c, p))
                 .or_insert_with(|| port_name(status, project, c, p));
         }
+        // Put the address first so the short chip and truncated log column
+        // still distinguish two ports with the same long name.
+        let mut counts = BTreeMap::new();
+        for name in names.values() {
+            *counts.entry(name.as_str()).or_insert(0) += 1;
+        }
         names
+            .iter()
+            .map(|(&(client, port), name)| {
+                let label = if counts[name.as_str()] == 1 {
+                    name.clone()
+                } else if client == TRACK_CLIENT {
+                    format!("Track {port} · {name}")
+                } else {
+                    format!("{client}:{port} · {name}")
+                };
+                ((client, port), label)
+            })
+            .collect()
     }
 
     pub(super) fn sidebar(&self, ui: &mut Ui, view: &View, handle: &Handle, names: &Ports) -> bool {
@@ -51,8 +70,10 @@ impl MonitorPanel {
                         egui::Layout::left_to_right(egui::Align::Center),
                         |ui| {
                             ui.set_width(width);
-                            ui.add(Label::new(RichText::new(name).strong()).truncate())
+                            let label = ui
+                                .add(Label::new(RichText::new(name).strong()).truncate())
                                 .on_hover_text(name);
+                            probe::identify(&label, &format!("monitor.port.{}.{}", id.0, id.1));
                         },
                     );
                     for (dir, icon) in [(Dir::In, Icon::MidiIn), (Dir::Out, Icon::MidiOut)] {
@@ -163,31 +184,40 @@ fn arm(ui: &mut Ui, view: &View, handle: &Handle) {
         .selected_text(shown)
         .show_ui(ui, |ui| {
             let mut choice = armed;
-            probe::identify(
-                &ui.selectable_value(&mut choice, None, "Off"),
-                "midi.record-arm.off",
-            );
+            let active = armed
+                .and_then(|id| project.track(id))
+                .map(|t| Destination::new(t));
+            let off = ui.selectable_label(armed.is_none(), "Off");
+            probe::identify(&off, "midi.record-arm.off");
+            if kit::clicked_on(&off, (view.epoch(), active.clone())) {
+                choice = None;
+            }
             for t in &project.tracks {
-                probe::identify(
-                    &ui.selectable_value(&mut choice, Some(t.id), &t.name),
-                    &format!("midi.record-arm.{}", t.id.0),
-                );
+                let row = ui.selectable_label(armed == Some(t.id), &t.name);
+                probe::identify(&row, &format!("midi.record-arm.{}", t.id.0));
+                if kit::clicked_on(&row, (view.epoch(), Destination::new(t))) {
+                    choice = Some(t.id);
+                }
             }
             if choice != armed {
-                let allocation = choice
+                let target = choice
                     .and_then(|id| project.track(id))
-                    .map(|t| t.allocation.clone());
+                    .map(|t| Destination::new(t));
                 let tx = Transaction {
                     author: Author::User,
                     label: "Arm recording".into(),
                     at: At::Now,
                     cmds: vec![Command::Record { track: choice }],
                 };
+                let owner = handle.clone();
                 handle.submit_checked(view.epoch(), tx, "The recording track changed", move |p| {
-                    allocation.as_ref().is_none_or(|a| {
-                        p.track_by_allocation(a)
-                            .is_some_and(|t| Some(t.id) == choice)
-                    })
+                    match &target {
+                        Some(dest) => dest.matches(p),
+                        None => {
+                            owner.view().session.perf.record == armed
+                                && active.as_ref().is_some_and(|dest| dest.matches(p))
+                        }
+                    }
                 });
             }
         });

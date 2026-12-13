@@ -2,6 +2,8 @@
 mod audio;
 mod learn;
 mod mixer;
+#[cfg(test)]
+mod monitor_tests;
 mod track_output;
 
 use super::{Workspace, kit, kit::icon::Icon, style, tokens};
