@@ -204,6 +204,12 @@ Select an audio placement to see its waveform. Drag the round handle for gain, a
 
 Use `POST /api/cmd/edit_audio_clip` or the `edit_audio_clip` tool to change playback in one undo step. For example, `{"clip":1,"start":48000,"end":96000,"gain":0.5,"fade_in":{"ticks":120,"curve":0}}` plays from 1 s to 2 s in a 48 kHz recording at half gain with a linear fade in. Source frames start at zero and the end frame is excluded. Fades use clip ticks and a curve from −1 to 1. You can also set `fade_out`, `reverse` and `looped`. Omitted fields keep their values.
 
+### Monitor an input
+
+Choose **Create → Audio track**, then **Choose input** on its Timeline header or mixer strip. Find the interface by name, choose the first channel and select **Mono** or **Stereo**. Stereo uses that channel and the next one. The input must support the current project sample rate.
+
+**Auto** opens the input while the track is armed. **In** keeps it open while disarmed. **Off** silences monitoring even when armed. The input meter and measured delay show what reaches the track before its effects. Monitored sound passes through the track's effects, mute, solo, sends and fader. **Disconnect** clears the choice and disarms that track. Input choices last for the current session.
+
 ## Known limits
 
 Kapellmeister is at 0.9. What it does not do:
@@ -281,6 +287,7 @@ For a musician's MIDI controller, send these commands to `POST /api/cmd/<name>` 
 | Command | Example arguments | Result |
 |---|---|---|
 | `arm_track` | `{"track":0,"armed":true}` | Monitor one track without disarming the others. Play alone does not capture these inputs. |
+| `set_audio_input` | `{"track":0,"input":{"device":"alsa:pulse","channel":1,"stereo":true,"monitor":"auto"}}` | Set a device ID and channel for an audio track. Monitor modes are `in`, `auto` and `off`. Use `null` for the input to disconnect. |
 | `set_record_input` | `{"track":0,"input":{"kind":"port","name":"Keys:Input"}}` | Use a named input. Choose `{"kind":"free"}` for unclaimed inputs or `{"kind":"routed"}` for the track's existing routes. |
 | `set_record_settings` | `{"settings":{"grid":240,"replace":false}}` | Snap new notes to sixteenths and overdub a playing clip. Use `null` for the original timing or `true` for replacement. |
 | `record_scene` | `{"scene":3}` | Start a pass in the armed cells of scene 3. Each must be empty or playing. Send `{"scene":null}` to finish without stopping playback. |

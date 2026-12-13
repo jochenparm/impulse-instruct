@@ -138,6 +138,7 @@ struct Mixer<'a> {
     edits: Edits,
     devices: bool,
     grouped: bool,
+    audio: bool,
     tree: &'a crate::model::TrackTree,
 }
 
@@ -173,6 +174,7 @@ pub(in super::super) fn mixer(
         workspace,
         edits,
         grouped: project.tracks.iter().any(|t| t.is_group()),
+        audio: project.tracks.iter().any(|t| t.is_audio()),
         devices: devices
             && (project
                 .tracks
@@ -386,7 +388,7 @@ impl Mixer<'_> {
                     t::SPACE_XL
                 };
                 let perf = &self.view.session.perf;
-                let show_inputs = !perf.arming.tracks.is_empty();
+                let show_inputs = !perf.arming.tracks.is_empty() || self.audio;
                 let top = if show_inputs {
                     top + t::CAPTION + t::SPACE_SM
                 } else {
@@ -424,6 +426,18 @@ impl Mixer<'_> {
                     self.destination(&mut first, tr, &base);
                 }
                 if let Channel::Track(tr) = channel
+                    && tr.is_audio()
+                {
+                    let r = section(&mut first, t::CAPTION + t::SPACE_XS);
+                    super::super::inputs::button(
+                        &mut first,
+                        r,
+                        &base,
+                        &self.workspace.handle,
+                        self.view,
+                        tr,
+                    );
+                } else if let Channel::Track(tr) = channel
                     && perf.arming.tracks.contains(&tr.id)
                 {
                     let source = super::super::transport::input_name(perf.arming.input(tr.id));
@@ -781,6 +795,7 @@ impl TrackControls<'_> {
 
     pub fn switches(&self, ui: &mut Ui, base: &str, locked: Option<bool>) {
         let tr = self.track;
+        let input = self.view.session.perf.arming.audio.get(&tr.id);
         let mut toggle = |suffix: &str, verb: &str, icon: Icon, state: bool| {
             let response = kit::icon_button(
                 ui,
@@ -804,7 +819,12 @@ impl TrackControls<'_> {
             }
             kit::clicked_on(
                 &response,
-                (self.view.epoch(), Owner::Track(tr.clone()), state),
+                (
+                    self.view.epoch(),
+                    Owner::Track(tr.clone()),
+                    state,
+                    input.cloned(),
+                ),
             )
         };
         if toggle("mute", "Mute", Icon::Mute, tr.mix.mute) {
@@ -814,17 +834,23 @@ impl TrackControls<'_> {
             self.mix("Solo track", None, None, None, Some(!tr.mix.solo));
         }
         let armed = self.view.session.perf.armed(tr.id);
-        if !tr.is_group() && toggle("arm", "Arm", Icon::Arm, armed) {
-            self.submit(
-                "Arm recording",
-                Command::ArmTrack {
-                    track: tr.id,
-                    armed: !armed,
-                },
-            );
+        let arm = !tr.is_group() && toggle("arm", "Arm", Icon::Arm, armed);
+        let lock = locked.is_some_and(|state| toggle("lock", "Lock for agents", Icon::Lock, state));
+        if arm {
+            if tr.is_audio() && !armed && input.is_none() {
+                super::super::inputs::choose(ui, base);
+            } else {
+                self.submit(
+                    "Arm recording",
+                    Command::ArmTrack {
+                        track: tr.id,
+                        armed: !armed,
+                    },
+                );
+            }
         }
         if let Some(locked) = locked
-            && toggle("lock", "Lock for agents", Icon::Lock, locked)
+            && lock
         {
             let target = crate::model::LockTarget::Track(tr.id);
             if locked {

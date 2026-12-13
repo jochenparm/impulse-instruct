@@ -37,6 +37,7 @@ pub(crate) enum Action {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Create {
     Track,
+    AudioTrack,
     Return,
     Scene,
     Clip,
@@ -192,6 +193,9 @@ impl Action {
                 "MIDI track",
                 key(SHIFT_CMD, Key::T),
             ),
+            Self::Create(Create::AudioTrack) => {
+                ("Create", "create.audio_track", "Audio track", None)
+            }
             Self::Create(Create::Return) => (
                 "Create",
                 "create.return",
@@ -295,6 +299,7 @@ const ACTIONS: &[Action] = &[
     Action::Notes(NoteAction::Nudge(Nudge::Lengthen)),
     Action::Draw,
     Action::Create(Create::Track),
+    Action::Create(Create::AudioTrack),
     Action::Create(Create::Return),
     Action::Create(Create::Scene),
     Action::Create(Create::Clip),

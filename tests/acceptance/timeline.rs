@@ -1852,3 +1852,73 @@ fn ci_edit_audio_clip() {
     });
     assert_eq!(project(&app), saved);
 }
+
+#[test]
+#[ignore = "private PulseAudio input through a live audio track"]
+fn ci_audio_input_monitor() {
+    use crate::sound;
+    let app = App::start(Opts {
+        private_midi: true,
+        ..Default::default()
+    });
+    app.fullscreen();
+    let click = |id: &str| app.click(&app.by_id(id));
+    click("view.timeline");
+    click("menu.create");
+    click("menu.create.audio_track");
+    let input = "timeline.track.0.input";
+    click("timeline.track.0.arm");
+    click("timeline.track.0.input.search");
+    app.type_text("pulse");
+    click("timeline.track.0.input.device.alsa:pulse");
+    app.until("Auto waits for the arm switch", 5., |a| {
+        a.tree()
+            .by_id(input)?
+            .name()?
+            .contains("Auto")
+            .then_some(())
+    });
+    app.key("Escape");
+    assert!(!app.has_microphone_stream());
+    click("timeline.track.0.arm");
+    app.until("arming opens only the private microphone", 5., |a| {
+        a.has_microphone_stream().then_some(())
+    });
+    let hear = || {
+        let recorder = app.start_recording();
+        app.speak(&sound::sine(440., 0.6));
+        app.stop_recording(recorder)
+    };
+    let on = hear();
+    assert!(sound::peak(&on) > 0.1);
+    let pitch = sound::pitch_hz(sound::loudest(&on, 9600), sound::RATE).unwrap();
+    assert!((pitch - 440.).abs() < 5., "{pitch}");
+    click(input);
+    app.by_id("timeline.track.0.input.level");
+    app.shot("audio-input");
+    click("timeline.track.0.input.Off");
+    app.until("silent monitor", 5., |a| {
+        a.tree().by_id(input)?.name()?.contains("Off").then_some(())
+    });
+    app.key("Escape");
+    assert!(sound::peak(&hear()) < 0.001);
+    click("timeline.track.0.arm");
+    app.until("disarming closes capture", 5., |a| {
+        (!a.has_microphone_stream()).then_some(())
+    });
+    click(input);
+    click("timeline.track.0.input.In");
+    app.key("Escape");
+    app.until("In monitors without arming", 5., |a| {
+        a.has_microphone_stream().then_some(())
+    });
+    assert!(sound::peak(&hear()) > 0.1);
+    app.resize(800, 500);
+    click(input);
+    app.by_id("timeline.track.0.input.clear");
+    app.shot("audio-input-minimum");
+    click("timeline.track.0.input.clear");
+    app.until("disconnect closes capture", 5., |a| {
+        (!a.has_microphone_stream()).then_some(())
+    });
+}
