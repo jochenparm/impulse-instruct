@@ -1,7 +1,9 @@
-//! The history strip: undo, redo and the recent steps of the current line by
-//! author, the current one outlined; a flag on a checkpointed step, a fork
-//! marker where other lines leave the line; every step and line from the
+//! The history strip shows undo, redo and groups of recent steps by
+//! author. The current one has an outline, a checkpoint a flag and a fork
+//! a marker for other lines. Every step and line remains available from the
 //! history button.
+mod groups;
+
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 
@@ -11,7 +13,7 @@ use super::{kit, kit::icon::Icon, tokens as t};
 use crate::history_tree::StepInfo;
 use crate::{command::Author, conductor, history::Step, ui::probe};
 
-/// Steps shown as chips in the strip.
+/// Maximum number of chips in the strip.
 const RECENT: usize = 6;
 /// Characters of a label a chip shows; its tooltip has the rest.
 const CHIP_CHARS: usize = 28;
@@ -32,13 +34,6 @@ pub(super) fn shorten(text: &str, max: usize) -> String {
     } else {
         text.chars().take(max - 1).chain(['…']).collect()
     }
-}
-
-/// The chips to show of `len` steps: the newest `shown`, moved back until the
-/// current one (`cursor` steps in effect) is among them.
-fn recent(len: usize, cursor: usize, shown: usize) -> Range<usize> {
-    let start = len.saturating_sub(shown).min(cursor.saturating_sub(1));
-    start..(start + shown).min(len)
 }
 
 /// Where step `index` stands when `cursor` steps are in effect.
@@ -109,8 +104,47 @@ fn count_lines(count: usize) -> String {
     format!("{count} other line{s}")
 }
 
-fn chip(ui: &mut Ui, step: &Step, index: usize, cursor: usize) -> egui::Response {
+/// The strip shares its row with the panel toggles and spend. Leave room
+/// for the full history menu, then discard whole chips from the far ends.
+fn fitting<'a>(
+    ui: &Ui,
+    view: &conductor::View,
+    groups: &'a [Range<usize>],
+    lines: &BTreeMap<u64, Vec<&StepInfo>>,
+) -> &'a [Range<usize>] {
+    let gap = ui.spacing().item_spacing.x;
+    let icon = t::BUTTON_HEIGHT + gap;
+    let room = ui.available_width() - icon - if lines.is_empty() { 0.0 } else { icon };
+    let mut widths = [0.0; RECENT];
+    for (width, group) in widths.iter_mut().zip(groups) {
+        let step = &view.history[group.end - 1];
+        let (author, what) = parts(&step.author, &step.label);
+        let label = shorten(&groups::caption(what, group.len()), CHIP_CHARS);
+        let text =
+            egui::WidgetText::from(RichText::new(format!("{author}:{label}")).size(t::CAPTION));
+        let text = text.into_galley(ui, None, f32::INFINITY, egui::TextStyle::Button);
+        *width = text.size().x + t::HISTORY_DOT_SIZE + 2.0 * t::SPACE_MD + 3.0 * gap;
+        if lines.contains_key(&step.id) {
+            *width += icon + gap;
+        }
+        if view.checkpoints.values().any(|&id| id == step.id) {
+            *width += icon;
+        }
+    }
+    let mut keep = 0..groups.len();
+    while keep.len() > 1 && widths[keep.clone()].iter().sum::<f32>() > room {
+        if groups[keep.start].end < view.history_cursor {
+            keep.start += 1;
+        } else {
+            keep.end -= 1;
+        }
+    }
+    &groups[keep]
+}
+
+fn chip(ui: &mut Ui, step: &Step, index: usize, cursor: usize, count: usize) -> egui::Response {
     let (author, what) = parts(&step.author, &step.label);
+    let caption = groups::caption(what, count);
     let agent = matches!(step.author, Author::Agent(_));
     let current = index + 1 == cursor;
     let ink = if index < cursor {
@@ -129,10 +163,11 @@ fn chip(ui: &mut Ui, step: &Step, index: usize, cursor: usize) -> egui::Response
         RichText::new(format!("{author}:"))
             .size(t::CAPTION)
             .color(if agent { t::AGENT_TEXT } else { t::TEXT_MUTED }),
-        RichText::new(shorten(what, CHIP_CHARS))
+        RichText::new(shorten(&caption, CHIP_CHARS))
             .size(t::CAPTION)
             .color(ink),
     ))
+    .truncate()
     .fill(if undone { t::CLEAR } else { t::RAISED })
     .stroke(if current {
         Stroke::new(t::STROKE_WIDTH, t::TEXT_MUTED)
@@ -144,14 +179,20 @@ fn chip(ui: &mut Ui, step: &Step, index: usize, cursor: usize) -> egui::Response
     .corner_radius(t::RADIUS_PILL)
     .min_size(Vec2::splat(t::HISTORY_CHIP_HEIGHT));
     let response = ui.add(button);
-    let name = format!("{author}: {what}");
+    let name = format!("{author}: {caption}");
     let value = describe(step, index, cursor);
     probe::identify(&response, &format!("history.step.{}", step.id));
     response.ctx.accesskit_node_builder(response.id, |node| {
         node.set_label(name.as_str());
         node.set_value(value.as_str());
     });
-    response.on_hover_text(format!("{name} ({})", state(index, cursor)))
+    let mut tip = format!("{name} ({})", state(index, cursor));
+    if count > 1 {
+        tip.push_str(&format!(
+            "\nLast edit: {what}\nOpen History for the individual steps."
+        ));
+    }
+    response.on_hover_text(tip)
 }
 
 /// A flag after a checkpointed step; its names in the tooltip.
@@ -255,8 +296,11 @@ pub(super) fn show(ui: &mut Ui, handle: &conductor::Handle, view: &conductor::Vi
         ui.colored_label(t::METER_HOT, why);
     }
     let (steps, cursor) = (&view.history, view.history_cursor);
-    let shown = recent(steps.len(), cursor, RECENT);
     let lines = other_lines(&view.history_tree);
+    let shown = groups::visible(steps, cursor, |id| {
+        lines.contains_key(&id) || view.checkpoints.values().any(|&at| at == id)
+    });
+    let shown = fitting(ui, view, &shown, &lines);
     if steps.len() > shown.len() || !lines.is_empty() {
         let older = ui.menu_button(Icon::History.text(), |ui| {
             egui::ScrollArea::vertical()
@@ -265,7 +309,7 @@ pub(super) fn show(ui: &mut Ui, handle: &conductor::Handle, view: &conductor::Vi
                     for (index, step) in steps.iter().enumerate().rev() {
                         let (author, what) = parts(&step.author, &step.label);
                         let row = ui
-                            .push_id(("history.older", step.id), |ui| {
+                            .push_id(("history.older", view.epoch(), step.id), |ui| {
                                 ui.selectable_label(
                                     index + 1 == cursor,
                                     format!("{author}: {what}"),
@@ -303,22 +347,24 @@ pub(super) fn show(ui: &mut Ui, handle: &conductor::Handle, view: &conductor::Vi
     // before the first chip share one marker at the left edge.
     let root = view.history_tree.iter().find(|s| s.parent.is_none());
     let root = root.map(|s| s.id);
+    let first = shown.first().map_or(steps.len(), |group| group.start);
     match root {
-        Some(root) if shown.start == 0 => after(ui, handle, view, &lines, root),
+        Some(root) if first == 0 => after(ui, handle, view, &lines, root),
         _ => {
-            let earlier = earlier_lines(&lines, root, &steps[..shown.start]);
+            let earlier = earlier_lines(&lines, root, &steps[..first]);
             if !earlier.is_empty() {
                 let name = format!("{} earlier", count_lines(earlier.len()));
                 marker(ui, handle, "history.branch.earlier", &name, &earlier);
             }
         }
     }
-    for index in shown {
+    for group in shown {
+        let index = group.end - 1;
         let step = &steps[index];
         // The widget follows its step, so a press held across a new step stays on this chip.
         let clicked = ui
-            .push_id(("history.step", step.id), |ui| {
-                chip(ui, step, index, cursor)
+            .push_id(("history.step", view.epoch(), step.id), |ui| {
+                chip(ui, step, index, cursor, group.len())
             })
             .inner
             .clicked();
@@ -365,12 +411,72 @@ mod tests {
 
     #[test]
     fn the_current_step_is_always_among_the_chips() {
-        assert_eq!(recent(3, 3, 6), 0..3);
-        assert_eq!(recent(10, 10, 6), 4..10);
-        assert_eq!(recent(10, 7, 6), 4..10);
-        assert_eq!(recent(10, 2, 6), 1..7);
-        assert_eq!(recent(10, 0, 6), 0..6);
-        assert_eq!(recent(0, 0, 6), 0..0);
+        let steps: Vec<_> = (0..10)
+            .map(|n| step(Author::User, &format!("step {n}")))
+            .collect();
+        let endpoints = |len, cursor| {
+            groups::visible(&steps[..len], cursor, |_| false)
+                .into_iter()
+                .map(|g| g.end - 1)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(endpoints(3, 3), [0, 1, 2]);
+        assert_eq!(endpoints(10, 10), [4, 5, 6, 7, 8, 9]);
+        assert_eq!(endpoints(10, 7), [4, 5, 6, 7, 8, 9]);
+        assert_eq!(endpoints(10, 2), [1, 2, 3, 4, 5, 6]);
+        assert_eq!(endpoints(10, 0), [0, 1, 2, 3, 4, 5]);
+        assert!(endpoints(0, 0).is_empty());
+    }
+
+    #[test]
+    fn setup_leaves_the_strip_empty_but_marks_and_real_edits_stay() {
+        let steps = [
+            step(Author::Api, "Set up"),
+            step(Author::Api, "Set up the night"),
+            step(Author::User, "Set up"),
+            step(Author::Api, "Set up"),
+            step(Author::Api, "SetupChanged"),
+        ];
+        for cursor in 0..=2 {
+            assert!(groups::visible(&steps[..2], cursor, |_| false).is_empty());
+        }
+        assert_eq!(groups::visible(&steps, 5, |_| false), [2..3, 3..4, 4..5]);
+        assert_eq!(groups::visible(&steps[..2], 2, |_| true), [0..1, 1..2]);
+    }
+
+    #[test]
+    fn grouping_keeps_turns_authors_checkpoints_and_undo_positions_separate() {
+        let mut steps = vec![step(Author::User, "Add clip"); 3];
+        steps.extend((0..14).map(|i| {
+            step(
+                Author::User,
+                if i % 2 == 0 {
+                    "Draw note"
+                } else {
+                    "Resize notes"
+                },
+            )
+        }));
+        steps.push(step(Author::Api, "Resize notes"));
+        steps.push(step(Author::Agent("Keys".into()), "Keys: again"));
+        steps.push(step(Author::Agent("Keys".into()), "Keys: again"));
+        for (i, step) in steps.iter_mut().enumerate() {
+            step.id = i as u64 + 10;
+        }
+        assert_eq!(
+            groups::visible(&steps, 20, |_| false),
+            [0..3, 3..17, 17..18, 18..19, 19..20]
+        );
+        assert_eq!(groups::caption("Add clip", 3), "3 clips drawn");
+        assert_eq!(groups::caption("Resize notes", 14), "14 note edits");
+        assert_eq!(
+            groups::visible(&steps[..17], 7, |_| false),
+            [0..3, 3..7, 7..17]
+        );
+        assert_eq!(
+            groups::visible(&steps[..17], 17, |id| id == 17),
+            [0..3, 3..7, 7..8, 8..17]
+        );
     }
 
     #[test]
