@@ -265,7 +265,7 @@ pub(super) fn show(
         view,
     };
     if inspector {
-        ScrollArea::vertical()
+        let actions = ScrollArea::vertical()
             .id_salt("browser.actions")
             .max_height(ui.available_height())
             .show(ui, |ui| {
@@ -280,6 +280,15 @@ pub(super) fn show(
                     }
                 });
             });
+        let viewport = ui.interact(
+            actions.inner_rect.intersect(ui.clip_rect()),
+            actions.id.with("viewport"),
+            egui::Sense::hover(),
+        );
+        viewport.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::Role::ScrollView, true, "Library actions")
+        });
+        probe::identify(&viewport, "browser.actions.viewport");
     }
     if let Some(pick) = picked {
         // The new inspector and the space it occupies must appear together.
