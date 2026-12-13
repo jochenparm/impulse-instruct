@@ -197,6 +197,9 @@ impl SongPlay {
                 automation.insert(track.id, lines);
             }
             if !lane.is_empty() {
+                if track.is_audio() {
+                    Source::classify_phrases(&mut lane, project);
+                }
                 lanes.insert(track.id, lane);
             }
         }

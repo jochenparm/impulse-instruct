@@ -127,9 +127,26 @@ fn warp_pins_a_late_hit_to_beat_two_and_repeats_in_musical_time() {
     }
 }
 
+fn sine_warp(mode: crate::model::audio::WarpMode) -> Session {
+    use crate::model::audio::Pcm;
+    let mut session = warped_song(mode);
+    let t = Arc::make_mut(&mut session.project.tracks[0]);
+    let c = Arc::make_mut(&mut t.clips[0]);
+    let a = Arc::make_mut(c.audio.as_mut().unwrap());
+    a.warp.as_mut().unwrap().markers.clear();
+    let signal = (0..60000)
+        .map(|i| {
+            let x = (i as f32 * std::f32::consts::TAU * 330. / RATE as f32).sin() * 0.5;
+            [x, -x]
+        })
+        .collect();
+    a.media.pcm = Some(Arc::new(Pcm::new(RATE, signal)));
+    session
+}
+
 #[test]
 fn tones_and_texture_keep_pitch_at_a_different_tempo_with_optional_transposition() {
-    use crate::model::audio::{Pcm, WarpMode};
+    use crate::model::audio::WarpMode;
     for (mode, transpose, detune, expected) in [
         (WarpMode::Tones, 0, 0, 330.),
         (WarpMode::Tones, 12, 0, 660.),
@@ -137,21 +154,13 @@ fn tones_and_texture_keep_pitch_at_a_different_tempo_with_optional_transposition
         (WarpMode::Texture, -12, 0, 165.),
         (WarpMode::Repitch, 0, 0, 412.5),
     ] {
-        let mut session = warped_song(mode);
+        let mut session = sine_warp(mode);
         let t = Arc::make_mut(&mut session.project.tracks[0]);
         let c = Arc::make_mut(&mut t.clips[0]);
         let a = Arc::make_mut(c.audio.as_mut().unwrap());
         let w = a.warp.as_mut().unwrap();
-        w.markers.clear();
         w.transpose = transpose;
         w.detune = detune;
-        let signal = (0..60000)
-            .map(|i| {
-                let x = (i as f32 * std::f32::consts::TAU * 330. / RATE as f32).sin() * 0.5;
-                [x, -x]
-            })
-            .collect();
-        a.media.pcm = Some(Arc::new(Pcm::new(RATE, signal)));
         a.looped = false;
         for (start, block) in [(0., 64), (80., 511)] {
             let frames = rendered_audio(&session, start, 48100, block);
@@ -289,6 +298,123 @@ fn the_stretcher_follows_the_strip_but_never_a_replaced_recording() {
             assert!(
                 voice.samples.iter().flatten().all(|&x| x == 0.),
                 "old data in block {block}"
+            );
+        }
+    }
+}
+
+fn sustained_warp(mode: crate::model::audio::WarpMode) -> Session {
+    use crate::model::{Placement, SongTransport};
+    let mut session = sine_warp(mode);
+    let t = Arc::make_mut(&mut session.project.tracks[0]);
+    let c = &t.clips[0];
+    t.timeline.push(Placement {
+        clip: c.id,
+        start: 0,
+        len: 1920,
+        offset: 72,
+    });
+    session.perf.active.clear();
+    session.perf.song = Some(SongTransport {
+        timeline: true,
+        ..Default::default()
+    });
+    session
+}
+
+#[test]
+fn splitting_a_sustained_warp_preserves_phase_at_the_seam_and_after_it() {
+    use crate::model::audio::WarpMode;
+    for mode in [WarpMode::Tones, WarpMode::Texture] {
+        let session = sustained_warp(mode);
+        let at = 557;
+        let split = Transaction {
+            author: Author::User,
+            label: "Split".into(),
+            at: At::Now,
+            cmds: vec![Command::SplitPlacement {
+                track: TRACK,
+                start: 0,
+                at,
+            }],
+        };
+        let sliced = apply_tx(session.clone(), &split, 0).unwrap().session;
+        for block in [127, 512] {
+            let original = rendered_audio(&session, 0., 32768, block);
+            let edited = rendered_audio(&sliced, 0., 32768, block);
+            let seam = at as usize * SAMPLES_PER_TICK;
+            let peak = |range: std::ops::Range<usize>| {
+                range
+                    .map(|i| (original[i] - edited[i]).abs())
+                    .fold(0., f32::max)
+            };
+            let boundary = peak(seam - 2..seam + 2);
+            let all = peak(0..original.len());
+            assert!(
+                boundary < 0.0001 && all < 0.0001,
+                "{mode:?} at {seam} / {block}: seam {boundary} peak {all}"
+            );
+        }
+    }
+}
+
+#[test]
+fn short_retriggers_use_tuned_grains_regardless_of_block_size() {
+    use crate::model::{Placement, audio::WarpMode};
+    for mode in [WarpMode::Tones, WarpMode::Texture] {
+        let mut session = sustained_warp(mode);
+        session.project.tempo.bpm = 120.;
+        let t = Arc::make_mut(&mut session.project.tracks[0]);
+        let c = Arc::make_mut(&mut t.clips[0]);
+        let audio = Arc::make_mut(c.audio.as_mut().unwrap());
+        audio.warp.as_mut().unwrap().transpose = 12;
+        let pcm = audio.media.pcm().unwrap().clone();
+        t.timeline = (0..128)
+            .map(|i| Placement {
+                clip: c.id,
+                start: i,
+                len: 1,
+                offset: 0,
+            })
+            .collect();
+        let full = rendered_audio(&session, 0., 3200, 256);
+        for block in [16, 64, 256] {
+            let signal = rendered_audio(&session, 0., 3200, block);
+            for (i, &sample) in signal.iter().enumerate() {
+                let expected = pcm.samples[2 * (i % 25)][0];
+                assert!(
+                    (sample - expected).abs() < 0.00001,
+                    "{mode:?} at {i} / {block}: expected {expected}, heard {sample}"
+                );
+                assert!((full[i] - sample).abs() < 0.00001);
+            }
+        }
+    }
+}
+
+#[test]
+fn short_loop_tail_uses_the_loop_start_on_each_return() {
+    use crate::model::{LoopRegion, audio::WarpMode};
+    let mut session = sustained_warp(WarpMode::Tones);
+    session.project.loop_region = Some(LoopRegion { start: 80, end: 81 });
+    let t = Arc::make_mut(&mut session.project.tracks[0]);
+    t.timeline[0].offset = 0;
+    let pcm = t.clips[0]
+        .audio
+        .as_ref()
+        .unwrap()
+        .media
+        .pcm()
+        .unwrap()
+        .clone();
+    for block in [16, 64, 256] {
+        let signal = rendered_audio(&session, 0., 4000, block);
+        // The first pass has a sustained intro. Subsequent passes retrigger
+        // from source sample 2500 (80 ticks at 96 BPM).
+        for (i, &sample) in signal[81 * 25..].iter().enumerate() {
+            assert!(
+                (sample - pcm.samples[2500 + i % 25][0]).abs() < 0.00001,
+                "{block} at {i}: {sample}"
             );
         }
     }
