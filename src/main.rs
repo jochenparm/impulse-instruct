@@ -336,8 +336,24 @@ fn run(args: Args) -> anyhow::Result<()> {
     }
     let (handle, clock_ports, _conductor) =
         conductor::spawn_with_registry(Session::default(), registry.clone());
-    let projects = kapellmeister::projects::Handle::start(handle.clone(), data_dir.clone())
-        .map_err(anyhow::Error::msg)?;
+    let settings = device::load_settings(&data_dir);
+    let prepared = if args.no_audio {
+        Err("--no-audio".to_string())
+    } else {
+        let name = args.audio_device.clone().or(settings.audio_device.clone());
+        device::prepare(
+            name.as_deref(),
+            args.frames.or(settings.frames),
+            settings.sample_rate,
+        )
+    };
+    let rate = prepared.as_ref().map_or_else(
+        |_| settings.sample_rate.unwrap_or(48_000),
+        |device| device.sample_rate(),
+    );
+    let projects =
+        kapellmeister::projects::Handle::start_at(handle.clone(), data_dir.clone(), rate)
+            .map_err(anyhow::Error::msg)?;
     let (to_midi, from_clock) = rtrb::RingBuffer::new(4096);
     midi::studio::open(handle.shared(), midi::studio::path());
     // The test window can listen to its own virtual keyboard without
@@ -364,17 +380,6 @@ fn run(args: Args) -> anyhow::Result<()> {
         rescan,
         projects: Some(projects.clone()),
         ..Default::default()
-    };
-    let settings = device::load_settings(&data_dir);
-    let prepared = if args.no_audio {
-        Err("--no-audio".to_string())
-    } else {
-        let name = args.audio_device.clone().or(settings.audio_device.clone());
-        device::prepare(
-            name.as_deref(),
-            args.frames.or(settings.frames),
-            settings.sample_rate,
-        )
     };
     // The output lives in `engine_api.audio`, as long as the app does.
     match prepared {

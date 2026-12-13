@@ -3013,6 +3013,10 @@ fn original_media_stays_out_of_git_and_follows_history_copies_and_exports() {
     projects.import(&archive).unwrap();
     let reopened = home.join("projects").join(projects.status().name);
     assert_eq!(fs::read(reopened.join(&path)).unwrap(), wave);
+    let clips = &conductor.view().session.project.tracks[0].clips;
+    let pcm = |i: usize| clips[i].audio.as_ref().unwrap().media.pcm().unwrap();
+    assert!(Arc::ptr_eq(pcm(0), pcm(1)));
+    assert_eq!(pcm(0).samples, [[0.5; 2], [-0.5; 2]]);
     projects.close(WAIT).unwrap();
     let (conductor, projects) = start(&home);
     assert_eq!(conductor.view().session.project.tracks[0].clips.len(), 2);

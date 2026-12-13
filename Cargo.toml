@@ -45,6 +45,9 @@ cpal = "0.18"
 rustix = { version = "1", features = ["fs", "thread", "process"] }
 libc = "0.2"
 audio_thread_priority = "0.38"
+# Decode original project media and convert it to the active sample rate off the audio thread.
+symphonia = { version = "=0.6.1", default-features = false, features = ["aiff", "wav", "pcm", "flac"] }
+rubato = "=5.1.1"
 # The helper protocol and the shared-memory hand-over (the plugin helper
 # `km-host` is a separate binary; see the workspace note below).
 km-ipc = { path = "crates/km-ipc" }

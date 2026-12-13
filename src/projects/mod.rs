@@ -10,7 +10,7 @@ mod git_lock;
 pub(crate) mod history;
 pub mod journal;
 mod lifecycle;
-pub(crate) mod media;
+pub mod media;
 pub mod recovery;
 pub(crate) mod sound;
 mod transaction;
@@ -93,6 +93,7 @@ impl Named {
 pub struct Handle(Arc<Inner>, Option<u64>);
 
 struct Inner {
+    sample_rate: u32,
     conductor: conductor::Handle,
     directory: Directory,
     active: RwLock<OpenFolder>,
@@ -116,11 +117,20 @@ impl Drop for Operation<'_> {
 impl Handle {
     /// Recover the last project or create the first one before starting the engine.
     pub fn start(conductor: conductor::Handle, home: PathBuf) -> Result<Self, String> {
+        Self::start_at(conductor, home, 48_000)
+    }
+
+    pub fn start_at(
+        conductor: conductor::Handle,
+        home: PathBuf,
+        sample_rate: u32,
+    ) -> Result<Self, String> {
         let mut directory = Directory::new(home)?;
         let owner = directory.claim()?;
         let first = directory.startup()?;
         let handle = Self(
             Arc::new(Inner {
+                sample_rate,
                 conductor,
                 directory,
                 active: RwLock::new(first.clone()),
