@@ -64,17 +64,19 @@ pub struct Due {
 }
 
 impl Due {
-    fn bar(&self) -> u32 {
-        self.switch
-            .load(Ordering::Acquire)
-            .saturating_sub(self.before)
+    /// The bar line, none while the section is held.
+    fn bar(&self) -> Option<u32> {
+        let switch = self.switch.load(Ordering::Acquire);
+        (switch != super::jam::HELD).then(|| switch.saturating_sub(self.before))
     }
 
-    /// How long until that bar line; none while the transport is stopped.
+    /// How long until that bar line; none while the transport is stopped or
+    /// the section is held.
     fn left(&self, conductor: &conductor::Handle) -> Option<Duration> {
+        let bar = self.bar()?;
         let view = conductor.view();
         let bars = view.bars(conductor.clock().1);
-        let line = bars.tick_of_bar(u64::from(self.bar()));
+        let line = bars.tick_of_bar(u64::from(bar));
         turn::until_bar(
             conductor.shared().clock.anchor(),
             Instant::now(),

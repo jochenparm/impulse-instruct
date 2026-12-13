@@ -215,5 +215,54 @@ fn a_section_that_turns_to_two_four_after_its_first_bar_lasts_thirty_seconds() {
     assert!(seconds >= 30.0, "{seconds} s");
 }
 
+#[test]
+fn a_held_section_has_no_line_for_a_part_or_a_touch_to_meet() {
+    // A one-bar loop at 120 BPM ramping to 90 BPM by tick 1920, playing.
+    let mut session = Session::default();
+    for cmd in [
+        json!({"cmd":"add_track","name":"Bass"}),
+        json!({"cmd":"add_clip","track":0,"bars":1,"name":"A"}),
+        json!({"cmd":"place_clip","clip":1,"start":0,"len":3840}),
+        json!({"cmd":"set_loop_region","region":{"start":0,"end":3840}}),
+        json!({"cmd":"set_tempo_change","tick":1920,"bpm":90.0,"ramp":true}),
+        json!({"cmd":"play"}),
+    ] {
+        let cmd = serde_json::from_value(cmd).unwrap();
+        session = crate::command::apply(session, &cmd, &Author::User, 0)
+            .unwrap()
+            .0;
+    }
+    let conductor = spawn(session, Box::new(|_| true)).0;
+    conductor
+        .shared()
+        .clock
+        .set_anchor(crate::conductor::Anchor {
+            at: Instant::now(),
+            tick: 0.0,
+            rate: 1920.0,
+            end: None,
+        });
+    let jam = Jam {
+        state: JamState {
+            held: true,
+            ..JamState::default()
+        },
+        ..Jam::default()
+    };
+    jam.update_due();
+    // A part for the next section, and a touch two bars before its line.
+    for before in [0, crate::agent::schedule::TOUCH_CLEARANCE] {
+        let due = crate::agent::turns::Due {
+            switch: jam.due.clone(),
+            before,
+        };
+        let conductor = conductor.clone();
+        let (answer, answered) = unbounded();
+        std::thread::spawn(move || answer.send(due.too_near(&conductor)));
+        let near = answered.recv_timeout(Duration::from_secs(1));
+        assert_eq!(near.ok(), Some(false), "{before} bars before the line");
+    }
+}
+
 #[path = "jam_restart_tests.rs"]
 mod restart;
