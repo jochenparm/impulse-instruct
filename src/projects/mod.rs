@@ -147,7 +147,17 @@ impl Handle {
             }),
         );
         let conductor = self.0.conductor.clone();
-        supervisor.on_settled(Arc::new(move |event| conductor.settled_sound(event)));
+        supervisor.on_sound_change(Arc::new(move |event, cursor| {
+            if let Some(cursor) = cursor {
+                conductor
+                    .loaded_sound(event, cursor)
+                    .recv()
+                    .map_err(|_| "The conductor stopped while loading the sound.")?
+            } else {
+                conductor.settled_sound(event);
+                Ok(())
+            }
+        }));
         let conductor = self.0.conductor.clone();
         let instance = supervisor.engine_instance();
         supervisor.before_load_with_sequence(move |session, states, sequence| {
