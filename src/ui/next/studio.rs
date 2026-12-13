@@ -4,7 +4,7 @@ mod learn;
 mod mixer;
 mod track_output;
 
-use super::{Workspace, kit, style, tokens};
+use super::{Workspace, kit, kit::icon::Icon, style, tokens};
 use crate::ui::{devices::Devices, monitor::MonitorPanel, routing::Routing};
 use egui::{ScrollArea, Ui};
 
@@ -44,35 +44,88 @@ impl Studio {
     }
 }
 
+pub(super) fn header(ui: &mut Ui, workspace: &mut Workspace, view: &crate::conductor::View) {
+    let studio = &mut workspace.studio;
+    let gap = if ui.available_size_before_wrap().x < tokens::STUDIO_TABS_WIDTH {
+        tokens::SPACE_XS * 0.5
+    } else {
+        tokens::SPACE_XS
+    };
+    let button = tokens::BUTTON_HEIGHT + gap;
+    if ui.available_size_before_wrap().x < 6.0 * button {
+        ui.end_row();
+    }
+    let labelled = ui.available_size_before_wrap().x >= tokens::STUDIO_TABS_WIDTH + button * 2.0;
+    ui.spacing_mut().item_spacing.x = gap;
+    egui::Frame::new()
+        .fill(tokens::GROUND)
+        .corner_radius(tokens::RADIUS_PILL)
+        .show(ui, |ui| {
+            for (page, id, label, icon) in [
+                (
+                    Page::Monitor,
+                    "studio.monitor",
+                    "MIDI monitor",
+                    Icon::Monitor,
+                ),
+                (
+                    Page::Routing,
+                    "studio.routing",
+                    "MIDI routing",
+                    Icon::Routing,
+                ),
+                (Page::Devices, "studio.devices", "Devices", Icon::Devices),
+                (Page::Audio, "studio.audio", "Audio", Icon::Audio),
+            ] {
+                if kit::segment(ui, id, label, icon, studio.page == page, labelled).clicked() {
+                    studio.page = page;
+                }
+            }
+        });
+    if kit::icon_button(
+        ui,
+        "studio.mixer",
+        "Mixer routing",
+        Icon::Mixer,
+        studio.page == Page::Mixer,
+    )
+    .clicked()
+    {
+        studio.page = Page::Mixer;
+    }
+    if kit::icon_action(ui, "studio.gallery", "Component gallery", Icon::Gallery)
+        .on_hover_text("Component gallery")
+        .clicked()
+    {
+        workspace.gallery.open = true;
+    }
+    if studio.page == Page::Monitor {
+        if ui.available_size_before_wrap().x < 4.0 * button - gap {
+            ui.end_row();
+        }
+        ui.allocate_ui_with_layout(
+            egui::vec2(ui.available_size_before_wrap().x, tokens::BUTTON_HEIGHT),
+            egui::Layout::right_to_left(egui::Align::Center),
+            |ui| studio.monitor.actions(ui, &workspace.handle, view.epoch()),
+        );
+    }
+}
+
 pub(super) fn show(ui: &mut Ui, workspace: &mut Workspace, view: &crate::conductor::View) {
     let studio = &mut workspace.studio;
-    ui.horizontal_wrapped(|ui| {
-        ui.heading("Studio");
-        for (page, id, label) in [
-            (Page::Monitor, "studio.monitor", "Monitor"),
-            (Page::Routing, "studio.routing", "Routing"),
-            (Page::Devices, "studio.devices", "MIDI devices"),
-            (Page::Audio, "studio.audio", "Audio"),
-            (Page::Mixer, "studio.mixer", "Mixer routing"),
-        ] {
-            if kit::pill(ui, id, label, studio.page == page).clicked() {
-                studio.page = page;
-            }
-        }
-        if kit::button(ui, "studio.gallery", "Component gallery").clicked() {
-            workspace.gallery.open = true;
-        }
-    });
-    ui.add_space(tokens::SPACE_SM);
     let handle = &workspace.handle;
+    if studio.page == Page::Monitor {
+        if studio.monitor.show(ui, view, handle) {
+            studio.page = Page::Devices;
+        }
+        return;
+    }
     ScrollArea::both()
         .id_salt(("studio-content", studio.page as u8))
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = tokens::SPACE_SM;
             match studio.page {
-                Page::Monitor => card(ui, |ui| {
-                    studio.monitor.show(ui, &view.session.project, handle);
-                }),
+                Page::Monitor => unreachable!(),
                 Page::Routing => {
                     card(ui, |ui| {
                         let group = egui::CollapsingHeader::new("Track MIDI output")

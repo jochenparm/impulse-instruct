@@ -4,6 +4,117 @@ use super::keyboard::Keyboard;
 use serde_json::json;
 
 #[test]
+#[ignore = "a private MIDI keyboard and the Studio window"]
+fn local_next_studio_monitor_sweep() {
+    let app = App::start(Opts::default());
+    let track = add_sine_track(&app);
+    let keyboard = Keyboard::open();
+    let click = |id: &str| app.click(&app.by_id(id));
+    click("view.studio");
+    click("midi.record-arm");
+    click(&format!("midi.record-arm.{track}"));
+    let dest = app.until("monitor keyboard subscribed", 5., |app| {
+        let routes = app.get("/api/midi/routes").1;
+        keyboard.subscriber(i32::try_from(routes["client"].as_i64()?).ok()?)
+    });
+    click("monitor.capture");
+    let file = app.by_id("monitor.capture.path").name().unwrap().to_owned();
+    for value in [13, 29, 55, 96] {
+        keyboard.control_to(dest, 1, 71, value);
+    }
+    let read = |last| {
+        app.until("last raw control reached the monitor", 5., |app| {
+            let records = app.get("/api/midi/monitor?since=0").1;
+            records
+                .as_array()?
+                .iter()
+                .find(|r| {
+                    r["client"] == keyboard.addr.client
+                        && r["port"] == keyboard.addr.port
+                        && r["dir"] == "in"
+                        && r["msg"]["controller"] == 71
+                        && r["msg"]["value"] == last
+                })
+                .and_then(|r| r["seq"].as_u64())
+                .map(|seq| format!("monitor.event.{seq}"))
+        })
+    };
+    let row = read(96);
+    let first = read(13);
+    app.until("one row for four changes", 5., |app| {
+        let t = app.tree();
+        (t.by_id(&row)?.name()?.contains("13 to 96 in 4 steps") && t.by_id(&first).is_none())
+            .then_some(())
+    });
+    click("monitor.pause");
+    app.until("pause consumed", 5., |app| {
+        (app.tree().by_id("monitor.pause")?.name()? == "Resume").then_some(())
+    });
+    keyboard.control_to(dest, 1, 71, 109);
+    let latest = read(109);
+    let toggle = |id: &str, visible: bool| {
+        click(id);
+        app.until("filter applied to the paused rows", 5., |app| {
+            let t = app.tree();
+            (t.by_id(id)?.toggled == Some(visible)
+                && t.by_id(&row).is_some() == visible
+                && t.by_id(&latest).is_none())
+            .then_some(())
+        });
+    };
+    for id in [
+        "monitor.filter.kind.controllers",
+        "monitor.filter.direction.in",
+        &format!(
+            "monitor.filter.port.{}.{}",
+            keyboard.addr.client, keyboard.addr.port
+        ),
+    ] {
+        let overflow = app.tree().by_id(id).is_none();
+        if overflow {
+            click("monitor.filter.more");
+        }
+        toggle(id, false);
+        toggle(id, true);
+        if overflow {
+            app.key("Escape");
+            app.until("filter menu closed", 5., |a| {
+                a.tree().by_id(id).is_none().then_some(())
+            });
+        }
+    }
+    app.shot("studio-monitor-paused");
+    click("monitor.pause");
+    app.by_id(&latest);
+    click("monitor.capture");
+    app.until("capture complete", 5., |app| {
+        app.tree()
+            .by_id("monitor.capture.path")
+            .is_none()
+            .then_some(())
+    });
+    let values: Vec<_> = std::fs::read_to_string(file)
+        .unwrap()
+        .lines()
+        .map(|s| serde_json::from_str::<serde_json::Value>(s).unwrap())
+        .filter(|r| {
+            r["dir"] == "in"
+                && r["client"] == keyboard.addr.client
+                && r["port"] == keyboard.addr.port
+                && r["msg"]["controller"] == 71
+        })
+        .map(|r| r["msg"]["value"].as_u64().unwrap())
+        .collect();
+    assert_eq!(values, [13, 29, 55, 96, 109]);
+    click("monitor.clear");
+    app.until("monitor cleared", 5., |app| {
+        app.tree().by_id(&latest).is_none().then_some(())
+    });
+    click("monitor.learn");
+    app.by_id("studio.learn.parameter");
+}
+
+#[test]
 #[ignore = "opens the Studio mixer on the private display"]
 fn ci_next_studio_full_height() {
     let app = App::start(Opts::default());
@@ -294,6 +405,39 @@ fn ci_next_studio_routes_and_devices() {
         },
     );
     app.shot("studio-audio");
+    app.resize(800, 500);
+    click("studio.monitor");
+    let pause = app.until("monitor controls fit the minimum window", 5., |a| {
+        let t = a.tree();
+        for id in [
+            "studio.monitor",
+            "studio.routing",
+            "studio.devices",
+            "studio.audio",
+            "studio.mixer",
+            "monitor.pause",
+            "monitor.capture",
+            "monitor.clear",
+            "midi.panic",
+            "monitor.filter.direction.in",
+            "monitor.filter.more",
+            "monitor.events.message",
+            "monitor.details",
+        ] {
+            if !a.client_contains(t.by_id(id)?.bounds?, t.pixels_per_point) {
+                return None;
+            }
+        }
+        let pause = t.by_id("monitor.pause")?;
+        (pause.name()? == "Resume").then(|| pause.clone())
+    });
+    app.click(&pause);
+    app.until("monitor resumed in the minimum window", 5., |a| {
+        (a.tree().by_id("monitor.pause")?.name()? == "Pause").then_some(())
+    });
+    app.shot("studio-monitor-minimum");
+    click("monitor.details");
+    app.by_id("midi.record-arm");
 }
 
 fn add_sine_track(app: &App) -> u64 {

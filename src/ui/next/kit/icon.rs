@@ -2,6 +2,11 @@
 
 use egui::{Context, RichText};
 use egui_material_icons::icons::{
+    ICON_ADD, ICON_CABLE, ICON_CLOSE, ICON_DELETE, ICON_DEVICE_HUB, ICON_DOWNLOAD, ICON_EQUALIZER,
+    ICON_LIST, ICON_NORTH_EAST, ICON_PAUSE, ICON_REPORT, ICON_SCIENCE, ICON_SOUTH_EAST,
+    ICON_SPEAKER,
+};
+use egui_material_icons::icons::{
     ICON_BOTTOM_PANEL_OPEN, ICON_CALL_SPLIT, ICON_CHAT, ICON_CHECK, ICON_CHEVRON_RIGHT,
     ICON_DESCRIPTION, ICON_DRAG_INDICATOR, ICON_EXPAND_MORE, ICON_FLAG, ICON_FOLDER_OPEN,
     ICON_FULLSCREEN, ICON_FULLSCREEN_EXIT, ICON_GRAPHIC_EQ, ICON_HEADPHONES, ICON_HISTORY,
@@ -58,6 +63,20 @@ pub enum Icon {
     Restore,
     Ready,
     Waiting,
+    Add,
+    Close,
+    Monitor,
+    Routing,
+    Devices,
+    Audio,
+    Mixer,
+    Gallery,
+    Pause,
+    Capture,
+    Clear,
+    Panic,
+    MidiIn,
+    MidiOut,
 }
 
 impl Icon {
@@ -105,6 +124,20 @@ impl Icon {
             Self::Restore => ICON_FULLSCREEN_EXIT,
             Self::Ready => ICON_CHECK,
             Self::Waiting => ICON_SCHEDULE,
+            Self::Add => ICON_ADD,
+            Self::Close => ICON_CLOSE,
+            Self::Monitor => ICON_LIST,
+            Self::Routing => ICON_DEVICE_HUB,
+            Self::Devices => ICON_CABLE,
+            Self::Audio => ICON_SPEAKER,
+            Self::Mixer => ICON_EQUALIZER,
+            Self::Gallery => ICON_SCIENCE,
+            Self::Pause => ICON_PAUSE,
+            Self::Capture => ICON_DOWNLOAD,
+            Self::Clear => ICON_DELETE,
+            Self::Panic => ICON_REPORT,
+            Self::MidiIn => ICON_SOUTH_EAST,
+            Self::MidiOut => ICON_NORTH_EAST,
         };
         glyph.rich_text().size(ICON_SIZE)
     }

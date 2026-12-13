@@ -163,7 +163,13 @@ pub(super) fn show(
         identify_splitter(root, "detail", "Resize detail area", "panel.detail.resize");
     }
 
-    CentralPanel::default().show(root, |ui| {
+    let panel = CentralPanel::default();
+    let panel = if active == View::Studio {
+        panel.frame(style::panel())
+    } else {
+        panel
+    };
+    panel.show(root, |ui| {
         ui.horizontal_wrapped(|ui| {
             for (view, label, id) in [
                 (View::Scenes, "Scenes", "view.scenes"),
@@ -187,6 +193,9 @@ pub(super) fn show(
                 if kit::pill(ui, id, label, active == view).clicked() {
                     state.view = view;
                 }
+            }
+            if active == View::Studio {
+                studio::header(ui, workspace, frame_view);
             }
             if on_stage {
                 let width = ui.available_size_before_wrap().x;
