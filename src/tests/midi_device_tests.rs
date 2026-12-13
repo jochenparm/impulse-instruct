@@ -96,7 +96,7 @@ fn studio_reviews_bind_to_one_message_and_the_exact_file() {
     assert!(current.set_review(&dir, "synth", None, true).is_err());
     assert!(!current.reviewed());
     assert!(!dir.join("synth.review").exists());
-    drop(another_window);
+    another_window.unlock().unwrap();
     current.set_review(&dir, "synth", None, true).unwrap();
     assert!(current.reviewed());
     assert!(encode_param(&current, "shape", 2, 1).is_err());
