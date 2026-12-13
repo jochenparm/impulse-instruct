@@ -447,14 +447,14 @@ fn ci_next_audio_files() {
     let folder = app.dir.join("home/Piano");
     fs::create_dir(&folder).unwrap();
     let write = |name: &str, hz: f64| {
-        let frames = 144_000u32;
-        let mut bytes=b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x00\x77\x01\0\0\xee\x02\0\x02\0\x10\0data\0\0\0\0".to_vec();
-        bytes[4..8].copy_from_slice(&(36 + frames * 2).to_le_bytes());
-        bytes[40..44].copy_from_slice(&(frames * 2).to_le_bytes());
-        for i in 0..frames {
-            let phase = f64::from(i) * std::f64::consts::TAU * hz / 96000.;
-            bytes.extend_from_slice(&((phase.sin() * 8000.) as i16).to_le_bytes());
-        }
+        use kapellmeister::audio::capture::{Recording, wav};
+        let samples = (0..144_000)
+            .map(|i| (f64::from(i) * std::f64::consts::TAU * hz / 96_000.).sin() as f32 * 0.25)
+            .collect();
+        let bytes = wav(&Recording {
+            sample_rate: 96_000,
+            samples,
+        });
         fs::write(folder.join(name), bytes).unwrap();
     };
     write("Keys.wav", 440.);
