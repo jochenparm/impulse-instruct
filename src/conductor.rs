@@ -3415,29 +3415,28 @@ impl Conductor {
             } else if !self.session.perf.playing {
                 self.before_bar = None;
             }
+            // The clock can render between messages. Stop before restoring
+            // the mix after a solo, and publish the new notes before Play.
+            if before.perf.playing && !self.session.perf.playing {
+                self.last_tempo_landing = None;
+                self.shared.metronome.cancel();
+                self.unsent.push_back(ClockMsg::Stop);
+            }
             self.send_snapshot(bar);
-            match (before.perf.playing, self.session.perf.playing) {
-                (_, true) if !before.perf.playing || from_tick.is_some() => {
-                    self.last_tempo_landing = None;
-                    let recording = !before.perf.playing
-                        && self.session.perf.recording()
-                        && from_tick.is_none()
-                        && tx.cmds.iter().any(|c| match c {
-                            Command::Play => tx.author == Author::User,
-                            Command::RecordScene { scene: Some(_) } => !tx.author.automated(),
-                            _ => false,
-                        });
-                    self.unsent.push_back(ClockMsg::Play {
-                        from_tick: from_tick.unwrap_or(0) as f64,
-                        count_in: self.shared.metronome.request(recording),
+            if self.session.perf.playing && (!before.perf.playing || from_tick.is_some()) {
+                self.last_tempo_landing = None;
+                let recording = !before.perf.playing
+                    && self.session.perf.recording()
+                    && from_tick.is_none()
+                    && tx.cmds.iter().any(|c| match c {
+                        Command::Play => tx.author == Author::User,
+                        Command::RecordScene { scene: Some(_) } => !tx.author.automated(),
+                        _ => false,
                     });
-                }
-                (true, false) => {
-                    self.last_tempo_landing = None;
-                    self.shared.metronome.cancel();
-                    self.unsent.push_back(ClockMsg::Stop);
-                }
-                _ => {}
+                self.unsent.push_back(ClockMsg::Play {
+                    from_tick: from_tick.unwrap_or(0) as f64,
+                    count_in: self.shared.metronome.request(recording),
+                });
             }
             Done {
                 rev: self.session.project.rev,
