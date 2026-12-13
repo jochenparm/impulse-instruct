@@ -352,6 +352,13 @@ pub(super) fn paint(
         return;
     }
     let take = pass.map(|(t, _)| t);
+    // Picks address the original takes, before the assembled clip's trim and fades.
+    let source = take
+        .and_then(|t| t.audio.clone())
+        .map(crate::model::AudioClip::new);
+    let wave = source
+        .as_ref()
+        .and_then(|a| super::super::waveform::Waveform::new(a, clip.len));
     let (low, high) = pass.map_or_else(|| pitch_range(comp), |(_, range)| range);
     let y = |pitch: u8| {
         let row = if take.is_some() {
@@ -386,6 +393,17 @@ pub(super) fn paint(
             for n in t.notes.iter().take_while(|n| f64::from(n.start) < end) {
                 draw(n, RAISED.lerp_to_gamma(color, 0.42));
             }
+        }
+        if let Some(wave) = &wave {
+            wave.draw(
+                painter,
+                inset
+                    .with_min_x(axis.x(origin))
+                    .with_max_x(axis.x(origin + end)),
+                color,
+                false,
+                |x| (axis.at(x) - origin) / f64::from(clip.len),
+            );
         }
         let ranges = comp
             .ranges(clip.len)

@@ -25,6 +25,9 @@ pub struct TakeId(pub u32);
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Take {
     pub id: TakeId,
+    /// Original, unedited recording. The assembled clip keeps its own source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio: Option<super::audio::MediaRef>,
     pub notes: Arc<Vec<Note>>,
     pub midi: Arc<Vec<MidiEvent>>,
 }

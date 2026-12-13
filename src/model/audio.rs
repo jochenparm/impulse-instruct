@@ -9,14 +9,34 @@ pub use warp::{Warp, WarpMarker, WarpMode, Warped};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
+impl super::Clip {
+    pub(crate) fn recordings(&self) -> impl Iterator<Item = &MediaRef> {
+        self.audio.iter().map(|audio| &audio.media).chain(
+            self.comp
+                .iter()
+                .flat_map(|comp| &comp.takes)
+                .filter_map(|take| take.audio.as_ref()),
+        )
+    }
+
+    pub(crate) fn recordings_mut(&mut self) -> impl Iterator<Item = &mut MediaRef> {
+        self.audio
+            .iter_mut()
+            .map(|audio| &mut Arc::make_mut(audio).media)
+            .chain(
+                self.comp
+                    .iter_mut()
+                    .flat_map(|comp| &mut Arc::make_mut(comp).takes)
+                    .filter_map(|take| take.audio.as_mut()),
+            )
+    }
+}
+
 impl super::Project {
     /// Only fill missing buffers. Clip edits and file references stay unchanged.
     pub(crate) fn recover_audio(&mut self, source: &MediaRef) -> bool {
-        let missing = |clip: &super::Clip| {
-            clip.audio
-                .as_ref()
-                .is_some_and(|a| a.media.pcm.is_none() && a.media == *source)
-        };
+        let missing =
+            |clip: &super::Clip| clip.recordings().any(|a| a.pcm.is_none() && a == source);
         let mut found = false;
         for track in &mut self.tracks {
             if !track.clips.iter().any(|clip| missing(clip)) {
@@ -24,8 +44,12 @@ impl super::Project {
             }
             for clip in &mut Arc::make_mut(track).clips {
                 if missing(clip) {
-                    let audio = Arc::make_mut(clip).audio.as_mut().unwrap();
-                    Arc::make_mut(audio).media.pcm = source.pcm.clone();
+                    for media in Arc::make_mut(clip)
+                        .recordings_mut()
+                        .filter(|m| m.pcm.is_none() && *m == source)
+                    {
+                        media.pcm = source.pcm.clone();
+                    }
                     found = true;
                 }
             }
@@ -118,6 +142,12 @@ impl MediaRef {
             return Err("expected non-empty mono or stereo audio with a sample rate".into());
         }
         Ok(())
+    }
+
+    /// Adjacent comp selections share one rounded source boundary.
+    pub(crate) fn frames_at_tick(&self, tick: u32, len: u32) -> usize {
+        ((u128::from(tick) * u128::from(self.frames) + u128::from(len / 2)) / u128::from(len))
+            as usize
     }
 
     pub fn at_rate(&self, frame: u64, rate: u32) -> usize {

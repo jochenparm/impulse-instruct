@@ -101,7 +101,7 @@ fn recordings(project: &Project) -> impl Iterator<Item = &MediaRef> {
         .iter()
         .filter(|t| t.is_audio())
         .flat_map(|t| &t.clips)
-        .filter_map(|clip| clip.audio.as_ref().map(|a| &a.media))
+        .flat_map(|clip| clip.recordings())
 }
 
 fn sources(project: &Project) -> Result<BTreeMap<String, &MediaRef>, String> {

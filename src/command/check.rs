@@ -268,7 +268,7 @@ fn clip(project: &Project, track: &Track, clip: &Clip) -> Result<(), String> {
     }
     if let Some(audio) = &clip.audio {
         audio.check(clip.len)?;
-        if !clip.notes.is_empty() || !clip.midi.is_empty() || clip.comp.is_some() {
+        if !clip.notes.is_empty() || !clip.midi.is_empty() {
             return Err("an audio clip cannot contain MIDI or MIDI takes".into());
         }
     }
