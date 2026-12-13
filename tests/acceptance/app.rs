@@ -811,7 +811,7 @@ impl App {
         size
     }
 
-    fn has_microphone_stream(&self) -> bool {
+    pub fn has_microphone_stream(&self) -> bool {
         let pid = self
             .pid()
             .expect("the app's process")

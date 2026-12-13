@@ -11,6 +11,7 @@ pub(crate) mod devices;
 mod gallery;
 mod groups;
 mod history;
+mod inputs;
 pub mod kit;
 mod layout;
 mod menus;

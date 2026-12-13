@@ -525,16 +525,20 @@ pub(super) fn track_header(
         node.set_value(caption.clone());
     });
     let detail = Rect::from_min_max(name.left_bottom(), pos2(name.right(), rect.bottom()));
-    paint
-        .with_clip_rect(paint.clip_rect().intersect(detail))
-        .text(
-            detail.left_center() + egui::Vec2::X * SPACE_XS,
-            Align2::LEFT_CENTER,
-            caption,
-            FontId::proportional(CAPTION),
-            TEXT_MUTED,
-        );
     let base = format!("timeline.track.{}", track.id.0);
+    if track.is_audio() {
+        super::super::inputs::button(ui, detail, &base, frame.handle, frame.view, track);
+    } else {
+        paint
+            .with_clip_rect(paint.clip_rect().intersect(detail))
+            .text(
+                detail.left_center() + egui::Vec2::X * SPACE_XS,
+                Align2::LEFT_CENTER,
+                caption,
+                FontId::proportional(CAPTION),
+                TEXT_MUTED,
+            );
+    }
     let toggle = Rect::from_min_size(
         pos2(
             card.right() - BUTTON_HEIGHT - SPACE_XS,

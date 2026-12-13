@@ -18,7 +18,7 @@ fn empty_slot(project: &Project, selection: &EditSelection) -> Option<(TrackId, 
         return None;
     };
     (selection.focus == Selection::Track(track)
-        && !project.track(track)?.is_group()
+        && project.track(track)?.is_midi()
         && !project.scene(scene)?.clips.contains_key(&track))
     .then_some((track, scene))
 }
@@ -42,6 +42,13 @@ impl Workspace {
                 "Add track",
                 Command::AddTrack {
                     name: format!("Track {}", project.tracks.len() + 1),
+                    role: None,
+                },
+            ),
+            Create::AudioTrack => self.handle.user(
+                "Add audio track",
+                Command::AddAudioTrack {
+                    name: format!("Audio {}", project.tracks.len() + 1),
                     role: None,
                 },
             ),
