@@ -345,6 +345,12 @@ fn a_return_keys_two_inserts_after_the_synth_and_clears_on_disconnect() {
                 .find(|k| k.insert == id)
                 .unwrap()
         };
+        let view = rig.handle.view();
+        assert_eq!(
+            info(&rig, a).instance,
+            view.session.project.insert(a).unwrap().2.instance()
+        );
+        assert_ne!(info(&rig, a).instance, info(&rig, b).instance);
         assert_eq!(info(&rig, a).channels, 2);
         assert_eq!(info(&rig, b).level, [0.; 2]);
         let key = |insert, enabled| Command::SetSidechain {

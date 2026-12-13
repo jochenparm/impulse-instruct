@@ -329,9 +329,10 @@ fn not_found(key: SlotKey) -> String {
 }
 
 /// An activated insert's auxiliary audio input, even before a source is chosen.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct KeyInfo {
     pub insert: InsertId,
+    pub(crate) instance: InsertInstance,
     pub channels: u8,
     /// Stereo peaks before any mono fold-down in the helper.
     pub level: [f32; 2],
@@ -341,6 +342,7 @@ pub struct KeyInfo {
 
 struct KeyMeter {
     insert: InsertId,
+    instance: InsertInstance,
     channels: u8,
     delay: usize,
     meter: Option<Arc<Meter>>,
@@ -899,6 +901,7 @@ impl Supervisor {
         keys.iter()
             .map(|k| KeyInfo {
                 insert: k.insert,
+                instance: k.instance.clone(),
                 channels: k.channels,
                 delay: k.delay,
                 level: k.meter.as_ref().map_or([0.; 2], |meter| meter.level()),
@@ -3037,6 +3040,11 @@ impl State {
                 let active = plan.keys.iter().find(|k| k.insert == insert);
                 Some(KeyMeter {
                     insert,
+                    instance: self
+                        .slots
+                        .get(&SlotKey::Insert { insert })?
+                        .instance
+                        .clone()?,
                     channels: s.key_channels,
                     delay: active.map_or(0, |k| k.delay),
                     meter: active.map(|k| k.meter.clone()),
