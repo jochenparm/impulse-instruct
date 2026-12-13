@@ -85,8 +85,7 @@ impl Due {
 
     /// Too near for a turn to start: it could not finish a round in time.
     pub(super) fn too_near(&self, conductor: &conductor::Handle) -> bool {
-        self.left(conductor)
-            .is_some_and(|t| t < turn::MARGIN + turn::LEAD)
+        self.left(conductor).is_some_and(|t| t < turn::ROUND_WINDOW)
     }
 }
 

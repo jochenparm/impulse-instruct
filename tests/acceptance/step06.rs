@@ -79,7 +79,6 @@ fn last_launch(app: &App) -> Option<u64> {
 /// The scenario on any model; `secs` is how long both sections may take.
 /// With `parts`, each section must play the part written for it.
 fn jam(app: &App, secs: f64, parts: Option<[(u64, u64); 2]>) {
-    // Fast, so that a section lasts its shortest, half a minute.
     let made = submit(
         app,
         json!([
@@ -170,9 +169,12 @@ fn jam(app: &App, secs: f64, parts: Option<[(u64, u64); 2]>) {
 fn ci_06_jam() {
     let app = App::start(Opts {
         script: Some(script()),
+        jam_min_section_seconds: Some(8),
         ..Opts::default()
     });
-    jam(&app, 90.0, Some(PARTS));
+    // At 240 BPM, 32 bars of 1/4 last eight seconds and span eight whole 4/4 bars.
+    submit(&app, json!([{ "cmd": "set_meter", "num": 1, "den": 4 }]));
+    jam(&app, 20.0, Some(PARTS));
 }
 
 #[test]

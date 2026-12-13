@@ -23,6 +23,8 @@ pub const MARGIN: Duration = Duration::from_millis(250);
 /// bar line: a reply takes seconds, and one that comes after the line is
 /// paid for and thrown away.
 pub const LEAD: Duration = Duration::from_secs(5);
+/// Time a player needs left on the clock to begin a round.
+pub(super) const ROUND_WINDOW: Duration = LEAD.saturating_add(MARGIN);
 
 /// How long until the bar line at song tick `line` after `now` by the clock
 /// that runs: `seconds` from the song tick heard now to the line, as the
@@ -138,7 +140,7 @@ pub fn run_turn(
         if cancel.load(Ordering::Acquire) {
             break TurnEnd::Cancelled;
         }
-        if left().is_some_and(|t| t < MARGIN + LEAD) {
+        if left().is_some_and(|t| t < ROUND_WINDOW) {
             break TurnEnd::Late;
         }
         if rounds == limits.rounds {

@@ -7,9 +7,7 @@ use std::time::{Duration, Instant};
 
 use super::{Finished, Leader, MAX_TURNS, plugins};
 use crate::agent::jam::{self, Jam};
-use crate::agent::schedule::{
-    self, Directive, Event, Guards, JamClock, JamState, Work, schedule, section_bars,
-};
+use crate::agent::schedule::{self, Directive, Event, Guards, JamClock, JamState, Work, schedule};
 use crate::agent::tools::Scope;
 use crate::agent::turn::Limits;
 use crate::agent::{Activity, COMMIT_WAIT, Due, Job, PRODUCER, Role, note, take_turn};
@@ -72,7 +70,7 @@ impl Leader {
         let start = bars.bar_of(at) as u32;
         let state = JamState {
             section_start: start,
-            section_bars: section_bars(self.heat, tempo.bpm, quarters(&view, start)),
+            section_bars: section_bars(&view, start, self.heat, tempo.bpm),
             ..JamState::default()
         };
         self.jam_generation += 1;
@@ -174,8 +172,7 @@ impl Leader {
         match directive {
             Directive::Plan => {
                 let mut model = (self.models)(Role::Producer, PRODUCER);
-                let next = quarters(view, jam.state.switch_bar());
-                let bars = section_bars(self.heat, clock.bpm, next);
+                let bars = section_bars(view, jam.state.switch_bar(), self.heat, clock.bpm);
                 let opening = jam::plan_opening(&session, self.heat, bars) + &self.edits(PRODUCER);
                 self.event(Event::Started {
                     agent: PRODUCER.into(),
@@ -292,7 +289,7 @@ impl Leader {
                 });
             }
             Directive::Launch { at_bar } => {
-                let bars = section_bars(self.heat, clock.bpm, quarters(view, at_bar));
+                let bars = section_bars(view, at_bar, self.heat, clock.bpm);
                 let scene = jam
                     .next_scene
                     .and_then(|id| session.project.scene(id))
@@ -370,13 +367,12 @@ impl Leader {
     }
 }
 
-/// The length in quarter notes of each bar (from 0) of a section that
-/// starts on bar `start` (from 0), as the clock counts bars.
-fn quarters(view: &conductor::View, start: u32) -> impl Fn(u32) -> f64 + '_ {
+/// Use the same timing when starting, briefing and launching a section.
+fn section_bars(view: &conductor::View, start: u32, heat: f32, bpm: f64) -> u32 {
     // A section's bars count as they sound once what is prepared lands.
     let bars = view.bars(f64::INFINITY);
-    move |bar| {
+    schedule::section_bars(heat, bpm, config::get().jam_min_section_seconds, |bar| {
         let bar = u64::from(start) + u64::from(bar);
         bars.ticks_per_bar(bar) as f64 / f64::from(crate::model::PPQ)
-    }
+    })
 }
