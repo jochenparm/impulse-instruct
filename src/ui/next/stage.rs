@@ -4,9 +4,13 @@ use egui::{
     Align, Color32, Direction, Frame, Layout, Rect, RichText, Sense, Stroke, Ui, pos2, vec2,
 };
 
-use super::{Workspace, kit, style, tokens as t};
+use super::{
+    Workspace,
+    band::{self, session::JamCard},
+    kit, style, tokens as t,
+};
 use crate::{
-    agent::{self, Activity, PRODUCER, jam::Sections},
+    agent::{Activity, PRODUCER},
     command::Author,
     conductor::View,
     engine::supervisor::{Level, ListenPoint},
@@ -14,16 +18,9 @@ use crate::{
     ui::probe,
 };
 
-struct Band {
-    jam: bool,
-    jam_generation: u64,
-    heat: f32,
-    sections: Option<Sections>,
-    agents: Vec<(String, Activity)>,
-}
-
 struct Stage<'a> {
-    band: Band,
+    band: JamCard,
+    agents: Vec<(String, Activity)>,
     view: &'a View,
     project: &'a Project,
     tick: u64,
@@ -35,24 +32,22 @@ struct Stage<'a> {
 pub(super) fn show(ui: &mut Ui, workspace: &Workspace, view: &View) {
     let (playing, tick) = workspace.handle.clock();
     let project = view.project_at(tick);
-    let band = workspace.agent.status(|s| Band {
-        jam: s.jam,
-        jam_generation: s.jam_generation,
-        heat: s.heat,
-        sections: s.sections.clone(),
-        agents: std::iter::once(PRODUCER.to_owned())
+    let (band, agents) = workspace.agent.status(|s| {
+        let agents = std::iter::once(PRODUCER.to_owned())
             .chain(s.players.iter().filter(|name| *name != PRODUCER).cloned())
             .map(|name| {
                 let activity = s.activity(&name);
                 (name, activity)
             })
-            .collect(),
+            .collect();
+        (JamCard::from(s), agents)
     });
     let bpm = super::transport::tempo_source(&workspace.handle, view)
         .map_or(project.tempo.bpm, |(_, bpm)| bpm);
     let stage = Stage {
         bpm,
         band,
+        agents,
         view,
         project,
         tick: tick as u64,
@@ -65,10 +60,9 @@ pub(super) fn show(ui: &mut Ui, workspace: &Workspace, view: &View) {
             .unwrap_or_default(),
     };
     let room = ui.available_rect_before_wrap();
-    let height = room.height();
     let warmth = warmth(
         stage.band.heat,
-        stage.playing && stage.band.jam,
+        stage.playing && stage.band.running,
         ui.input(|i| i.time),
     );
     let mut mesh = egui::Mesh::default();
@@ -84,104 +78,64 @@ pub(super) fn show(ui: &mut Ui, workspace: &Workspace, view: &View) {
     mesh.indices.extend([0, 1, 2, 1, 3, 2]);
     ui.painter().add(mesh);
 
+    ui.style_mut().text_styles.insert(
+        egui::TextStyle::Body,
+        egui::FontId::proportional(t::STAGE_BODY),
+    );
+    ui.style_mut().text_styles.insert(
+        egui::TextStyle::Monospace,
+        egui::FontId::monospace(t::STAGE_BODY),
+    );
+    ui.spacing_mut().item_spacing = vec2(t::SPACE_LG, t::SPACE_SM);
+    // Reserve the actual rows on the first frame too. An auto-sized bottom
+    // panel moves the Jam button between the press and the release.
+    let compact = room.width() - 2.0 * t::SPACE_LG < t::STAGE_HERO_MIN;
+    let heat_row = if compact {
+        t::BUTTON_HEIGHT + t::SPACE_SM
+    } else {
+        0.0
+    };
+    egui::Panel::bottom("stage.controls")
+        .resizable(false)
+        .exact_size(t::STAGE_ACTION_ROW + heat_row + 2.0 * t::SPACE_SM)
+        .frame(Frame::NONE.inner_margin(egui::Margin::symmetric(
+            t::SPACE_LG as i8,
+            t::SPACE_SM as i8,
+        )))
+        .show_separator_line(false)
+        .show(ui, |ui| stage.controls(ui, workspace, compact));
+
+    let height = ui.available_height();
     egui::ScrollArea::vertical()
         .id_salt("stage.room")
+        .auto_shrink([false, false])
         .show(ui, |ui| {
-            Frame::new().inner_margin(t::SPACE_XL as i8).show(ui, |ui| {
+            let start = ui.cursor().top();
+            let margin = if ui.available_width() < t::STAGE_HERO_MIN {
+                t::SPACE_SM
+            } else {
+                t::SPACE_LG
+            };
+            Frame::new().inner_margin(margin as i8).show(ui, |ui| {
                 let width = ui.available_width();
-                ui.style_mut().text_styles.insert(
-                    egui::TextStyle::Body,
-                    egui::FontId::proportional(t::STAGE_BODY),
-                );
-                ui.style_mut().text_styles.insert(
-                    egui::TextStyle::Monospace,
-                    egui::FontId::monospace(t::STAGE_BODY),
-                );
-                ui.spacing_mut().item_spacing = vec2(t::SPACE_LG, t::SPACE_SM);
-                let header_top = ui.cursor().top();
-                if width >= t::STAGE_HERO_MIN {
-                    ui.columns(3, |cols| {
-                        stage.current(&mut cols[0]);
-                        stage.clock(&mut cols[1]);
-                        cols[2].with_layout(Layout::top_down(Align::RIGHT), |ui| stage.next(ui));
-                    });
-                } else {
-                    stage.current(ui);
-                    stage.clock(ui);
-                    stage.next(ui);
-                }
-                ui.add_space(t::SPACE_LG);
-                let across =
-                    ((width + t::SPACE_LG) / (t::STAGE_CARD_MIN + t::SPACE_LG)).floor() as usize;
-                let across = across.clamp(1, stage.band.agents.len());
-                let card_height = if stage.band.agents.len() == across {
-                    // The title, status chips and clock can wrap. Reserve their
-                    // actual height so a single row of cards leaves the heat
-                    // and jam controls fully inside the viewport.
-                    let header = ui.cursor().top() - header_top;
-                    let card_margins = style::panel()
-                        .inner_margin(t::SPACE_LG as i8)
-                        .total_margin()
-                        .sum()
-                        .y;
-                    let footer = t::SPACE_MD + t::BUTTON_HEIGHT + 3.0 * t::SPACE_SM;
-                    let reserved = 2.0 * t::SPACE_XL + header + card_margins + footer;
-                    (height - reserved.max(t::STAGE_VERTICAL_CHROME))
-                        .clamp(t::STAGE_CARD_SHORT, t::STAGE_CARD_TALL)
-                } else {
-                    t::STAGE_CARD_SHORT
-                };
-                for row in stage.band.agents.chunks(across) {
+                stage.hero(ui, height < t::STAGE_CARD_MIN);
+                ui.add_space(t::SPACE_SM);
+                let across = (((width + t::SPACE_LG) / (t::STAGE_CARD_MIN + t::SPACE_LG)).floor()
+                    as usize)
+                    .clamp(1, stage.agents.len());
+                let rows = stage.agents.len().div_ceil(across);
+                let left = height - (ui.cursor().top() - start) - margin;
+                let card_height = ((left + t::SPACE_SM) / rows as f32 - t::SPACE_SM)
+                    .clamp(t::STAGE_CARD_SHORT, t::STAGE_CARD_TALL);
+                for row in stage.agents.chunks(across) {
                     ui.columns(across, |cols| {
                         for ((name, activity), ui) in row.iter().zip(cols) {
                             ui.push_id(name, |ui| {
-                                stage.card(ui, name, *activity, card_height, warmth)
+                                stage.card(ui, workspace, name, *activity, card_height, warmth)
                             });
                         }
                     });
                 }
-                ui.add_space(t::SPACE_MD);
-                ui.horizontal_wrapped(|ui| {
-                    ui.label("Heat");
-                    let mut pct = stage.band.heat * 100.0;
-                    ui.scope(|ui| {
-                        ui.spacing_mut().slider_width = t::STAGE_HEAT_LENGTH;
-                        ui.visuals_mut().selection.bg_fill = t::HEAT;
-                        let response = ui.add(
-                            egui::Slider::new(&mut pct, 0.0..=100.0)
-                                .integer()
-                                .show_value(false)
-                                .trailing_fill(true),
-                        );
-                        probe::identify(
-                            &response.clone().accessible_name("Jam heat"),
-                            "stage.heat",
-                        );
-                        let value = ui.add(
-                            egui::DragValue::new(&mut pct)
-                                .range(0.0..=100.0)
-                                .fixed_decimals(0)
-                                .suffix("%")
-                                .update_while_editing(false),
-                        );
-                        probe::identify(
-                            &value.clone().accessible_name("Jam heat percent"),
-                            "stage.heat.value",
-                        );
-                        if response.changed() || value.changed() {
-                            workspace.agent.set_heat(pct / 100.0);
-                        }
-                    });
-                    stage.ribbon(ui);
-                    let jam = kit::pill(ui, "stage.jam", "Jam", stage.band.jam);
-                    let generation = stage.band.jam_generation;
-                    if kit::clicked_on(&jam, (view.epoch(), generation, stage.band.jam)) {
-                        workspace
-                            .agent
-                            .jam_when(view.epoch(), generation, !stage.band.jam);
-                    }
-                    stage.performer(ui);
-                });
             });
         });
 }
@@ -233,23 +187,82 @@ impl Stage<'_> {
         }
     }
 
-    fn current(&self, ui: &mut Ui) {
-        ui.weak("Now playing");
+    fn hero(&self, ui: &mut Ui, short: bool) {
+        let width = ui.available_width();
+        let compact = width < t::STAGE_HERO_MIN;
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.y = t::SPACE_XS;
+            let (display, numeral) = if short {
+                ui.style_mut()
+                    .text_styles
+                    .insert(egui::TextStyle::Body, egui::FontId::proportional(t::BODY));
+                (t::STAGE_COMPACT_DISPLAY, t::STAGE_COMPACT_NUMERAL)
+            } else {
+                (t::DISPLAY, t::NUMERAL_DISPLAY)
+            };
+            let (clock, next) = if compact {
+                ui.spacing_mut().item_spacing.x = t::SPACE_SM;
+                ui.style_mut().text_styles.insert(
+                    egui::TextStyle::Monospace,
+                    egui::FontId::monospace(t::CAPTION),
+                );
+                (width / 3.0, width * 0.30)
+            } else {
+                ((width * 0.235).max(t::STAGE_CLOCK_MIN), width * 0.25)
+            };
+            let gap = ui.spacing().item_spacing.x;
+            let size = |w| vec2(w, t::BUTTON_HEIGHT);
+            ui.allocate_ui_with_layout(
+                size(width - clock - next - gap * 2.0),
+                Layout::top_down(Align::LEFT),
+                |ui| self.current(ui, display),
+            );
+            ui.allocate_ui_with_layout(size(clock), Layout::top_down(Align::Center), |ui| {
+                self.clock(ui, numeral)
+            });
+            ui.allocate_ui_with_layout(size(next), Layout::top_down(Align::RIGHT), |ui| {
+                self.next(ui, display)
+            });
+        });
+    }
+
+    fn segments(&self, ui: &mut Ui, current: u32, length: u32) {
+        let bars = self.project.bars(&self.view.session.perf);
+        let bar = bars.bar_of(self.tick);
+        let within = (self.tick - bars.tick_of_bar(bar)) as f32 / bars.ticks_per_bar(bar) as f32;
+        let progress = (current.saturating_sub(1) as f32 + within) / length as f32;
+        let (rect, _) =
+            ui.allocate_exact_size(vec2(ui.available_width(), t::STAGE_BODY), Sense::hover());
+        let count = length.min((rect.width() / t::SPACE_MD).max(1.0) as u32);
+        let gap = t::SPACE_XS;
+        let stride = (rect.width() + gap) / count as f32;
+        for i in 0..count {
+            let fill = (progress * count as f32 - i as f32).clamp(0.0, 1.0);
+            let bounds = Rect::from_min_size(
+                rect.left_top() + egui::Vec2::RIGHT * (stride * i as f32),
+                vec2((stride - gap).max(t::HAIRLINE), rect.height()),
+            );
+            ui.painter().rect_filled(bounds, t::RADIUS_PILL, t::CONTROL);
+            if fill > 0.0 {
+                let slice = bounds.with_max_x(bounds.left() + bounds.width() * fill);
+                ui.painter()
+                    .with_clip_rect(slice)
+                    .rect_filled(bounds, t::RADIUS_PILL, t::TEXT);
+            }
+        }
+    }
+
+    fn current(&self, ui: &mut Ui, display: f32) {
+        ui.weak("Now");
         let text = scene_name(
             self.current_scene(),
-            if self.band.jam {
+            if self.band.running {
                 "Live clips"
             } else {
                 "Jam off"
             },
         );
-        named(
-            ui,
-            "stage.current",
-            RichText::new(text)
-                .size(t::DISPLAY)
-                .variation(b"wght", t::WEIGHT_BOLD),
-        );
+        heading(ui, "stage.current", text, t::TEXT, display);
         if let Some(section) = &self.band.sections {
             let elapsed = self.bar().saturating_sub(u64::from(section.start_bar));
             let bars = section.switch_bar.saturating_sub(section.start_bar).max(1);
@@ -257,77 +270,98 @@ impl Stage<'_> {
                 format!("Held · bar {}", elapsed + 1)
             } else {
                 let current = elapsed.min(u64::from(bars - 1)) as u32 + 1;
-                super::band::segments(ui, current, bars);
+                self.segments(ui, current, bars);
                 format!("bar {current} of {bars}")
             };
             named(ui, "stage.progress", RichText::new(progress).monospace());
         }
     }
 
-    fn clock(&self, ui: &mut Ui) {
+    fn clock(&self, ui: &mut Ui, numeral: f32) {
         let bars = self.project.bars(&self.view.session.perf);
         let bar = bars.bar_of(self.tick);
         let (num, den) = bars.signature_at(self.tick);
         let beats = u64::from(num);
         let beat = (self.tick - bars.tick_of_bar(bar)) * beats / bars.ticks_per_bar(bar) + 1;
         style::panel()
-            .inner_margin(t::SPACE_MD as i8)
+            .fill(t::RAISED)
+            .inner_margin(t::SPACE_SM as i8)
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.vertical_centered(|ui| {
+                    let position = format!("{}.{}", self.bar() + 1, beat);
+                    let size = (ui.available_width() / (position.len() as f32 * 0.62)).min(numeral);
                     named(
                         ui,
                         "stage.position",
-                        RichText::new(format!("{}.{}", self.bar() + 1, beat))
+                        RichText::new(position)
                             .family(kit::font::numeric_medium())
-                            .size(t::NUMERAL_DISPLAY),
+                            .size(size),
                     );
                     named(
                         ui,
                         "stage.tempo",
                         RichText::new(format!("{:.1} BPM   {num}/{den}", self.bpm)).monospace(),
                     );
-                    ui.weak(if self.playing {
-                        "Transport playing"
-                    } else {
-                        "Transport stopped"
-                    });
+                    ui.label(
+                        RichText::new(if self.playing {
+                            "Transport playing"
+                        } else {
+                            "Transport stopped"
+                        })
+                        .small()
+                        .color(t::TEXT_MUTED),
+                    );
                 });
             });
     }
 
-    fn next(&self, ui: &mut Ui) {
+    fn next(&self, ui: &mut Ui, display: f32) {
         ui.weak("Next");
-        named(
+        heading(
             ui,
             "stage.next",
-            RichText::new(scene_name(self.next_scene(), "Waiting"))
-                .size(t::DISPLAY)
-                .color(t::TEXT_MUTED)
-                .variation(b"wght", t::WEIGHT_BOLD),
+            scene_name(self.next_scene(), "Waiting"),
+            t::TEXT_MUTED,
+            display,
         );
         named(
             ui,
             "stage.countdown",
             RichText::new(self.countdown()).monospace(),
         );
-        if self.next_scene().is_some() {
-            ui.horizontal_wrapped(|ui| {
-                for (name, _) in &self.band.agents {
-                    if name != PRODUCER {
-                        badge(
-                            ui,
-                            &format!("{name} {}", self.delivery(name)),
-                            t::AGENT_TEXT,
-                            t::CONTROL,
-                        );
-                    }
-                }
-            });
-        }
     }
 
-    fn delivery(&self, name: &str) -> &'static str {
+    fn next_clip<'a>(&'a self, track: &'a Track) -> Option<&'a Clip> {
+        let next = self.next_scene()?;
+        // A part can be queued for the next bar while the old scene is still
+        // sounding. Only preview contributions from this same assignment.
+        let projected = self.view.upcoming.as_ref().and_then(|pending| {
+            let name = track.owner.as_ref()?;
+            if pending.landing_bar <= self.tick
+                || !pending
+                    .authors
+                    .iter()
+                    .any(|a| matches!(a, Author::Agent(player) if player == name))
+            {
+                return None;
+            }
+            let candidate = pending.project.track_by_allocation(&track.allocation)?;
+            if !std::sync::Arc::ptr_eq(&candidate.assignment, &track.assignment) {
+                return None;
+            }
+            Some((candidate.as_ref(), pending.project.scene(next.id)?))
+        });
+        let (track, next) = projected.unwrap_or((track, next));
+        let clip = next.clips.get(&track.id)?;
+        track
+            .clips
+            .iter()
+            .find(|c| c.id == *clip)
+            .map(AsRef::as_ref)
+    }
+
+    fn delivery(&self, name: &str, prepared: bool) -> &'static str {
         if self
             .band
             .sections
@@ -335,37 +369,159 @@ impl Stage<'_> {
             .is_some_and(|s| s.owed.iter().any(|who| who == name))
         {
             "owes a part"
-        } else if self
-            .next_scene()
-            .is_some_and(|scene| agent::jam::composed(self.project, scene.id, name))
-        {
+        } else if prepared {
             "ready"
         } else {
             "no part"
         }
     }
 
-    fn ribbon(&self, ui: &mut Ui) {
-        for scene in &self.project.scenes {
-            let current = self.current_scene().is_some_and(|s| s.id == scene.id);
-            let next = self.next_scene().is_some_and(|s| s.id == scene.id);
-            let (fg, bg) = if current {
-                (t::GROUND, t::TEXT)
-            } else {
-                (t::TEXT, t::PANEL)
-            };
-            Frame::new()
-                .corner_radius(t::RADIUS_PILL)
-                .fill(bg)
-                .stroke(Stroke::new(t::HAIRLINE, if next { t::AGENT } else { bg }))
-                .inner_margin(egui::Margin::symmetric(
-                    t::SPACE_LG as i8,
-                    t::SPACE_XS as i8,
-                ))
-                .show(ui, |ui| {
-                    ui.colored_label(fg, &scene.name);
-                });
+    fn ribbon(&self, ui: &mut Ui, height: f32) {
+        let scenes = &self.project.scenes;
+        let next = self.next_scene();
+        let focus = next.or_else(|| self.current_scene());
+        let index = focus
+            .and_then(|focus| scenes.iter().position(|scene| focus.id == scene.id))
+            .unwrap_or(0);
+        // Keep the planned scene and its neighbours in sight in a long project.
+        let first = index.saturating_sub(1).min(scenes.len().saturating_sub(3));
+        let shown = &scenes[first..(first + 3).min(scenes.len())];
+        Frame::new()
+            .fill(t::PANEL)
+            .corner_radius(t::RADIUS_MEDIUM)
+            .inner_margin(t::SPACE_SM as i8)
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.set_min_height(height);
+                ui.allocate_ui_with_layout(
+                    vec2(ui.available_width(), height),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        if shown.is_empty() {
+                            ui.weak("No scenes yet");
+                            return;
+                        }
+                        ui.spacing_mut().item_spacing.x = t::SPACE_XS;
+                        let slack = (height - t::STAGE_ACTION - t::SPACE_XXL).max(0.0);
+                        ui.columns(shown.len(), |cols| {
+                            for (scene, ui) in shown.iter().zip(cols) {
+                                ui.add_space(slack * 0.5);
+                                let planned = next.is_some_and(|s| s.id == scene.id);
+                                let current =
+                                    self.current_scene().is_some_and(|s| s.id == scene.id);
+                                let stroke = if planned {
+                                    t::AGENT
+                                } else if current {
+                                    t::TEXT
+                                } else {
+                                    t::LINE
+                                };
+                                Frame::new()
+                                    .fill(t::CONTROL)
+                                    .corner_radius(t::RADIUS_SMALL)
+                                    .stroke(Stroke::new(t::STROKE_WIDTH, stroke))
+                                    .inner_margin(t::SPACE_XS as i8)
+                                    .show(ui, |ui| {
+                                        ui.set_min_width(ui.available_width());
+                                        ui.add_space(t::SPACE_XXL);
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&scene.name).strong().small(),
+                                            )
+                                            .truncate(),
+                                        )
+                                        .on_hover_text(&scene.name);
+                                        let label = if planned {
+                                            "Next"
+                                        } else if current {
+                                            "Now"
+                                        } else {
+                                            ""
+                                        };
+                                        ui.label(RichText::new(label).small().color(t::TEXT_MUTED));
+                                    });
+                            }
+                        });
+                    },
+                );
+            });
+    }
+
+    fn controls(&self, ui: &mut Ui, workspace: &Workspace, compact: bool) {
+        let width = ui.available_width();
+        let jam = |ui: &mut Ui| {
+            let jam = kit::pill(ui, "stage.jam", "Jam", self.band.running);
+            let generation = self.band.generation;
+            if kit::clicked_on(&jam, (self.view.epoch(), generation, self.band.running)) {
+                workspace
+                    .agent
+                    .jam_when(self.view.epoch(), generation, !self.band.running);
+            }
+        };
+        if compact {
+            ui.horizontal(|ui| {
+                jam(ui);
+                self.heat(ui, workspace, ui.available_width());
+            });
         }
+        let section = self.current_scene().map_or("", |s| s.name.as_str());
+        ui.allocate_ui_with_layout(
+            vec2(width, t::STAGE_ACTION_ROW),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = t::SPACE_SM;
+                if !compact {
+                    let reserved =
+                        2.0 * t::STAGE_ACTION_WIDTH + t::STAGE_CLOCK_MIN + 3.0 * t::BUTTON_HEIGHT;
+                    self.heat(ui, workspace, width - reserved);
+                    jam(ui);
+                }
+                band::session::adjustments(
+                    ui,
+                    &workspace.agent,
+                    self.view,
+                    &self.band,
+                    Some(section),
+                );
+                self.performer(ui);
+            },
+        );
+    }
+
+    fn heat(&self, ui: &mut Ui, workspace: &Workspace, width: f32) {
+        let mut pct = self.band.heat * 100.0;
+        ui.label(RichText::new("Heat").variation(b"wght", t::WEIGHT_SEMIBOLD));
+        ui.scope(|ui| {
+            let spacing = ui.spacing_mut();
+            spacing.slider_width = (width - t::STAGE_ACTION_WIDTH - 2.0 * t::SPACE_XXL)
+                .clamp(t::STAGE_HEAT_MIN, t::STAGE_HEAT_LENGTH);
+            spacing.interact_size.y = t::BUTTON_HEIGHT;
+            spacing.slider_rail_height = t::SPACE_MD;
+            ui.visuals_mut().selection.bg_fill = t::HEAT;
+            let response = ui.add(
+                egui::Slider::new(&mut pct, 0.0..=100.0)
+                    .integer()
+                    .show_value(false)
+                    .trailing_fill(true),
+            );
+            probe::identify(&response.clone().accessible_name("Jam heat"), "stage.heat");
+            let value = ui.add(
+                egui::DragValue::new(&mut pct)
+                    .range(0.0..=100.0)
+                    .fixed_decimals(0)
+                    .suffix("%")
+                    .update_while_editing(false),
+            );
+            probe::identify(
+                &value.clone().accessible_name("Jam heat percent"),
+                "stage.heat.value",
+            );
+            if (response.changed() || value.changed())
+                && workspace.handle.view().epoch() == self.view.epoch()
+            {
+                workspace.agent.set_heat(pct / 100.0);
+            }
+        });
     }
 
     fn performer(&self, ui: &mut Ui) {
@@ -375,28 +531,41 @@ impl Stage<'_> {
             || "No track armed".into(),
             |track| format!("{} armed", track.name),
         );
-        if ui.available_size_before_wrap().x < t::STAGE_CARD_MIN {
-            ui.end_row();
-        }
         ui.allocate_ui_with_layout(
             vec2(ui.available_size_before_wrap().x, t::BUTTON_HEIGHT),
             Layout::right_to_left(Align::Center),
             |ui| {
-                let response = ui.add(egui::Label::new(format!("You · {state}")).truncate());
+                let text =
+                    RichText::new(format!("You · {state}")).variation(b"wght", t::WEIGHT_SEMIBOLD);
+                let response = ui
+                    .add(egui::Label::new(text).truncate())
+                    .on_hover_text(state);
                 probe::identify(&response, "stage.performer");
             },
         );
     }
 
-    fn card(&self, ui: &mut Ui, name: &str, activity: Activity, height: f32, warmth: f32) {
+    fn card(
+        &self,
+        ui: &mut Ui,
+        workspace: &Workspace,
+        name: &str,
+        activity: Activity,
+        height: f32,
+        warmth: f32,
+    ) {
         let busy = activity != Activity::Idle;
         let frame = style::panel()
             .fill(t::RAISED.lerp_to_gamma(t::HEAT, warmth * t::STAGE_CARD_TINT))
             .stroke(Stroke::new(t::HAIRLINE, t::LINE))
-            .inner_margin(t::SPACE_LG as i8);
+            .inner_margin(t::SPACE_MD as i8);
         let card = frame.show(ui, |ui| {
+            let start = ui.cursor().top();
+            let inner = height - frame.total_margin().sum().y;
             ui.set_min_width(ui.available_width());
-            ui.set_min_height(height);
+            ui.set_min_height(inner);
+            let id = format!("stage.agent.{name}");
+            let accent = if busy { t::AGENT } else { t::LINE_STRONG };
             let tracks: Vec<_> = self
                 .project
                 .tracks
@@ -405,95 +574,112 @@ impl Stage<'_> {
                 .map(AsRef::as_ref)
                 .collect();
             ui.horizontal(|ui| {
-                Frame::new()
-                    .fill(t::CONTROL)
-                    .corner_radius(t::RADIUS_PILL)
-                    .inner_margin(t::SPACE_MD as i8)
-                    .show(ui, |ui| {
-                        ui.label(
-                            RichText::new(name.chars().next().unwrap_or_default().to_string())
-                                .strong(),
-                        );
-                    });
-                ui.vertical(|ui| {
-                    ui.label(RichText::new(name).strong().size(t::HEADING));
-                    ui.weak(if name == PRODUCER {
-                        "Leads the band".to_owned()
-                    } else {
-                        tracks
-                            .iter()
-                            .map(|tr| tr.name.as_str())
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    });
-                });
-            });
-            let work = match activity {
-                Activity::Idle => "Idle",
-                Activity::Answering => "Answering",
-                Activity::Planning => "Planning",
-                Activity::Composing => "Writing",
-                Activity::Touching => "Adjusting",
-                Activity::Listening => "Listening",
-            };
-            named(
-                ui,
-                &format!("stage.agent.{name}.activity"),
-                RichText::new(work)
-                    .strong()
-                    .color(if busy { t::AGENT_TEXT } else { t::TEXT }),
-            );
-            let next = self.next_scene();
-            if name == PRODUCER {
-                ui.weak("Section plan");
-                Frame::new()
-                    .fill(t::PANEL)
-                    .corner_radius(t::RADIUS_MEDIUM)
-                    .inner_margin(t::SPACE_MD as i8)
-                    .show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        ui.set_min_height(height * t::STAGE_PREVIEW_SHARE);
-                        ui.label("Up next");
-                        ui.label(
-                            RichText::new(scene_name(next, "No scene planned")).size(t::HEADING),
-                        );
-                        if next.is_some() {
-                            ui.monospace(self.countdown());
-                        }
-                    });
-            } else {
-                self.player_part(ui, name, &tracks, height * t::STAGE_PREVIEW_SHARE);
-                for tr in &tracks {
-                    ui.horizontal_wrapped(|ui| {
-                        badge(ui, &tr.name, t::GROUND, track_color(tr));
-                        if let Some(level) = self
-                            .levels
-                            .iter()
-                            .find(|m| m.point == ListenPoint::Track(tr.id))
-                        {
-                            let peak = level.level[0].max(level.level[1]);
-                            kit::meter(
-                                ui,
-                                &format!("stage.track.{}.level", tr.id.0),
-                                &format!("{} level", tr.name),
-                                Direction::LeftToRight,
-                                peak,
-                            );
-                            ui.monospace(if peak > 0.0 {
-                                format!("{:.1} dB", 20.0 * peak.log10())
-                            } else {
-                                "−∞ dB".into()
-                            });
-                        }
-                    });
-                }
-            }
-            if let Some(label) = last_change(self.view, name) {
-                named(
-                    ui,
-                    &format!("stage.agent.{name}.change"),
-                    RichText::new(format!("Last change · {label}")).color(t::TEXT_MUTED),
+                ui.spacing_mut().item_spacing.x = t::SPACE_SM;
+                let avatar = kit::stage_avatar(ui, &format!("{id}.avatar"), name, accent);
+                let dot = avatar.rect.right_bottom() - egui::Vec2::splat(t::SPACE_SM);
+                ui.painter().circle(
+                    dot,
+                    t::SPACE_XS,
+                    accent,
+                    Stroke::new(t::STROKE_WIDTH, t::PANEL),
                 );
+                let meter_space = (tracks.len() as f32 * (t::METER_THICKNESS + t::SPACE_XS))
+                    .min(ui.available_width() / 2.0);
+                let label = ui.available_width() - meter_space - t::SPACE_SM;
+                ui.allocate_ui_with_layout(
+                    vec2(label, t::STAGE_ACTION),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(name)
+                                    .size(t::HEADING)
+                                    .variation(b"wght", t::WEIGHT_BOLD),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(name);
+                    },
+                );
+                if !tracks.is_empty() {
+                    self.track_levels(ui, &tracks);
+                }
+            });
+            let next = self.next_scene();
+            let parts: Vec<_> = tracks
+                .iter()
+                .filter_map(|&track| self.next_clip(track).map(|clip| (track, clip)))
+                .collect();
+            let delivery = self.delivery(name, !parts.is_empty());
+            let scene = scene_name(next, "the next part");
+            let work = match activity {
+                Activity::Answering => "Answering".to_owned(),
+                Activity::Planning => "Planning the next section".to_owned(),
+                Activity::Composing => format!("Writing {scene}"),
+                Activity::Touching => "Adjusting the sound".to_owned(),
+                Activity::Listening => "Listening".to_owned(),
+                Activity::Idle if name == PRODUCER && next.is_some() => format!("{scene} is next"),
+                Activity::Idle if name == PRODUCER => "Leading the band".to_owned(),
+                Activity::Idle if next.is_some() => match delivery {
+                    "ready" => format!("{scene} is ready"),
+                    "owes a part" => format!("Owes {scene}"),
+                    _ => format!("No part in {scene}"),
+                },
+                Activity::Idle if self.playing => "Playing".to_owned(),
+                Activity::Idle => "Idle".to_owned(),
+            };
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = t::SPACE_SM;
+                let mut ink = t::TEXT;
+                if name != PRODUCER
+                    && let Some(scene) = next
+                {
+                    let state = delivery;
+                    let icon = match state {
+                        "ready" => kit::icon::Icon::Ready,
+                        "owes a part" => kit::icon::Icon::Waiting,
+                        _ => kit::icon::Icon::More,
+                    };
+                    if state != "ready" {
+                        ink = t::TEXT_MUTED;
+                    }
+                    let status = format!("{} · {state}", scene.name);
+                    let badge = ui
+                        .label(icon.text().color(ink))
+                        .accessible_name(&status)
+                        .on_hover_text(status);
+                    probe::identify(&badge, &format!("{id}.delivery"));
+                }
+                let activity = ui
+                    .add(
+                        egui::Label::new(
+                            RichText::new(&work)
+                                .size(t::HEADING)
+                                .color(if busy { t::AGENT_TEXT } else { ink })
+                                .variation(b"wght", t::WEIGHT_SEMIBOLD),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(&work);
+                probe::identify(&activity, &format!("{id}.activity"));
+            });
+
+            let change = band::history::latest(self.view, name).is_some();
+            let footer = if change {
+                t::SPACE_XXXL + t::SPACE_MD
+            } else {
+                0.0
+            };
+            // Both previews have the same inset. Keep the final row available for Undo.
+            let preview = (start + inner - ui.cursor().top() - footer - 2.0 * t::SPACE_SM)
+                .max(t::STAGE_ACTION + t::SPACE_XXL);
+            if name == PRODUCER {
+                self.ribbon(ui, preview);
+            } else {
+                self.player_part(ui, name, &tracks, parts, preview);
+            }
+            if change {
+                band::history::last_change(ui, &workspace.handle, self.view, name, "stage");
             }
         });
         if busy {
@@ -507,51 +693,85 @@ impl Stage<'_> {
         }
     }
 
-    fn player_part(&self, ui: &mut Ui, name: &str, tracks: &[&Track], height: f32) {
-        let next = self.next_scene();
+    fn track_levels(&self, ui: &mut Ui, tracks: &[&Track]) {
+        ui.allocate_ui_with_layout(
+            vec2(ui.available_width(), t::STAGE_ACTION),
+            Layout::right_to_left(Align::Center).with_main_wrap(true),
+            |ui| {
+                ui.spacing_mut().item_spacing = egui::Vec2::splat(t::SPACE_XS);
+                for track in tracks.iter().rev() {
+                    let Some(level) = self
+                        .levels
+                        .iter()
+                        .find(|m| m.point == ListenPoint::Track(track.id))
+                    else {
+                        continue;
+                    };
+                    let peak = level.level[0].max(level.level[1]);
+                    let reading = if peak > 0.0 {
+                        format!("{:.1} dB", 20.0 * peak.log10())
+                    } else {
+                        "−∞ dB".into()
+                    };
+                    kit::meter_with_length(
+                        ui,
+                        &format!("stage.track.{}.level", track.id.0),
+                        &format!("{} level", track.name),
+                        Direction::BottomUp,
+                        peak,
+                        t::SPACE_XXXL,
+                    )
+                    .on_hover_text(format!("{} · {reading}", track.name));
+                }
+            },
+        );
+    }
+
+    fn player_part<'a>(
+        &'a self,
+        ui: &mut Ui,
+        name: &str,
+        tracks: &[&'a Track],
+        mut parts: Vec<(&'a Track, &'a Clip)>,
+        height: f32,
+    ) {
         let owed = self
             .band
             .sections
             .as_ref()
             .is_some_and(|s| s.owed.iter().any(|who| who == name));
-        let prepared =
-            next.is_some_and(|scene| tracks.iter().any(|t| scene.clips.contains_key(&t.id)));
-        if let Some(scene) = next {
-            named(
-                ui,
-                &format!("stage.agent.{name}.delivery"),
-                RichText::new(format!("{} · {}", scene.name, self.delivery(name)))
-                    .color(t::AGENT_TEXT),
-            );
-        }
-        let parts: Vec<_> = tracks
-            .iter()
-            .filter_map(|&track| {
-                let id = if prepared || owed {
-                    *next?.clips.get(&track.id)?
-                } else {
-                    self.view.active_at(track.id, self.tick)?.clip
-                };
+        let prepared = !parts.is_empty();
+        if !prepared && !owed {
+            parts.extend(tracks.iter().filter_map(|&track| {
+                let id = self.view.active_at(track.id, self.tick)?.clip;
                 let clip = track.clips.iter().find(|c| c.id == id)?;
                 Some((track, clip.as_ref()))
-            })
-            .collect();
+            }));
+        }
         Frame::new()
             .fill(t::PANEL)
             .corner_radius(t::RADIUS_MEDIUM)
-            .inner_margin(t::SPACE_MD as i8)
+            .inner_margin(t::SPACE_SM as i8)
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
+                ui.set_min_height(height);
+                ui.spacing_mut().item_spacing = egui::Vec2::splat(t::SPACE_XS);
+                let top = ui.cursor().top();
                 ui.horizontal_wrapped(|ui| {
-                    ui.weak(if prepared {
-                        "Next part"
-                    } else if owed {
-                        "Waiting for part"
-                    } else if self.playing {
-                        "Playing clips"
-                    } else {
-                        "Current clips"
-                    });
+                    ui.spacing_mut().interact_size.y = t::SPACE_LG;
+                    ui.label(
+                        RichText::new(if prepared {
+                            "Next part"
+                        } else if owed {
+                            "Waiting for part"
+                        } else if self.playing {
+                            "Playing clips"
+                        } else {
+                            "Current clips"
+                        })
+                        .small()
+                        .color(t::TEXT_MUTED),
+                    );
                     if let Some(s) = &self.band.sections
                         && (owed || prepared)
                     {
@@ -573,7 +793,29 @@ impl Stage<'_> {
                         );
                     }
                 });
-                notes(ui, &parts, height);
+                let available = (height - (ui.cursor().top() - top)).max(t::SPACE_LG);
+                if owed && parts.is_empty() {
+                    let tracks = tracks
+                        .iter()
+                        .map(|t| t.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" and ");
+                    let message = if tracks.is_empty() {
+                        "Waiting for a track".to_owned()
+                    } else {
+                        format!("{tracks} not yet written")
+                    };
+                    let r = ui.allocate_ui_with_layout(
+                        vec2(ui.available_width(), available),
+                        Layout::centered_and_justified(Direction::TopDown),
+                        |ui| {
+                            ui.weak(message);
+                        },
+                    );
+                    kit::dashed(ui, r.response.rect, t::LINE_STRONG);
+                } else {
+                    notes(ui, &parts, available);
+                }
             });
     }
 }
@@ -604,25 +846,29 @@ fn sounding(view: &View, project: &Project, tick: u64, jam: Option<SceneId>) -> 
     current
 }
 
-fn last_change<'a>(view: &'a View, name: &str) -> Option<&'a str> {
-    view.history[..view.history_cursor]
-        .iter()
-        .rev()
-        .find(|step| matches!(&step.author, Author::Agent(who) if who == name))
-        .map(|step| step.label.as_str())
-}
-
-fn badge(ui: &mut Ui, text: &str, ink: Color32, fill: Color32) {
-    Frame::new()
-        .fill(fill)
-        .corner_radius(t::RADIUS_PILL)
-        .inner_margin(egui::Margin::symmetric(
-            t::SPACE_SM as i8,
-            t::SPACE_XS as i8,
-        ))
-        .show(ui, |ui| {
-            ui.colored_label(ink, text);
-        });
+fn heading(ui: &mut Ui, id: &str, text: &str, color: Color32, display: f32) {
+    let title = |size| {
+        RichText::new(text)
+            .size(size)
+            .color(color)
+            .variation(b"wght", t::WEIGHT_BOLD)
+    };
+    let measured = egui::WidgetText::from(title(display)).into_galley(
+        ui,
+        None,
+        f32::INFINITY,
+        egui::TextStyle::Heading,
+    );
+    let ratio = (ui.available_width() / measured.size().x.max(t::HAIRLINE)).min(1.0);
+    let title = title(
+        (display * ratio)
+            .min(ui.available_width() / 3.0)
+            .max(t::HEADING),
+    );
+    let label = ui
+        .add(egui::Label::new(title).truncate())
+        .on_hover_text(text);
+    probe::identify(&label, id);
 }
 
 fn track_color(track: &Track) -> Color32 {
@@ -643,7 +889,12 @@ fn notes(ui: &mut Ui, parts: &[(&Track, &Clip)], height: f32) {
     }
     let lane = height / parts.len() as f32;
     for &(track, clip) in parts {
-        ui.label(RichText::new(&clip.name).color(track_color(track)).small());
+        let label = ui.add(
+            egui::Label::new(RichText::new(&clip.name).color(track_color(track)).small())
+                .truncate(),
+        );
+        probe::identify(&label, &format!("stage.track.{}.clip", track.id.0));
+        label.on_hover_text(&clip.name);
         let (rect, _) = ui.allocate_exact_size(
             vec2(
                 ui.available_width(),
@@ -653,6 +904,8 @@ fn notes(ui: &mut Ui, parts: &[(&Track, &Clip)], height: f32) {
         );
         let min = clip.notes.iter().map(|n| n.pitch).min().unwrap_or(0);
         let max = clip.notes.iter().map(|n| n.pitch).max().unwrap_or(min);
+        let step = rect.height() / (f32::from(max - min) + 2.0);
+        let half = step.clamp(t::SPACE_XS, t::SPACE_LG) * 0.5;
         for n in clip.notes.iter() {
             let pitch = f32::from(n.pitch - min + 1) / (f32::from(max - min) + 2.0);
             let x = |tick: u32| {
@@ -667,7 +920,7 @@ fn notes(ui: &mut Ui, parts: &[(&Track, &Clip)], height: f32) {
                 .min(rect.right());
             let y = rect.bottom() - pitch * rect.height();
             ui.painter().rect_filled(
-                Rect::from_min_max(pos2(x0, y), pos2(x1, y + t::SPACE_XS)),
+                Rect::from_min_max(pos2(x0, y - half), pos2(x1, y + half)),
                 t::RADIUS_MARKER,
                 track_color(track),
             );
@@ -678,6 +931,7 @@ fn notes(ui: &mut Ui, parts: &[(&Track, &Clip)], height: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent;
 
     #[test]
     fn stopping_and_resuming_keeps_the_clip_preview_and_changes_its_caption() {
@@ -754,6 +1008,8 @@ mod tests {
     }
     #[test]
     fn last_change_follows_the_applied_history_of_the_open_project() {
+        let last_change =
+            |view: &View, name: &str| band::history::latest(view, name).map(|s| s.label.clone());
         use crate::command::{At, Command, Session, Transaction};
         let (handle, _ports, _thread) =
             crate::conductor::spawn(Session::default(), Box::new(|_| true));
@@ -771,9 +1027,15 @@ mod tests {
         };
         set_tempo(110.0, "First change");
         set_tempo(111.0, "Second change");
-        assert_eq!(last_change(&handle.view(), "Keys"), Some("Second change"));
+        assert_eq!(
+            last_change(&handle.view(), "Keys").as_deref(),
+            Some("Second change")
+        );
         handle.undo().recv().unwrap().unwrap();
-        assert_eq!(last_change(&handle.view(), "Keys"), Some("First change"));
+        assert_eq!(
+            last_change(&handle.view(), "Keys").as_deref(),
+            Some("First change")
+        );
         handle
             .open(Session::default(), vec![], Author::User, "Next project")
             .recv()
@@ -795,6 +1057,95 @@ mod tests {
             browser: Default::default(),
             devices: Default::default(),
             band: Default::default(),
+        }
+    }
+
+    #[test]
+    fn stage_previews_a_queued_part_only_for_the_assignment_that_wrote_it() {
+        use crate::{
+            agent::jam::Sections,
+            command::{At, Session, Transaction},
+            ui::next::screen_tests::Screen,
+        };
+        use serde_json::json;
+
+        for rehire in [false, true] {
+            let (handle, _ports, _thread) =
+                crate::conductor::spawn(Session::default(), Box::new(|_| true));
+            let submit = |author, at, cmds| {
+                handle
+                    .submit(Transaction {
+                        author,
+                        at,
+                        label: "Build a fill".into(),
+                        cmds: serde_json::from_value(cmds).unwrap(),
+                    })
+                    .recv()
+                    .unwrap()
+                    .unwrap();
+            };
+            submit(
+                Author::User,
+                At::Now,
+                json!([
+                    {"cmd":"add_track","name":"Snare"},
+                    {"cmd":"set_owner","track":0,"owner":"Drummer"},
+                    {"cmd":"add_scene","name":"Drop"},
+                    {"cmd":"play"}
+                ]),
+            );
+            handle.shared().clock.set(true, 3740.0);
+            let mut cmds = vec![
+                json!({"cmd":"add_clip","track":0,"name":"Queued fill"}),
+                json!({"cmd":"set_scene_clip","track":0,"scene":1,"clip":2}),
+            ];
+            if rehire {
+                cmds.extend([
+                    json!({"cmd":"set_owner","track":0,"owner":null}),
+                    json!({"cmd":"set_owner","track":0,"owner":"Drummer"}),
+                ]);
+            }
+            submit(Author::Agent("Drummer".into()), At::NextBar, json!(cmds));
+            let view = handle.view();
+            assert!(view.project_at(3740.0).tracks[0].clips.is_empty());
+            assert_eq!(view.upcoming.as_ref().unwrap().landing_bar, 3840);
+            let (agent, _sent) = agent::Handle::detached();
+            agent.show(|s| {
+                s.players = vec!["Drummer".into()];
+                s.jam = true;
+                s.sections = Some(Sections {
+                    next: Some(crate::model::SceneId(1)),
+                    switch_bar: 4,
+                    ..Sections::default()
+                });
+            });
+            let workspace = workspace(&handle, agent);
+            let screen = Screen::new(vec2(1150.0, 680.0));
+            let shown = screen.frame(vec![], |ui| show(ui, &workspace, &view));
+            assert_eq!(
+                shown["stage.agent.Drummer.delivery"].label.as_deref(),
+                Some(if rehire {
+                    "Drop · no part"
+                } else {
+                    "Drop · ready"
+                })
+            );
+            assert_eq!(
+                shown
+                    .get("stage.track.0.clip")
+                    .and_then(|n| n.label.as_deref()),
+                (!rehire).then_some("Queued fill")
+            );
+            handle.shared().clock.set(true, 3840.0);
+            let shown = screen.frame(vec![], |ui| show(ui, &workspace, &view));
+            assert_eq!(
+                shown["stage.track.0.clip"].label.as_deref(),
+                Some("Queued fill")
+            );
+            assert_eq!(
+                shown["stage.agent.Drummer.change"].label.as_deref(),
+                Some("Build a fill")
+            );
         }
     }
 

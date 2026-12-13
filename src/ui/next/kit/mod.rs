@@ -18,7 +18,9 @@ use egui::{
 };
 use icon::Icon;
 pub use keycap::{keycap, keycap_width};
-pub use levels::{KnobFace, channel_level, fader, knob, meter, parameter_knob, stereo_levels};
+pub use levels::{
+    KnobFace, channel_level, fader, knob, meter, meter_with_length, parameter_knob, stereo_levels,
+};
 pub use stat::stat;
 
 /// Give the widget a stable egui identity as well as a public accessibility id.
@@ -207,6 +209,25 @@ pub fn icon_action(ui: &mut Ui, id: &str, name: &str, icon: Icon) -> Response {
     .inner
 }
 
+/// Large, labelled actions for a performance at a distance.
+pub fn stage_action(ui: &mut Ui, id: &str, name: &str, icon: Icon, held: Option<bool>) -> Response {
+    let active = held.unwrap_or(false);
+    let (ink, fill) = if active {
+        (tokens::GROUND, tokens::TEXT)
+    } else {
+        (tokens::TEXT, tokens::CONTROL)
+    };
+    let mut button = Button::new(icon.text().size(tokens::HEADING).color(ink))
+        .fill(fill)
+        .min_size(Vec2::splat(tokens::STAGE_ACTION));
+    if let Some(selected) = held {
+        button = button.selected(selected);
+    }
+    let response = press(ui, id, name, button, tokens::RADIUS_PILL);
+    ui.add(egui::Label::new(egui::RichText::new(name).small()).truncate());
+    response.on_hover_text(name)
+}
+
 pub fn pill(ui: &mut Ui, id: &str, name: &str, selected: bool) -> Response {
     selection(ui, id, name, egui::RichText::new(name), selected)
 }
@@ -310,8 +331,23 @@ pub fn track_chip(ui: &mut Ui, id: &str, name: &str, color: Color32, selected: b
 
 /// A player's initial, painted as a circle with the full name available to readers.
 pub fn avatar(ui: &mut Ui, id: &str, name: &str, color: Color32) -> Response {
+    sized_avatar(ui, id, name, color, tokens::BUTTON_HEIGHT, tokens::BODY)
+}
+
+pub(super) fn stage_avatar(ui: &mut Ui, id: &str, name: &str, color: Color32) -> Response {
+    sized_avatar(ui, id, name, color, tokens::STAGE_ACTION, tokens::HEADING)
+}
+
+fn sized_avatar(
+    ui: &mut Ui,
+    id: &str,
+    name: &str,
+    color: Color32,
+    diameter: f32,
+    font_size: f32,
+) -> Response {
     named(ui, id, name, |ui| {
-        let (rect, r) = ui.allocate_exact_size(Vec2::splat(tokens::BUTTON_HEIGHT), Sense::hover());
+        let (rect, r) = ui.allocate_exact_size(Vec2::splat(diameter), Sense::hover());
         let radius = rect.width() * 0.5;
         ui.painter().circle(
             rect.center(),
@@ -324,7 +360,7 @@ pub fn avatar(ui: &mut Ui, id: &str, name: &str, color: Color32) -> Response {
                 rect.center(),
                 egui::Align2::CENTER_CENTER,
                 initial.to_uppercase().collect::<String>(),
-                egui::FontId::proportional(tokens::BODY),
+                egui::FontId::proportional(font_size),
                 tokens::TEXT,
             );
         }

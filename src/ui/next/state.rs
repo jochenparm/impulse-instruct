@@ -38,11 +38,21 @@ pub enum DragPayload {
     Plugin(String),
 }
 
+/// Temporary rail choices on Stage don't change the editing layout.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct StagePanels {
+    pub browser: bool,
+    pub band: bool,
+    pub focus: bool,
+}
+
 /// Dimensions are in egui points. A hidden panel keeps its expanded size.
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct WindowState {
     pub view: View,
+    #[serde(skip)]
+    pub(super) stage: StagePanels,
     pub browser: bool,
     pub detail: bool,
     pub mixer: bool,
@@ -59,6 +69,7 @@ impl Default for WindowState {
     fn default() -> Self {
         Self {
             view: View::Scenes,
+            stage: StagePanels::default(),
             browser: false,
             detail: false,
             mixer: false,
@@ -160,6 +171,7 @@ mod tests {
     fn distinct_panel_sizes_and_zoom_survive_a_round_trip() {
         let expected = WindowState {
             view: View::Timeline,
+            stage: StagePanels::default(),
             browser: false,
             detail: true,
             band: false,
@@ -180,7 +192,13 @@ mod tests {
                 .as_nanos()
         ));
         assert_eq!(WindowState::load(&directory), WindowState::default());
-        expected.save(&directory).unwrap();
+        let mut live = expected;
+        live.stage = StagePanels {
+            browser: true,
+            band: true,
+            focus: true,
+        };
+        live.save(&directory).unwrap();
         assert_eq!(WindowState::load(&directory), expected);
         fs::write(directory.join("window.json"), "{").unwrap();
         assert_eq!(WindowState::load(&directory), WindowState::default());

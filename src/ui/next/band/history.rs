@@ -9,44 +9,74 @@ use crate::{
     },
 };
 
+pub(in crate::ui::next) fn latest<'a>(
+    view: &'a conductor::View,
+    who: &str,
+) -> Option<&'a crate::history::Step> {
+    view.history[..view.history_cursor]
+        .iter()
+        .rev()
+        .find(|step| matches!(&step.author, Author::Agent(name) if name == who))
+}
+
 pub(super) fn show(
     ui: &mut egui::Ui,
     handle: &conductor::Handle,
     view: &conductor::View,
     who: &str,
 ) {
-    let applied = &view.history[..view.history_cursor];
-    let Some(step) = applied
-        .iter()
-        .rev()
-        .find(|step| matches!(&step.author, Author::Agent(name) if name == who))
-    else {
+    last_change(ui, handle, view, who, "band");
+}
+
+/// A single Undo can affect only the latest applied step. Never rewind
+/// intervening work to reach an older change on another member's card.
+pub(in crate::ui::next) fn last_change(
+    ui: &mut egui::Ui,
+    handle: &conductor::Handle,
+    view: &conductor::View,
+    who: &str,
+    surface: &str,
+) {
+    let Some(step) = latest(view, who) else {
         return;
     };
-    let id = format!("band.agent.{who}");
+    let id = format!("{surface}.agent.{who}");
     let label = step
         .label
         .strip_prefix(who)
         .and_then(|s| s.strip_prefix(": "))
         .unwrap_or(&step.label);
-    ui.label(
-        egui::RichText::new("Last change")
-            .small()
-            .color(tokens::TEXT_MUTED),
+    let current = view.history[..view.history_cursor]
+        .last()
+        .is_some_and(|last| last.id == step.id);
+    egui::containers::Sides::new().shrink_left().show(
+        ui,
+        |ui| {
+            ui.vertical(|ui| {
+                ui.label(
+                    egui::RichText::new("Last change")
+                        .small()
+                        .color(tokens::TEXT_MUTED),
+                );
+                let change = ui
+                    .add(egui::Label::new(label).truncate())
+                    .on_hover_text(label);
+                probe::identify(&change, &format!("{id}.change"));
+            });
+        },
+        |ui| {
+            let undo = ui
+                .add_enabled_ui(current, |ui| {
+                    kit::icon_action(ui, &format!("{id}.undo"), "Undo", kit::icon::Icon::Undo)
+                        .on_hover_text(format!("Undo {label}"))
+                })
+                .inner
+                .on_disabled_hover_text("A newer change comes first in history");
+            if kit::clicked_on(&undo, (view.epoch(), step.id)) {
+                drop(handle.undo_when_at(Some(view.session.project.rev)));
+            }
+        },
     );
-    ui.horizontal_wrapped(|ui| {
-        probe::identify(&ui.label(label), &format!("{id}.change"));
-        let current = applied.last().is_some_and(|last| last.id == step.id);
-        super::wrap_action(ui, "Undo");
-        let undo = ui
-            .add_enabled_ui(current, |ui| kit::button(ui, &format!("{id}.undo"), "Undo"))
-            .inner;
-        let undo = undo.on_disabled_hover_text("A newer change comes first in history");
-        // Only the step shown when pressed, and only while it is the newest.
-        if kit::clicked_on(&undo, (view.epoch(), step.id)) {
-            drop(handle.undo_when_at(Some(view.session.project.rev)));
-        }
-    });
 }
 
 #[cfg(test)]
