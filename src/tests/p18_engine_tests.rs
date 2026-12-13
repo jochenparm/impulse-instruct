@@ -11,6 +11,9 @@ use crate::engine::bounce::{
 };
 use crate::engine::supervisor::{ListenPoint, SlotKey};
 
+#[path = "audio_playback_tests.rs"]
+mod audio;
+
 /// `tracks` tracks of the test instrument, each playing `notes` from a
 /// launched clip, with the test delay on track `delayed`.
 fn song(tracks: u32, notes: Vec<NoteSpec>, delayed: Option<u32>) -> Session {

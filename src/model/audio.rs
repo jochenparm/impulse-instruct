@@ -133,3 +133,26 @@ impl AudioClip {
         Ok(())
     }
 }
+
+impl Fade {
+    fn level(self, ticks: f64) -> f32 {
+        if ticks >= f64::from(self.ticks) {
+            return 1.;
+        }
+        let x = (ticks / f64::from(self.ticks)) as f32;
+        x + self.curve * x * (1. - x)
+    }
+}
+
+impl AudioClip {
+    /// Gain along the playback direction, in ticks of the trimmed clip.
+    pub fn level(&self, len: u32, at: f64) -> f32 {
+        let at = at.clamp(0., f64::from(len));
+        self.gain * self.fade_in.level(at) * self.fade_out.level(f64::from(len) - at)
+    }
+
+    /// The exact region of the rate-converted buffer owned by this trim.
+    pub fn region(&self, rate: u32) -> std::ops::Range<usize> {
+        self.media.at_rate(self.start, rate)..self.media.at_rate(self.end, rate)
+    }
+}

@@ -395,6 +395,16 @@ fn a_looped_song_starts_each_pass_at_its_own_tempo() {
     );
     s = edit(s, json!({"cmd":"play"}));
     // A pass is 200 samples at 120 BPM and 400 ticks at 60: 1000 samples.
+    let snap = compile_playback(&s.project, &s.perf, None);
+    let passes = 10000.;
+    assert_eq!(
+        samples_between(&snap, 150., 600. * passes + 250., 1920.),
+        1000. * passes + 150.
+    );
+    assert_eq!(
+        samples_between(&snap, 750., 600. * passes + 250., 1920.),
+        1000. * (passes - 1.) + 150.
+    );
     let on = |pitch| EventKind::NoteOn { pitch, vel: 100 };
     for block in [64, 333, 1024] {
         let starts: Vec<u32> = rendered(&s, block, 2200)

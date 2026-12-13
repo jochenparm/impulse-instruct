@@ -9,6 +9,7 @@
 //! from the pass it is on, and note-offs come from a table of sounding notes,
 //! so no edit can leave a note hanging.
 
+pub(crate) mod audio;
 mod midi;
 mod modulation;
 mod ordering;
@@ -46,6 +47,7 @@ pub struct TrackPlay {
     pub launch: u64,
     /// Length of a linear placement. A live or scene clip keeps playing until replaced.
     pub duration: Option<u32>,
+    pub audio: Option<Arc<crate::model::AudioClip>>,
     /// Ticks of the clip played before `launch`: a placement's offset.
     pub offset: u32,
     pub notes: Arc<Vec<Note>>,
@@ -127,6 +129,7 @@ pub fn compile_playback(
             len: clip.len.max(1),
             launch,
             duration: None,
+            audio: clip.audio.clone(),
             offset: 0,
             notes: notes.clone(),
             automation: Arc::new(clip.automation.clone()),
@@ -1037,15 +1040,17 @@ fn note_on(
     }
 }
 
-/// Emit controller samples and note attacks for each pass inside the span.
+/// Render a placement or launch, including its device automation.
 fn play_clip(
+    snap: &PlaybackSnapshot,
     track: &TrackPlay,
     launch_tick: u64,
-    swing: f32,
     span: &Span,
     state: &mut RenderState,
     out: &mut Events,
+    audio: &mut dyn FnMut(audio::Piece<'_>),
 ) {
+    automate(track, launch_tick, span, out);
     let (len, launch) = (f64::from(track.len), launch_tick as f64);
     // Where the clip's first pass began; nothing sounds before the launch.
     let origin = launch - f64::from(track.offset);
@@ -1060,6 +1065,16 @@ fn play_clip(
                 note_off(state, i, span.frame_of(launch), out);
             }
         }
+    }
+    if let Some(clip) = track.audio.as_deref() {
+        audio(audio::Piece {
+            snap,
+            track,
+            clip,
+            launch: launch_tick,
+            span,
+        });
+        return;
     }
     let first = ((from - origin) / len).floor() as u64;
     let last = ((span.to - origin) / len).ceil() as u64;
@@ -1086,7 +1101,7 @@ fn play_clip(
             {
                 continue;
             }
-            let start = swing_tick(f64::from(note.start), swing);
+            let start = swing_tick(f64::from(note.start), snap.tempo.swing);
             let slot = f64::from(note.len) / f64::from(note.ratchet.max(1));
             // A ratchet's repeats each sound for half their slot.
             let sound = if note.ratchet > 1 { slot * 0.5 } else { slot };
@@ -1238,8 +1253,8 @@ fn render_span(
     state: &mut RenderState,
     out: &mut Events,
     first: &mut usize,
+    audio: &mut dyn FnMut(audio::Piece<'_>),
 ) -> Option<(u32, u64)> {
-    let swing = snap.tempo.swing;
     if span.from >= span.to {
         return None;
     }
@@ -1260,8 +1275,7 @@ fn render_span(
             .pedals
             .changed(snap, span.from as u64, span.frame, out);
         for track in &snap.tracks {
-            automate(track, track.launch, span, out);
-            play_clip(track, track.launch, swing, span, state, out);
+            play_clip(snap, track, track.launch, span, state, out, audio);
         }
         state.chase_midi = false;
         end_notes(span, state, out);
@@ -1303,15 +1317,13 @@ fn render_span(
         timeline_parameters(song, &piece, out);
         for t in &snap.tracks {
             if song.playing(t.track, tick).is_none() {
-                automate(t, t.launch, &piece, out);
-                play_clip(t, t.launch, swing, &piece, state, out);
+                play_clip(snap, t, t.launch, &piece, state, out, audio);
             }
         }
         state.chase_midi |= wrapped;
         for &track in song.lanes.keys() {
             if let Some((t, launch)) = song.playing(track, tick) {
-                automate(t, launch, &piece, out);
-                play_clip(t, launch, swing, &piece, state, out);
+                play_clip(snap, t, launch, &piece, state, out, audio);
             }
         }
         state.chase_midi = false;
@@ -1356,6 +1368,27 @@ pub fn render_with_live(
     sample_rate: f64,
     out: &mut Events,
     live: impl Iterator<Item = (u64, OutEvent)>,
+) -> Option<u32> {
+    render_into(
+        (cur, next),
+        state,
+        frames,
+        sample_rate,
+        out,
+        live,
+        &mut |_| {},
+    )
+}
+
+/// The engine also consumes audio from the same spans as its MIDI events.
+pub(crate) fn render_into(
+    (cur, next): (&PlaybackSnapshot, Option<&PlaybackSnapshot>),
+    state: &mut RenderState,
+    frames: u32,
+    sample_rate: f64,
+    out: &mut Events,
+    live: impl Iterator<Item = (u64, OutEvent)>,
+    audio: &mut dyn FnMut(audio::Piece<'_>),
 ) -> Option<u32> {
     out.clear();
     state.turns.clear();
@@ -1460,7 +1493,7 @@ pub fn render_with_live(
             end: to_frame.max(frame + 1).min(frames),
             pace,
         };
-        let stop = render_span(snap, &span, state, out, &mut first)
+        let stop = render_span(snap, &span, state, out, &mut first, audio)
             .map(|(frame, tick)| (frame, tick as f64))
             .or(ending.then_some((to_frame, to)));
         if let Some((stop_frame, tick)) = stop {

@@ -237,7 +237,7 @@ impl Bounce<'_> {
 
     /// Start every plugin and take the plan they make, without running a
     /// block.
-    fn start(&mut self, wanted: usize) -> Result<(), String> {
+    fn start(&mut self, wanted: usize, audio: usize) -> Result<(), String> {
         let until = Instant::now() + START_TIMEOUT;
         loop {
             if let Some(why) = broken(self.supervisor) {
@@ -249,7 +249,10 @@ impl Bounce<'_> {
             // running in it.
             let all = running.count() == wanted;
             self.engine.take_messages();
-            if all && stems_planned(&self.engine.plan, &self.rings) {
+            if all
+                && self.engine.plan.audio.len() == audio
+                && stems_planned(&self.engine.plan, &self.rings)
+            {
                 return Ok(());
             }
             if Instant::now() > until {
@@ -270,7 +273,7 @@ pub fn render(
     check(job)?;
     let session = prepare(job.session.clone());
     let wanted = supervisor::wanted(&session.project, &Default::default()).len();
-    if wanted == 0 {
+    if wanted == 0 && !session.project.has_audio() {
         return Err("nothing to bounce: no track plays a plugin".into());
     }
     let tempo = session.project.tempo.bpm;
@@ -329,7 +332,15 @@ fn play(
         out: vec![0.0; BLOCK * 2],
         master: Vec::new(),
     };
-    bounce.start(wanted)?;
+    bounce.start(
+        wanted,
+        job.session
+            .project
+            .tracks
+            .iter()
+            .filter(|t| t.is_audio())
+            .count(),
+    )?;
     for (slot, id) in &job.presets {
         bounce.load_preset(*slot, id)?;
     }

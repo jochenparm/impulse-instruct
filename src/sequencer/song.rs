@@ -16,7 +16,7 @@ pub struct SongPlay {
     pub length: u64,
     pub looped: bool,
     pub timeline: bool,
-    loop_from: u64,
+    pub(super) loop_from: u64,
     /// The loop's passes in the song's bars, worked out once here.
     cycle: Option<Cycle>,
     boundaries: Vec<u64>,
@@ -110,6 +110,7 @@ impl SongPlay {
                             track,
                             clip,
                             len: c.len.max(1),
+                            audio: c.audio.clone(),
                             notes: c.notes.clone(),
                             launch: length,
                             duration: None,
@@ -170,6 +171,7 @@ impl SongPlay {
                         launch: u64::from(p.start),
                         duration: Some(p.len),
                         offset: p.offset,
+                        audio: clip.audio.clone(),
                         notes: clip.notes.clone(),
                         automation: Arc::new(
                             clip.automation
