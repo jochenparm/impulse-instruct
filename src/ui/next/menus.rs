@@ -136,6 +136,7 @@ impl Shell {
         projects: Option<&projects::Handle>,
     ) -> bool {
         match action {
+            Action::Automation => self.window.view == View::Timeline,
             Action::Notes(_) => self.note_target_visible(),
             Action::SelectNotes => {
                 self.window.detail
@@ -275,6 +276,10 @@ impl Shell {
                     handle.user("Play", Command::Play);
                 }
             }
+            Action::Automation => self
+                .workspace
+                .timeline
+                .toggle_automation(view.project_at(handle.clock().1)),
             Action::SwitchView => {
                 self.window.view = if self.window.view == View::Scenes {
                     View::Timeline

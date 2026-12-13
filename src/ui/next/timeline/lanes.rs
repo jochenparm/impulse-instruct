@@ -430,7 +430,9 @@ pub(super) fn track_header(
     groups: &mut super::super::groups::Groups,
     order: &super::super::groups::Rows<'_>,
 ) {
-    let rect = button.rect;
+    let rect = button
+        .rect
+        .with_max_x(button.rect.right() + BUTTON_HEIGHT + SPACE_SM);
     let card = rect
         .with_max_y(rect.bottom() + BUTTON_HEIGHT + SPACE_XS)
         .shrink2(vec2(SPACE_XS, HAIRLINE));
@@ -475,7 +477,7 @@ pub(super) fn track_header(
     paint.rect_filled(swatch, RADIUS_MARKER, TRACKS[usize::from(track.color)].1);
     let name = Rect::from_min_max(
         pos2(swatch.right() + SPACE_XS, top),
-        pos2(card.right() - SPACE_XS, rect.center().y + SPACE_XS),
+        pos2(button.rect.right(), rect.center().y + SPACE_XS),
     );
     label(&paint, name, &track.name, TEXT);
     let clips = track.clips.len();
@@ -514,6 +516,16 @@ pub(super) fn track_header(
             TEXT_MUTED,
         );
     let base = format!("timeline.track.{}", track.id.0);
+    let toggle = Rect::from_min_size(
+        pos2(
+            card.right() - BUTTON_HEIGHT - SPACE_XS,
+            rect.center().y - BUTTON_HEIGHT / 2.,
+        ),
+        egui::Vec2::splat(BUTTON_HEIGHT),
+    );
+    timeline
+        .automation
+        .track_button(ui, toggle, track, frame.view.epoch());
     let buttons = card
         .with_min_y(rect.bottom())
         .shrink2(egui::Vec2::X * SPACE_XS);
@@ -639,6 +651,18 @@ fn clip_block(
     } else {
         name_rect.center().y
     };
+    if let Some(env) = clip.automation.first() {
+        let badge = name_rect.with_min_x(name_rect.right() - SPACE_XL);
+        name_rect.max.x = badge.left();
+        paint.text(
+            badge.center(),
+            Align2::CENTER_CENTER,
+            "Env",
+            FontId::proportional(CAPTION),
+            color,
+        );
+        super::automation::envelope(&paint, axis, r, placement, clip.len, env);
+    }
     label(&paint, name_rect, &clip.name, TEXT);
     if clip.comp.is_some() {
         let body = r.with_min_y(name_rect.bottom());
