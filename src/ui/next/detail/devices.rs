@@ -34,6 +34,7 @@ pub(in crate::ui::next) struct Devices {
     actions: Actions,
     settings: Option<track::Settings>,
     profiles: ProfileCache,
+    drop_target: DropTarget,
 }
 
 #[derive(Default)]
@@ -71,7 +72,7 @@ struct Chain<'a> {
 }
 
 impl Chain<'_> {
-    /// Adding at a gap depends on both its neighbours and the track that owns it.
+    /// Adding or moving at a gap depends on the order of the chain and its owner.
     fn install(&self, gesture: Option<Gesture>) {
         let Some(gesture) = gesture else { return };
         let shown = self.track.clone();
@@ -110,6 +111,40 @@ fn same_chain(a: &Track, b: &Track) -> bool {
             .iter()
             .map(|d| d.instance())
             .eq(b.inserts.iter().map(|d| d.instance()))
+}
+
+/// egui hands over a payload on release. Keep the chain painted before
+/// the press, even if a replacement would draw at exactly the same position.
+#[derive(Default)]
+struct DropTarget {
+    frame: u64,
+    displayed: Option<(u64, Arc<Track>)>,
+}
+
+impl DropTarget {
+    fn accepts(&mut self, ui: &Ui, chain: &Chain<'_>) -> bool {
+        let frame = ui.ctx().cumulative_frame_nr();
+        let (held, cancelled) = ui.input(|i| {
+            (
+                i.pointer.any_down(),
+                !i.focused || i.key_pressed(egui::Key::Escape),
+            )
+        });
+        let epoch = chain.view.epoch();
+        let matches = !cancelled
+            && frame <= self.frame + 1
+            && self.displayed.as_ref().is_some_and(|(project, track)| {
+                *project == epoch
+                    && (Arc::ptr_eq(track, chain.track) || same_chain(track, chain.track))
+            });
+        self.frame = frame;
+        if cancelled || (held && !matches) {
+            self.displayed = None;
+        } else if !held {
+            self.displayed = Some((epoch, chain.track.clone()));
+        }
+        matches
+    }
 }
 
 fn controls(handle: &Handle, d: &Device) -> Option<Arc<Parameters>> {
@@ -170,6 +205,7 @@ impl Devices {
             slots: &slots,
             color: tokens::TRACKS[usize::from(track.color) % tokens::TRACKS.len()].1,
         };
+        let can_drop = self.drop_target.accepts(ui, &chain);
         let devices = devices::chain(project, strip, &engine.registry);
         ui.horizontal_wrapped(|ui| {
             let first_row = ui.cursor().top();
@@ -244,13 +280,17 @@ impl Devices {
                         let at = ui
                             .input(|input| input.pointer.hover_pos())
                             .map_or(i, |p| devices::drop_gap(i, p.x, response.rect.center().x));
-                        accept_drop(&response, &chain, at);
+                        if can_drop {
+                            accept_drop(&response, &chain, at);
+                        }
                     }
                     if !devices.is_empty() {
                         card::arrow(ui, height);
                     }
                     let end = card::add_tile(ui, &chain, height);
-                    accept_drop(&end, &chain, devices.len());
+                    if can_drop {
+                        accept_drop(&end, &chain, devices.len());
+                    }
                 });
                 self.loose_modulators(ui, &chain, &devices);
             });
@@ -385,10 +425,13 @@ fn accept_drop(response: &Response, chain: &Chain<'_>, at: usize) {
     if egui::DragAndDrop::has_payload_of_type::<InsertId>(&response.ctx)
         && let Some(insert) = response.dnd_release_payload::<InsertId>()
     {
-        submit(
-            chain.handle,
-            devices::move_insert(project, &chain.engine.registry, strip, *insert, at),
-        );
+        chain.install(devices::move_insert(
+            project,
+            &chain.engine.registry,
+            strip,
+            *insert,
+            at,
+        ));
     } else if egui::DragAndDrop::has_payload_of_type::<DragPayload>(&response.ctx)
         && let Some(payload) = response.dnd_release_payload::<DragPayload>()
         && let DragPayload::Plugin(key) = &*payload
