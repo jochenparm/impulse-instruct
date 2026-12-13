@@ -3509,6 +3509,13 @@ impl Conductor {
             CursorStatus::Ready
         };
         let perf = &mut self.session.perf;
+        perf.record = perf.record.filter(|id| {
+            self.session.project.track(*id).is_some_and(|before| {
+                project
+                    .track(*id)
+                    .is_some_and(|after| Arc::ptr_eq(&before.allocation, &after.allocation))
+            })
+        });
         perf.active.retain(|track, active| {
             project
                 .clip(active.clip)

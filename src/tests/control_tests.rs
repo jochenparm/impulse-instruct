@@ -112,6 +112,7 @@ async fn mcp_lists_typed_tools_and_the_conductor_attributes_their_transactions()
     .await
     .2;
     let tools = list["result"]["tools"].as_array().unwrap();
+    assert!(!tools.iter().any(|t| t["name"] == "record"));
     let set = tools.iter().find(|t| t["name"] == "set_tempo").unwrap();
     assert_eq!(set["inputSchema"]["properties"]["bpm"]["type"], "number");
     let call = |id, name, args| json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":args}});
@@ -121,6 +122,11 @@ async fn mcp_lists_typed_tools_and_the_conductor_attributes_their_transactions()
     assert_eq!(denied["result"]["isError"], true);
     let saved=post(&app,"/mcp",call(4,"apply_transaction",json!({"label":"Verse","cmds":[{"cmd":"add_track","name":"Bass"},{"cmd":"set_tempo","bpm":126}]})),&h).await.2;
     assert_eq!(saved["result"]["structuredContent"]["rev"], 1);
+    let arm = json!({"label":"Arm","cmds":[{"cmd":"record","track":0}]});
+    let refused = post(&app, "/mcp", call(7, "apply_transaction", arm), &h)
+        .await
+        .2;
+    assert_eq!(refused["result"]["isError"], true, "{refused}");
     let stale = json!({"label":"Old","epoch":1,"cmds":[{"cmd":"set_tempo","bpm":90}]});
     let stale = post(&app, "/mcp", call(6, "apply_transaction", stale), &h)
         .await

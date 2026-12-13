@@ -693,6 +693,7 @@ impl Command {
                 | Command::BackToTimeline { .. }
                 | Command::Play
                 | Command::Stop
+                | Command::Record { .. }
         )
     }
 }
@@ -983,6 +984,8 @@ pub fn apply(
         mut project,
         mut perf,
     } = session;
+    let automated = matches!(author, Author::Agent(_) | Author::Mcp);
+    let was_playing = perf.playing;
     let mut created = None;
     match cmd {
         Command::AddTrack { name, role } | Command::InsertTrack { name, role, .. } => {
@@ -1006,6 +1009,12 @@ pub fn apply(
         }
         Command::RemoveTrack { track } => {
             let t = writable_track(&project, author, *track)?;
+            if perf.record == Some(*track) {
+                if automated {
+                    return invalid("only the user may remove an armed track");
+                }
+                perf.record = None;
+            }
             for clip in &t.clips {
                 writable(&project, author, t, Some(clip.id))?;
             }
@@ -1671,6 +1680,9 @@ pub fn apply(
         }
         Command::Stop => perf.playing = false,
         Command::Record { track } => {
+            if automated {
+                return invalid("only the user may arm or disarm a track");
+            }
             if let Some(track) = track {
                 writable_track(&project, author, *track)?;
             }
@@ -1710,6 +1722,10 @@ pub fn apply(
         | Command::StampChord { .. } => {
             (project, created) = editing::apply(project, cmd, author)?;
         }
+    }
+    // Launching a scene or a song can start a take just as Play can.
+    if automated && perf.record.is_some() && was_playing != perf.playing {
+        return invalid("only the user may start or stop recording");
     }
     Ok((Session { project, perf }, created))
 }

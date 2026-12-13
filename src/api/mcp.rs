@@ -31,8 +31,9 @@ fn named(what: &str) -> Value {
 }
 
 static TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
-    let mut tools: Vec<_> = COMMAND_TOOLS
-        .iter()
+    let commands = COMMAND_TOOLS.iter().filter(|(name, _)| *name != "record");
+    let mut tools: Vec<_> = commands
+        .clone()
         .map(|(name, cmd)| {
             Tool::new(
                 name.clone(),
@@ -107,7 +108,7 @@ static TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
             "apply_transaction",
             "Apply several named commands as one undo step. Each item takes its named tool's arguments and a cmd field. While playing the default is the next bar. Give the epoch get_project returned to have it refused once another project is open.",
             json!({"type":"object","properties":{"label":{"type":"string"},"at":{"enum":["now","next_bar"]},"epoch":{"type":"integer","minimum":0},"cmds":{"type":"array","minItems":1,
-                "items":{"type":"object","properties":{"cmd":{"enum":COMMAND_TOOLS.keys().collect::<Vec<_>>()}},"required":["cmd"]}}},
+                "items":{"type":"object","properties":{"cmd":{"enum":commands.map(|(name, _)| name).collect::<Vec<_>>()}},"required":["cmd"]}}},
                 "required":["label","cmds"],"additionalProperties":false}),
         ),
     ];

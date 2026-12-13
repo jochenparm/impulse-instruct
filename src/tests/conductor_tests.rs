@@ -361,6 +361,33 @@ fn a_refused_transaction_changes_nothing_and_says_why() {
 }
 
 #[test]
+fn arming_does_not_consume_undo_or_follow_a_reused_track_number() {
+    let (handle, _ports) = started();
+    let submit = |cmd| {
+        handle
+            .submit(tx(Author::User, At::Now, vec![cmd]))
+            .recv_timeout(WAIT)
+            .unwrap()
+            .unwrap()
+    };
+    let track = TrackId(0);
+    submit(Command::Record { track: Some(track) });
+    assert_eq!(handle.view().session.perf.record, Some(track));
+    assert_eq!(handle.view().history.len(), 1);
+    submit(Command::SetTempo { bpm: 96.0 });
+    assert!(handle.undo().recv_timeout(WAIT).unwrap().is_some());
+    assert_eq!(handle.view().session.perf.record, Some(track));
+    assert!(handle.undo().recv_timeout(WAIT).unwrap().is_some());
+    assert_eq!(handle.view().session.perf.record, None);
+    submit(Command::AddTrack {
+        name: "Replacement".into(),
+        role: None,
+    });
+    assert_eq!(handle.view().session.project.tracks[0].id, track);
+    assert_eq!(handle.view().session.perf.record, None);
+}
+
+#[test]
 fn undo_and_redo_move_to_new_revisions() {
     let (handle, _ports) = started();
     handle

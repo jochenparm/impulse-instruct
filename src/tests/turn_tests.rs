@@ -282,6 +282,7 @@ fn the_tool_list_is_every_command_but_the_users_own_plus_the_read_tools() {
         "remove_route",
         "bind",
         "unbind",
+        "record",
     ];
     for user_only in user_only {
         assert!(!names.contains(&user_only), "{user_only} offered");
@@ -304,13 +305,15 @@ fn the_tool_list_is_every_command_but_the_users_own_plus_the_read_tools() {
 }
 
 #[test]
-fn an_agent_cannot_lock_even_by_naming_the_command() {
+fn an_agent_cannot_lock_or_arm_even_by_naming_the_command() {
     let mut stage = Stage::new(one_track(), producer());
     let (ok, content) = run(
         &mut stage,
         "lock",
         json!({ "target": { "kind": "track", "id": 0 } }),
     );
+    assert!(!ok && content.contains("only the user"), "{content}");
+    let (ok, content) = run(&mut stage, "record", json!({ "track": 0 }));
     assert!(!ok && content.contains("only the user"), "{content}");
     assert!(stage.cmds.is_empty());
 }
