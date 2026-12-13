@@ -17,6 +17,9 @@ use crate::model::{Meter, Project, SceneId, Track, TrackId};
 use super::PRODUCER;
 use super::schedule::{JamState, Next};
 
+/// [`Jam::due`] while the section is held: no line is due.
+pub(super) const HELD: u32 = u32::MAX;
+
 /// What a section is assumed to cost before one has been paid for, in
 /// dollars: the jam stops while this much is still left of the budget.
 pub const SECTION_RESERVE_USD: f64 = 0.02;
@@ -103,7 +106,7 @@ impl Jam {
     pub(super) fn update_due(&self) {
         self.due.store(
             if self.state.held {
-                u32::MAX
+                HELD
             } else {
                 self.state.switch_bar()
             },
