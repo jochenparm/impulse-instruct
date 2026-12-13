@@ -206,10 +206,12 @@ impl BriefDraft {
                 };
                 probe::identify(&ui.label(message), "band.producer.brief.conflict");
                 ui.horizontal_wrapped(|ui| {
-                    if kit::button(ui, "band.producer.brief.reload", "Use saved brief").clicked() {
+                    let reload = kit::button(ui, "band.producer.brief.reload", "Use saved brief");
+                    if kit::clicked_on(&reload, (epoch, saved.to_owned())) {
                         *self = Self::new(saved);
                     }
-                    if kit::button(ui, "band.producer.brief.keep", "Keep my draft").clicked() {
+                    let keep = kit::button(ui, "band.producer.brief.keep", "Keep my draft");
+                    if kit::clicked_on(&keep, (epoch, saved.to_owned())) {
                         self.keep(saved);
                     }
                 });
@@ -238,6 +240,62 @@ impl BriefDraft {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn a_conflict_choice_only_acknowledges_the_version_shown_on_press() {
+        use crate::ui::next::screen_tests::{Screen, press, release};
+        let (handle, _ports, _worker) = conductor::spawn(Default::default(), Box::new(|_| true));
+        let write = |saved: &str| {
+            handle
+                .submit(Transaction {
+                    author: Author::Api,
+                    label: "External edit".into(),
+                    at: At::Now,
+                    cmds: vec![Command::SetBrief { text: saved.into() }],
+                })
+                .recv()
+                .unwrap()
+                .unwrap();
+        };
+        for choice in ["band.producer.brief.keep", "band.producer.brief.reload"] {
+            let screen = Screen::new(egui::vec2(440.0, 330.0));
+            let mut draft = BriefDraft::new("Version A");
+            draft.text = "My draft".into();
+            let draw = |draft: &mut BriefDraft, events| {
+                let view = handle.view();
+                let saved = &view.session.project.brief;
+                screen.frame(events, |ui| {
+                    draft.refresh(saved);
+                    draft.editor(ui, saved, &handle, view.epoch());
+                })
+            };
+            write("Version B");
+            let at = draw(&mut draft, vec![])[choice].rect.center();
+            draw(&mut draft, press(at));
+            write("Version C");
+            draw(&mut draft, release(at));
+            let frame = draw(&mut draft, vec![]);
+            assert!(frame.contains_key("band.producer.brief.conflict"));
+            assert_eq!(draft.text, "My draft");
+            let apply = frame["band.producer.brief.save"].rect.center();
+            draw(&mut draft, press(apply));
+            draw(&mut draft, release(apply));
+            assert!(draft.pending.is_none());
+            assert_eq!(handle.view().session.project.brief, "Version C");
+            // A new click on the visible version still resolves the conflict.
+            draw(&mut draft, press(at));
+            draw(&mut draft, release(at));
+            assert_eq!(draft.original, "Version C");
+            assert_eq!(
+                draft.text,
+                if choice.ends_with("keep") {
+                    "My draft"
+                } else {
+                    "Version C"
+                }
+            );
+        }
+    }
 
     #[test]
     fn brief_follows_external_edits_until_touched_and_keeps_rejected_text() {
