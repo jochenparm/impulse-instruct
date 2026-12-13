@@ -249,11 +249,59 @@ pub(crate) enum PluginChange {
     Preset(String),
 }
 
-#[derive(Default)]
-struct ChangeTarget {
+#[derive(Clone, PartialEq)]
+pub(crate) struct PluginTarget {
+    slot: SlotKey,
     plugin: Option<String>,
     epoch: Option<u64>,
     instance: Option<InsertInstance>,
+    pid: Option<u32>,
+}
+
+impl PluginTarget {
+    fn slot(slot: SlotKey) -> Self {
+        Self {
+            slot,
+            plugin: None,
+            epoch: None,
+            instance: None,
+            pid: None,
+        }
+    }
+
+    /// A preset choice stays with the device and helper that supplied its list.
+    pub(crate) fn displayed(
+        device: &StripInfo,
+        epoch: u64,
+        instance: InsertInstance,
+    ) -> Option<Self> {
+        Some(Self {
+            slot: device.slot,
+            plugin: Some(device.plugin.clone()),
+            epoch: Some(epoch),
+            instance: Some(instance),
+            pid: Some(device.pid?),
+        })
+    }
+
+    fn resolve<'a>(&self, state: &'a mut State, view: &View) -> Result<&'a mut Slot, String> {
+        if self.epoch.is_some_and(|epoch| epoch != view.epoch()) {
+            return Err(conductor::REPLACED.into());
+        }
+        let slot = state
+            .slots
+            .get_mut(&self.slot)
+            .ok_or_else(|| not_found(self.slot))?;
+        if !slot.holds(&self.plugin) {
+            return Err(slot.not(&self.plugin));
+        }
+        if self.instance.is_some() && self.instance != slot.instance
+            || self.pid.is_some() && self.pid != slot.helper.as_ref().map(HelperClient::pid)
+        {
+            return Err("The device was replaced before its sound could be loaded.".into());
+        }
+        Ok(slot)
+    }
 }
 
 fn not_found(key: SlotKey) -> String {
@@ -507,13 +555,8 @@ enum Ask {
         Option<(u64, InsertInstance)>,
         Sender<Result<Vec<u8>, String>>,
     ),
-    ChangeState(
-        SlotKey,
-        ChangeTarget,
-        PluginChange,
-        Sender<Result<(), String>>,
-    ),
-    Presets(SlotKey, Option<String>, Sender<Result<Vec<Preset>, String>>),
+    ChangeState(PluginTarget, PluginChange, Sender<Result<(), String>>),
+    Presets(PluginTarget, Sender<Result<Vec<Preset>, String>>),
     Boundary {
         epoch: u64,
         revision: u64,
@@ -821,19 +864,18 @@ impl Supervisor {
     /// Load a state from [`slot_state`](Self::slot_state) into a plugin.
     pub fn slot_set_state(&self, slot: SlotKey, state: Vec<u8>) -> Result<(), String> {
         self.ask(|reply| {
-            Ask::ChangeState(
-                slot,
-                ChangeTarget::default(),
-                PluginChange::State(state),
-                reply,
-            )
+            Ask::ChangeState(PluginTarget::slot(slot), PluginChange::State(state), reply)
         })
     }
 
     /// The sounds a plugin ships (its factory presets or programs), with
     /// ids that stay the same from run to run.  Empty when it has none.
     pub fn slot_presets(&self, slot: SlotKey) -> Result<Vec<Preset>, String> {
-        self.ask(|reply| Ask::Presets(slot, None, reply))
+        self.presets_at(PluginTarget::slot(slot))
+    }
+
+    pub(crate) fn presets_at(&self, target: PluginTarget) -> Result<Vec<Preset>, String> {
+        self.ask(|reply| Ask::Presets(target, reply))
     }
 
     /// Load a preset from [`slot_presets`](Self::slot_presets): the plugin
@@ -841,15 +883,11 @@ impl Supervisor {
     /// Its values stand over the project's explicit parameter values until
     /// those change again.
     pub fn slot_load_preset(&self, slot: SlotKey, id: &str) -> Result<(), String> {
-        let id = id.to_string();
-        self.ask(|reply| {
-            Ask::ChangeState(
-                slot,
-                ChangeTarget::default(),
-                PluginChange::Preset(id),
-                reply,
-            )
-        })
+        self.load_preset_at(PluginTarget::slot(slot), id.to_owned())
+    }
+
+    pub(crate) fn load_preset_at(&self, target: PluginTarget, id: String) -> Result<(), String> {
+        self.ask(|reply| Ask::ChangeState(target, PluginChange::Preset(id), reply))
     }
 
     /// [`state`](Self::state), only while the track's instrument is the
@@ -884,8 +922,10 @@ impl Supervisor {
     /// [`slot_presets`](Self::slot_presets) of the track's instrument,
     /// only while it is the plugin `expected`.
     pub fn presets_for(&self, track: TrackId, expected: &str) -> Result<Vec<Preset>, String> {
-        let (slot, expected) = (SlotKey::Instrument { track }, Some(expected.into()));
-        self.ask(|reply| Ask::Presets(slot, expected, reply))
+        self.presets_at(PluginTarget {
+            plugin: Some(expected.into()),
+            ..PluginTarget::slot(SlotKey::Instrument { track })
+        })
     }
 
     /// [`slot_load_preset`](Self::slot_load_preset) into the track's
@@ -917,12 +957,13 @@ impl Supervisor {
         instance: Option<InsertInstance>,
         change: PluginChange,
     ) -> Result<(), String> {
-        let target = ChangeTarget {
+        let target = PluginTarget {
             plugin: Some(expected.into()),
             epoch,
             instance,
+            ..PluginTarget::slot(SlotKey::Instrument { track })
         };
-        self.ask(|reply| Ask::ChangeState(SlotKey::Instrument { track }, target, change, reply))
+        self.ask(|reply| Ask::ChangeState(target, change, reply))
     }
 
     /// Enqueue a strict capture. The storage worker waits on the receiver
@@ -2927,27 +2968,15 @@ impl State {
     fn change_state(
         &mut self,
         view: &View,
-        key: SlotKey,
-        target: ChangeTarget,
+        target: PluginTarget,
         change: PluginChange,
     ) -> Result<(), String> {
-        if self.opened.unwrap_or(0) != view.epoch()
-            || target.epoch.is_some_and(|epoch| epoch != view.epoch())
-        {
+        if self.opened.unwrap_or(0) != view.epoch() {
             return Err(conductor::REPLACED.into());
         }
         require_snapshot(view, &self.conductor.view())?;
-        let slot = self.slots.get_mut(&key).ok_or_else(|| not_found(key))?;
-        if !slot.holds(&target.plugin) {
-            return Err(slot.not(&target.plugin));
-        }
-        if target
-            .instance
-            .as_ref()
-            .is_some_and(|owner| slot.instance.as_ref() != Some(owner))
-        {
-            return Err("The instrument was replaced before its sound could be loaded.".into());
-        }
+        let key = target.slot;
+        let slot = target.resolve(self, view)?;
         if !slot.belongs_to(&view.session.project, key) {
             return Err(
                 "The destination plugin was replaced before its sound could be loaded.".into(),
@@ -2995,7 +3024,7 @@ impl State {
         // Admission precedes any helper write. Once this worker starts a load it
         // finishes the history receipt before it can process the Close capture.
         if view.closing_since.is_some()
-            && let Ask::ChangeState(_, _, _, reply) = &ask
+            && let Ask::ChangeState(_, _, reply) = &ask
         {
             let _ = reply.send(Err(conductor::CLOSING.into()));
             return;
@@ -3015,7 +3044,7 @@ impl State {
             match &ask {
                 Ask::Editor(_, _, _, reply)
                 | Ask::Reload(_, _, reply)
-                | Ask::ChangeState(_, _, _, reply) => {
+                | Ask::ChangeState(_, _, reply) => {
                     let _ = reply.send(Err(HELD.into()));
                     return;
                 }
@@ -3111,20 +3140,17 @@ impl State {
                 };
                 Box::new(move || drop(reply.send(result)))
             }
-            Ask::ChangeState(key, target, change, reply) => {
-                let result = self.change_state(&view, key, target, change);
+            Ask::ChangeState(target, change, reply) => {
+                let result = self.change_state(&view, target, change);
                 Box::new(move || drop(reply.send(result)))
             }
-            Ask::Presets(key, expected, reply) => {
-                let result = match self.slots.get_mut(&key) {
-                    None => Err(not_found(key)),
-                    Some(slot) if !slot.holds(&expected) => Err(slot.not(&expected)),
-                    Some(slot) => match slot.request(Request::Presets, &[]) {
-                        Ok((Reply::Presets { presets }, _)) => Ok(presets),
-                        Ok((other, _)) => Err(format!("unexpected reply: {other:?}")),
-                        Err(e) => Err(e),
-                    },
-                };
+            Ask::Presets(target, reply) => {
+                let result = target.resolve(self, &view).and_then(|slot| {
+                    match slot.request(Request::Presets, &[])? {
+                        (Reply::Presets { presets }, _) => Ok(presets),
+                        (other, _) => Err(format!("unexpected reply: {other:?}")),
+                    }
+                });
                 Box::new(move || drop(reply.send(result)))
             }
             Ask::Boundary {
