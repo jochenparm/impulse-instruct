@@ -66,13 +66,17 @@ fn ci_01_sound() {
     let hz = sound::pitch_hz(&samples, sound::RATE).expect("a pitch on the output");
     assert!((hz - 440.0).abs() < 4.4, "A4 sounds at {hz} Hz");
 
-    let play = app.by_id("transport.play");
-    let stop = app.by_id("transport.stop");
+    let tree = app.tree();
+    let play = tree.by_id("transport.play").expect("visible Play");
+    let stop = tree
+        .control_right_of("transport.play")
+        .expect("a control beside Play");
+    assert_eq!(stop.id.as_deref(), Some("transport.stop"));
     assert_eq!(stop.name(), Some("Stop"));
     let (px, py) = play.center().unwrap();
     let (sx, sy) = stop.center().unwrap();
     assert!(sx > px && (sy - py).abs() < 1.0, "Stop is beside Play");
-    app.click(&stop);
+    app.click(stop);
     app.until("the transport to stop", 5.0, |a| {
         (playing(a) == Some(false)).then_some(())
     });
