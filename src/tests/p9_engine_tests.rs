@@ -595,6 +595,105 @@ fn switching_a_send_to_pre_keeps_audio_already_in_the_compensation_delay() {
 }
 
 #[test]
+fn keyed_insert_parameter_changes_travel_with_the_synth_or_pcm_input() {
+    use crate::model::{LanePoint, LaneTarget, Sidechain};
+    for pcm in [true, false] {
+        let Some(mut rig) = Rig::start(64, 100., a4_all_bar()) else {
+            return;
+        };
+        let Created::Track(source) = rig
+            .submit(vec![Command::AddTrack {
+                name: "Silent key".into(),
+                role: None,
+            }])
+            .created[0]
+        else {
+            panic!()
+        };
+        rig.submit(vec![Command::SetInstrument {
+            track: source,
+            plugin: Some(SINE.into()),
+        }]);
+        let mut external = pcm.then(|| {
+            rig.submit(vec![Command::SetInstrument {
+                track: TRACK,
+                plugin: None,
+            }]);
+            rig.supervisor.pcm_input(TRACK).unwrap()
+        });
+        let from = StripRef::Track { track: source };
+        rig.add_delay(from);
+        let insert = rig.add_delay(StripRef::Track { track: TRACK });
+        let clip = rig
+            .handle
+            .view()
+            .session
+            .project
+            .track(TRACK)
+            .unwrap()
+            .clips[0]
+            .id;
+        let point = |tick, value| LanePoint {
+            tick,
+            value,
+            curve: 0.,
+        };
+        rig.submit(vec![
+            Command::SetSidechain {
+                insert,
+                sidechain: Some(Sidechain {
+                    source: from,
+                    enabled: true,
+                }),
+            },
+            Command::PlaceClip {
+                clip,
+                start: 0,
+                len: 960,
+                offset: None,
+            },
+            Command::SetTimelineAutomation {
+                track: TRACK,
+                target: LaneTarget::Parameter {
+                    insert: Some(insert),
+                    id: 1,
+                },
+                enabled: None,
+                mode: None,
+                points: Some(vec![point(0, 1.), point(16, 1.), point(17, 0.5)]),
+            },
+        ]);
+        rig.sync();
+        if let Some(input) = &mut external {
+            assert_eq!(input.push(&[0.5; 4096], RATE), 4096);
+        }
+        let left = rig.play_with(Command::PlayTimeline, 16);
+        // The test effect applies gain at its output. The 100-frame
+        // main-input hold must shift the automation by exactly that much.
+        let step = 17 * SAMPLES_PER_TICK + LATENCY + LIMITER_DELAY;
+        let attack = 2 * LATENCY + LIMITER_DELAY;
+        for (i, &sample) in left
+            .iter()
+            .enumerate()
+            .skip(step - LATENCY)
+            .take(2 * LATENCY)
+        {
+            let gain = if i < step { 0.5 } else { 0.25 };
+            let phase = if pcm {
+                1.
+            } else {
+                (std::f64::consts::TAU * 440. * (i - attack) as f64 / f64::from(RATE)).cos()
+            };
+            assert!(
+                (f64::from(sample) - gain * phase).abs() < 1e-4,
+                "pcm={pcm} sample {i}: {sample} vs {}",
+                gain * phase
+            );
+        }
+    }
+}
+
+#[test]
 fn automation_moves_an_insert_parameter_on_its_frame() {
     let Some(mut rig) = Rig::start(128, 50.0, a4_all_bar()) else {
         return;

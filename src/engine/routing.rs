@@ -78,10 +78,8 @@ pub(super) struct Path {
 }
 impl Path {
     pub fn align(&self, chain: &mut Option<ChainPlan>) {
-        if self.hold > 0
-            && let Some(c) = chain
-        {
-            c.hold = Some(Lag::new(self.hold));
+        if let Some(c) = chain {
+            c.align(self.input, self.hold);
         }
     }
 }
