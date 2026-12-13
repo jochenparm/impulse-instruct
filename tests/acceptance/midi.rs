@@ -141,7 +141,21 @@ fn play_and_record(opts: Opts, instrument: &str) {
         keyboard.bend_to(dest, 0);
     }
 
+    if instrument == SINE {
+        app.fullscreen();
+        app.click(&app.by_id("transport.count_in"));
+        app.click(&app.by_id("transport.count_in.2"));
+        app.until("two bars of count-in", 5., |a| {
+            (a.tree().by_id("transport.count_in")?.value.as_deref() == Some("2 bars")).then_some(())
+        });
+    }
     app.click(&app.by_id("transport.play"));
+    if instrument == SINE {
+        // The key reaches the monitor but must not join the two notes in the take.
+        app.by_id("transport.count_in.progress");
+        keyboard.note_to(receiver, 59, 90, 120);
+        wait_for_release(&app, &keyboard, 59, 90);
+    }
     // The conductor can accept Play before the audio callback starts the clock.
     app.until("PLAY lit and transport past the first tick", 5.0, |app| {
         let tree = app.tree();

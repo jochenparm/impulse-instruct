@@ -5,6 +5,73 @@ use crate::app::{App, Opts};
 use crate::window::command;
 
 #[test]
+#[ignore = "checks the metronome on a private display and audio output"]
+fn ci_next_metronome() {
+    let app = App::start(Opts {
+        private_midi: true,
+        ..Opts::default()
+    });
+    app.fullscreen();
+    let toggle = "transport.metronome";
+    let count = "transport.count_in";
+    let progress = "transport.count_in.progress";
+    assert_eq!(app.by_id(toggle).toggled, Some(false));
+    app.hover(&app.by_id(toggle));
+    app.by_id("transport.metronome.volume");
+    app.by_id("transport.metronome.accent");
+    app.shot("metronome-settings");
+    app.click(&app.by_id(toggle));
+    app.until("monitor click enabled", 5., |a| {
+        (a.tree().by_id(toggle)?.toggled == Some(true)).then_some(())
+    });
+    app.click(&app.by_id(count));
+    app.click(&app.by_id("transport.count_in.2"));
+    app.until("two bars selected", 5., |a| {
+        (a.tree().by_id(count)?.value.as_deref() == Some("2 bars")).then_some(())
+    });
+    // Nothing else produces sound. Ordinary playback skips the count.
+    let recorder = app.start_recording();
+    app.click(&app.by_id("transport.play"));
+    app.until("the second beat with no count-in", 5., |a| {
+        let tree = a.tree();
+        assert!(tree.by_id(progress).is_none());
+        (!tree
+            .by_id("transport.position")?
+            .name()?
+            .starts_with("1.1."))
+        .then_some(())
+    });
+    app.click(&app.by_id("transport.stop"));
+    assert!(crate::sound::peak(&recorder.finish()) > 0.01);
+    app.click(&app.by_id(toggle));
+    command(&app, json!({"cmd":"add_track","name":"Keys"}));
+    command(&app, json!({"cmd":"record","track":0}));
+    let recorder = app.start_recording();
+    app.click(&app.by_id("transport.play"));
+    app.by_id(progress);
+    app.shot("metronome-count-in");
+    app.until("the second bar of the count-in", 6., |a| {
+        (a.tree().by_id(progress)?.name()?.starts_with("Bar 2 of 2")).then_some(())
+    });
+    assert!(crate::sound::peak(&recorder.finish()) > 0.01);
+    app.click(&app.by_id("transport.stop"));
+    app.until("stopping cancels the count", 5., |a| {
+        let tree = a.tree();
+        (tree.by_id(progress).is_none() && tree.by_id("transport.stop")?.toggled == Some(true))
+            .then_some(())
+    });
+    app.resize(800, 500);
+    app.right_click(&app.by_id(toggle));
+    app.by_id("transport.metronome.accent");
+    assert_eq!(app.by_id("transport.count_in.2").toggled, Some(true));
+    app.shot("metronome-minimum");
+    app.click(&app.by_id("transport.count_in.1"));
+    app.until("one bar selected in the compact transport", 5., |a| {
+        (a.tree().by_id("transport.count_in.1")?.toggled == Some(true)).then_some(())
+    });
+}
+
+#[test]
 #[ignore = "drives the window on a virtual display: scripts/acceptance.sh"]
 fn ci_next_top_bar() {
     let app = App::start(Opts {

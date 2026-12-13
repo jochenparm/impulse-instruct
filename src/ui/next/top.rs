@@ -29,11 +29,11 @@ fn part<R>(
 /// its last width, so it comes back once that fits again.
 #[derive(Clone, Copy, Debug, Default)]
 struct Parts {
-    /// The project card's mark and the transport up to the Time tile.
+    /// The project card's mark and the transport through the metronome.
     left: f32,
     /// What the card's fixed width adds to the card.
     spare: f32,
-    /// The Playing at, Swing and Position tiles.
+    /// The Playing at, Count-in, Swing and Position tiles.
     tiles: f32,
     /// What the project's name and state add to the card.
     name: f32,
@@ -58,7 +58,7 @@ struct Split {
 
 /// Fit the top row's parts into `row`. Until the ask line has its minimum,
 /// the readout's words give way, then the whole readout, the card's spare
-/// width, the Playing at, Swing and Position tiles, then the card's name and
+/// width, the Playing at, Count-in, Swing and Position tiles, then the card's name and
 /// state (its mark still opens the menu), so the tempo and the meter stay
 /// whole down to the least window; the left side never takes the ask line's
 /// minimum. The ask line takes the rest, up to its own width. A gap follows

@@ -1,5 +1,7 @@
 //! Transport controls for the new window's top bar.
 
+mod metronome;
+
 use super::{kit, kit::icon::Icon, tokens};
 use egui::{ComboBox, DragValue, Response, Ui};
 
@@ -75,7 +77,6 @@ impl Transport {
             }
         }
 
-        ui.add_space(tokens::SPACE_SM);
         let tempo = view.session.project.tempo;
         let source = tempo_source(handle, view);
         let source = source.filter(|&(_, bpm)| {
@@ -111,56 +112,66 @@ impl Transport {
             }
         });
 
-        kit::stat(ui, "Time", |ui| {
-            let mut num = self.numerator.unwrap_or(tempo.num);
-            let edit = ui
-                .add(
-                    DragValue::new(&mut num)
-                        .range(1..=32)
-                        .speed(0.05)
-                        .update_while_editing(false),
-                )
-                .on_hover_text("Beats per bar");
-            probe::identify(&edit, "transport.meter.numerator");
-            if let Some(num) = committed(&edit, &mut self.numerator, num, tempo.num) {
-                handle.user(
-                    "Set time signature",
-                    Command::SetMeter {
-                        num,
-                        den: tempo.den,
-                    },
-                );
-            }
+        let click = &handle.shared().metronome;
+        let count = click.progress(std::time::Instant::now());
+        if let Some(progress) = count.filter(|_| !tiles) {
+            metronome::progress(ui, progress);
+        } else {
+            kit::stat(ui, "Time", |ui| {
+                let mut num = self.numerator.unwrap_or(tempo.num);
+                let edit = ui
+                    .add(
+                        DragValue::new(&mut num)
+                            .range(1..=32)
+                            .speed(0.05)
+                            .update_while_editing(false),
+                    )
+                    .on_hover_text("Beats per bar");
+                probe::identify(&edit, "transport.meter.numerator");
+                if let Some(num) = committed(&edit, &mut self.numerator, num, tempo.num) {
+                    handle.user(
+                        "Set time signature",
+                        Command::SetMeter {
+                            num,
+                            den: tempo.den,
+                        },
+                    );
+                }
 
-            ui.label("/");
-            let mut den = tempo.den;
-            let picker = ComboBox::from_id_salt("transport.meter.denominator")
-                .width(tokens::ICON_SIZE)
-                .selected_text(den.to_string())
-                .show_ui(ui, |ui| {
-                    for value in [1, 2, 4, 8, 16] {
-                        let entry = ui.selectable_value(&mut den, value, value.to_string());
-                        probe::identify(&entry, &format!("transport.meter.denominator.{value}"));
-                    }
-                })
-                .response
-                .on_hover_text("The note value of one beat");
-            probe::identify(&picker, "transport.meter.denominator");
-            if den != tempo.den {
-                handle.user(
-                    "Set time signature",
-                    Command::SetMeter {
-                        num: tempo.num,
-                        den,
-                    },
-                );
-            }
-        });
-
+                ui.label("/");
+                let mut den = tempo.den;
+                let picker = ComboBox::from_id_salt("transport.meter.denominator")
+                    .width(tokens::ICON_SIZE)
+                    .selected_text(den.to_string())
+                    .show_ui(ui, |ui| {
+                        for value in [1, 2, 4, 8, 16] {
+                            let entry = ui.selectable_value(&mut den, value, value.to_string());
+                            probe::identify(
+                                &entry,
+                                &format!("transport.meter.denominator.{value}"),
+                            );
+                        }
+                    })
+                    .response
+                    .on_hover_text("The note value of one beat");
+                probe::identify(&picker, "transport.meter.denominator");
+                if den != tempo.den {
+                    handle.user(
+                        "Set time signature",
+                        Command::SetMeter {
+                            num: tempo.num,
+                            den,
+                        },
+                    );
+                }
+            });
+        }
+        metronome::button(ui, click, !tiles);
         if !tiles {
             return None;
         }
         let start = ui.min_rect().right();
+        kit::stat(ui, "Count-in", |ui| metronome::count_bars(ui, click));
         kit::stat(ui, "Swing", |ui| {
             let current = f64::from(tempo.swing) * 100.0;
             let mut percent = self.swing_percent.unwrap_or(current);
@@ -183,12 +194,16 @@ impl Transport {
             }
         });
 
-        let (_, tick) = handle.clock();
-        let bars = view.bars(tick);
-        let at = bars.position(tick.max(0.0) as u64);
-        kit::stat(ui, "Position", |ui| {
-            probe::identify(&ui.label(at), "transport.position");
-        });
+        if let Some(progress) = count {
+            metronome::progress(ui, progress);
+        } else {
+            let (_, tick) = handle.clock();
+            let bars = view.bars(tick);
+            let at = bars.position(tick.max(0.0) as u64);
+            kit::stat(ui, "Position", |ui| {
+                probe::identify(&ui.label(at), "transport.position");
+            });
+        }
         Some(playing_at + ui.min_rect().right() - start)
     }
 }
