@@ -11,6 +11,24 @@ use crate::{
 use egui::{DragAndDrop, PointerButton, Pos2, Rect, Stroke, Ui, pos2};
 use std::sync::{Arc, Weak};
 
+pub(super) fn pointer(ui: &Ui) -> Option<(Pos2, bool)> {
+    let (position, released) = ui.input(|input| {
+        let up = input.events.iter().find_map(|e| match e {
+            egui::Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed: false,
+                ..
+            } => Some(*pos),
+            _ => None,
+        });
+        (up.or_else(|| input.pointer.interact_pos()), up.is_some())
+    });
+    let pos = position?;
+    (ui.clip_rect().contains(pos) && ui.ctx().layer_id_at(pos) == Some(ui.layer_id()))
+        .then_some((pos, released))
+}
+
 pub(super) struct Frame<'a> {
     pub project: &'a Project,
     pub visible: &'a [Arc<Track>],
@@ -142,22 +160,9 @@ impl PluginDrag {
             self.order = frame.visible.iter().map(|t| t.allocation.clone()).collect();
             self.error = None;
         }
-        let (position, released) = ui.input(|input| {
-            let up = input.events.iter().find_map(|e| match e {
-                egui::Event::PointerButton {
-                    pos,
-                    button: PointerButton::Primary,
-                    pressed: false,
-                    ..
-                } => Some(*pos),
-                _ => None,
-            });
-            (up.or_else(|| input.pointer.interact_pos()), up.is_some())
-        });
-        let Some(pos) = position else { return };
-        if !ui.clip_rect().contains(pos) || ui.ctx().layer_id_at(pos) != Some(ui.layer_id()) {
+        let Some((pos, released)) = pointer(ui) else {
             return;
-        }
+        };
         let target = match &area {
             Area::Scenes(grid) => grid.target(pos, frame.visible.len()),
             Area::Timeline { headers, append } => {

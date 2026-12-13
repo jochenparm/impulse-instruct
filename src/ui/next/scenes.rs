@@ -391,6 +391,18 @@ pub(super) fn show(
                         }
                         continue;
                     }
+                    if ri < project.scenes.len() && ti < order.tracks.len() {
+                        workspace.browser.audio_drop(
+                            ui,
+                            rect,
+                            &workspace.engine,
+                            frame_view,
+                            |_| crate::projects::media::Destination::Cell {
+                                track: track.clone(),
+                                scene: scene.clone(),
+                            },
+                        );
+                    }
                     if let Some((response, cell)) = cells::draw(
                         ui,
                         rect,

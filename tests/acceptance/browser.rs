@@ -432,3 +432,151 @@ fn ci_next_browser_midi_files() {
     path(Some("phrase.mid"));
     app.shot("browser-midi-files");
 }
+
+#[test]
+#[ignore = "audition, place and recover recordings on the private display and audio server"]
+fn ci_next_audio_files() {
+    use crate::producer::{project, submit};
+    use serde_json::json;
+    use std::fs;
+    let app = App::start(Opts {
+        private_midi: true,
+        ..Default::default()
+    });
+    app.fullscreen();
+    let folder = app.dir.join("home/Piano");
+    fs::create_dir(&folder).unwrap();
+    let write = |name: &str, hz: f64| {
+        let frames = 144_000u32;
+        let mut bytes=b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x00\x77\x01\0\0\xee\x02\0\x02\0\x10\0data\0\0\0\0".to_vec();
+        bytes[4..8].copy_from_slice(&(36 + frames * 2).to_le_bytes());
+        bytes[40..44].copy_from_slice(&(frames * 2).to_le_bytes());
+        for i in 0..frames {
+            let phase = f64::from(i) * std::f64::consts::TAU * hz / 96000.;
+            bytes.extend_from_slice(&((phase.sin() * 8000.) as i16).to_le_bytes());
+        }
+        fs::write(folder.join(name), bytes).unwrap();
+    };
+    write("Keys.wav", 440.);
+    write("Bass.wav", 220.);
+    let click = |id: &str| app.click(&app.by_id(id));
+    click("view.timeline");
+    app.expand_rail("browser");
+    click("browser.group.files");
+    click("audio.folder.Piano");
+    let file = "audio.file.Keys.wav";
+    app.by_id(file);
+    let initial = project(&app);
+    let capture = app.start_recording();
+    let preview = "audio.preview.Keys.wav";
+    click(preview);
+    app.until("file preview is playing", 5., |a| {
+        (a.tree().by_id(preview)?.toggled == Some(true)).then_some(())
+    });
+    app.by_id("browser.preview.progress");
+    app.shot("audio-files");
+    app.until("file preview ends", 10., |a| {
+        (a.tree().by_id(preview)?.toggled == Some(false)).then_some(())
+    });
+    assert!(sound::peak(&capture.finish()) > 0.01);
+    assert_eq!(project(&app), initial);
+    let place = |id: &str| {
+        let node = app.by_id(file);
+        let (x, y) = node.center().unwrap();
+        let (tx, ty) = app.by_id(id).center().unwrap();
+        app.drag(&node, tx - x, ty - y);
+    };
+    place("timeline.append");
+    let copied = app.until("new audio track and placement", 10., |a| {
+        let p = project(a);
+        (p["tracks"][0]["clips"][0]["audio"]["media"]["sample_rate"] == 96000).then_some(p)
+    });
+    let t = &copied["tracks"][0];
+    let start = t["timeline"][0]["start"].as_u64().unwrap();
+    assert_eq!(start % 3840, 0);
+    assert_eq!(t["timeline"][0]["len"], 2880);
+    app.by_id(&format!("timeline.placement.0.{start}"));
+    app.shot("audio-placed");
+    app.key("ctrl+z");
+    app.until("one Undo removes the imported track", 5., |a| {
+        (project(a) == initial).then_some(())
+    });
+    app.key("ctrl+shift+z");
+    app.until("Redo restores the placement", 5., |a| {
+        (project(a) == copied).then_some(())
+    });
+    let add = |name| {
+        submit(&app, json!([{"cmd":"add_audio_track","name":name}]))[0]["track"]
+            .as_u64()
+            .unwrap()
+    };
+    let track = add("Guitar");
+    let lane = format!("timeline.track.{track}.lane");
+    let from = app.by_id(file);
+    let (x, y) = from.center().unwrap();
+    let (tx, ty) = app.by_id(&lane).center().unwrap();
+    app.drag_then(&from, tx - x, ty - y, || {
+        assert_eq!(app.post("/api/undo", json!({})).0, 200);
+        assert_eq!(add("Brass"), track);
+        app.until("render replacement before release", 5., |a| {
+            (a.tree().by_id(&format!("track.{track}.select"))?.name()? == "Brass").then_some(())
+        });
+    });
+    app.until("refuse an audio drop onto a replacement track", 5., |a| {
+        (a.tree()
+            .by_id("audio.message")?
+            .name()?
+            .contains("empty audio slot"))
+        .then_some(())
+    });
+    assert!(
+        project(&app)["tracks"][1]["clips"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    place(&lane);
+    app.until("file lands on the existing track", 10., |a| {
+        (project(a)["tracks"][1]["clips"][0]["audio"] == t["clips"][0]["audio"]).then_some(())
+    });
+    let scene = submit(&app, json!([{"cmd":"add_scene","name":"Verse"}]))[0]["scene"]
+        .as_u64()
+        .unwrap();
+    click("view.scenes");
+    let cell = format!("scenes.cell.{scene}.0");
+    place(&format!("{cell}.select"));
+    app.by_id(&format!("{cell}.miniature"));
+    let saved = project(&app);
+    assert_eq!(saved["tracks"][0]["clips"][1]["audio"]["looped"], true);
+    app.shot("audio-slot");
+    app.resize(800, 500);
+    app.by_id(file);
+    app.shot("audio-minimum");
+    app.fullscreen();
+    let (status, reply) = app.post("/api/projects/checkpoint", json!({"name":"Samples"}));
+    assert_eq!(status, 200, "{reply}");
+    let digest = t["clips"][0]["audio"]["media"]["sha256"].as_str().unwrap();
+    let original = fs::read_dir(app.dir.join("data/projects"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path().join("media").join(format!("{digest}.wav")))
+        .find(|f| f.is_file())
+        .unwrap();
+    fs::remove_file(&original).unwrap();
+    app.restart();
+    click("view.scenes");
+    click(&format!("{cell}.select"));
+    click("audio.locate");
+    click("audio.folder.Piano");
+    click("audio.file.Bass.wav");
+    app.by_id("audio.replace.confirm");
+    app.shot("audio-confirm");
+    click("audio.replace.cancel");
+    assert_eq!(project(&app), saved);
+    assert!(!original.exists());
+    click(file);
+    app.until("restore the original without a new edit", 10., |a| {
+        (original.is_file() && a.tree().by_id("audio.locate").is_none()).then_some(())
+    });
+    assert_eq!(project(&app), saved);
+}

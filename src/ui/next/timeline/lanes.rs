@@ -143,7 +143,8 @@ impl Timeline {
             }
             open_detail = true;
         }
-        if let Some(payload) = lane_response.dnd_release_payload::<DragPayload>()
+        if egui::DragAndDrop::has_payload_of_type::<DragPayload>(ui.ctx())
+            && let Some(payload) = lane_response.dnd_release_payload::<DragPayload>()
             && let DragPayload::Clip(id) = *payload
             && let Some(clip) = track.clips.iter().find(|c| c.id == id)
             && let Some(pos) = ui.ctx().pointer_latest_pos()
