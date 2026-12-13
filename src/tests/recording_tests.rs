@@ -889,6 +889,40 @@ mod timeline {
     }
 
     #[test]
+    fn silent_turns_keep_replacing_the_old_lane_only_after_playing_in_the_loop() {
+        let s = apply(armed(true), &record(0, false, false), &Author::User, 0)
+            .unwrap()
+            .0;
+        let timeline = s.perf.timeline_pass.as_ref().unwrap();
+        let monitor = crate::midi::record::Monitor::default();
+        for (on, off) in [(220., 250.), (180., 250.), (180., 200.)] {
+            let mut pass = Pass::begin(&s).unwrap();
+            pass.record(A, on, attack(60));
+            pass.record(
+                A,
+                off,
+                Msg::NoteOff {
+                    channel: 0,
+                    key: 60,
+                    velocity: 0,
+                },
+            );
+            for t in [650, 1050, 1450] {
+                monitor.show(Some(&pass), t);
+                let d = monitor.timeline(timeline).unwrap();
+                assert!(!d.playback.contains_key(&B));
+                if off <= 200. {
+                    assert!(!d.playback.contains_key(&A));
+                    continue;
+                }
+                let previous = &d.playback[&A][0];
+                assert_eq!(previous.launch, t - 50);
+                assert_eq!(previous.notes.len(), usize::from(t == 650));
+            }
+        }
+    }
+
+    #[test]
     fn a_loop_preserves_silent_middle_passes_and_splits_held_keys() {
         let s = apply(armed(true), &record(0, true, true), &Author::User, 0)
             .unwrap()
