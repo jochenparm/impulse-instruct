@@ -428,6 +428,16 @@ pub enum Command {
     RecoverAudio {
         media: crate::model::audio::MediaRef,
     },
+    // Only the recorder can furnish prepared, immutable audio passes.
+    #[serde(skip_deserializing)]
+    #[schemars(skip)]
+    RecordAudioTakes {
+        timing: Option<crate::model::audio::TakeTiming>,
+        track: TrackId,
+        name: String,
+        len: u32,
+        takes: Vec<crate::model::audio::MediaRef>,
+    },
     /// Record successive passes as one clip. Takes start at clip tick zero, oldest first.
     RecordTakes {
         track: TrackId,
@@ -1503,6 +1513,11 @@ pub fn apply(
                 let Some(audio) = &c.audio else {
                     return invalid("choose an audio clip");
                 };
+                if c.has_takes() {
+                    return invalid(
+                        "restore the original recording or flatten the comp before replacing it",
+                    );
+                }
                 if audio.media.pcm().is_some() || media.pcm().is_none() {
                     return invalid("choose a missing source and a prepared replacement");
                 }
@@ -1524,6 +1539,22 @@ pub fn apply(
             if media.pcm().is_none() || !project.recover_audio(media) {
                 return invalid("the missing source changed");
             }
+        }
+        Command::RecordAudioTakes {
+            timing,
+            track,
+            name,
+            len,
+            takes,
+        } => {
+            if author.automated() {
+                return invalid("only the user may record takes");
+            }
+            writable_track(&project, author, *track)?;
+            let id = ClipId(project.next_id);
+            let clip = comp::record_audio(id, name, *len, takes, timing.clone())?;
+            project = append_clip(project, *track, clip)?;
+            created = Some(Created::Clip(id));
         }
         Command::RecordTakes {
             track,

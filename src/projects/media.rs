@@ -27,16 +27,86 @@ pub(crate) fn digest(bytes: &[u8]) -> String {
     hex
 }
 
+impl MediaRef {
+    /// Prepare a lossless, immutable source without touching the filesystem.
+    pub fn recorded(rate: u32, frames: Vec<[f32; 2]>) -> Result<Self, String> {
+        use crate::model::audio::Pcm;
+        use std::sync::{Arc, Mutex};
+        if rate == 0 || frames.is_empty() {
+            return Err("a recording needs samples and a sample rate".into());
+        }
+        let mut bytes = crate::audio::stereo_header(rate, frames.len())
+            .ok_or("recording exceeds the WAV size limit")?;
+        bytes.reserve(frames.len() * 8);
+        for &sample in frames.as_flattened() {
+            if !sample.is_finite() {
+                return Err("non-finite sample in recording".into());
+            }
+            bytes.extend_from_slice(&sample.to_le_bytes());
+        }
+        let sha256 = digest(&bytes);
+        let mut pcm = Pcm::new(rate, frames);
+        pcm.pending = Some(Arc::new(Mutex::new(bytes)));
+        Ok(Self {
+            sha256,
+            ext: "wav".into(),
+            frames: pcm.samples.len() as u64,
+            sample_rate: rate,
+            channels: 2,
+            pcm: Some(Arc::new(pcm)),
+        })
+    }
+
+    fn pending(&self) -> Option<std::sync::MutexGuard<'_, Vec<u8>>> {
+        let pcm = self.pcm()?;
+        let bytes = pcm
+            .original
+            .as_ref()
+            .unwrap_or(pcm)
+            .pending
+            .as_ref()?
+            .lock()
+            .unwrap();
+        (!bytes.is_empty()).then_some(bytes)
+    }
+}
+
+pub(super) fn save_recordings(root: &Path, project: &Project) -> Result<(), String> {
+    for source in recordings(project) {
+        if let Some(mut bytes) = source.pending() {
+            store(root, source, &bytes)?;
+            *bytes = Vec::new();
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn copy_recordings(root: &Path, project: &Project) -> Result<(), String> {
+    for source in recordings(project) {
+        if let Some(bytes) = source.pending() {
+            store(root, source, &bytes)?;
+        }
+    }
+    Ok(())
+}
+
 fn name(source: &MediaRef) -> Result<String, String> {
     source.check()?;
     Ok(format!("{}.{}", source.sha256, source.ext))
 }
 
+fn recordings(project: &Project) -> impl Iterator<Item = &MediaRef> {
+    project
+        .tracks
+        .iter()
+        .filter(|t| t.is_audio())
+        .flat_map(|t| &t.clips)
+        .flat_map(|clip| clip.recordings())
+}
+
 fn sources(project: &Project) -> Result<BTreeMap<String, &MediaRef>, String> {
     let mut sources = BTreeMap::new();
-    for clip in project.tracks.iter().flat_map(|t| &t.clips) {
-        let Some(audio) = &clip.audio else { continue };
-        let source = &audio.media;
+    for source in recordings(project) {
         if let Some(other) = sources.insert(name(source)?, source)
             && other != source
         {
@@ -148,7 +218,15 @@ pub(crate) fn store(root: &Path, source: &MediaRef, data: &[u8]) -> Result<(), S
 pub(super) fn pack(root: &Path, project: &Project) -> Result<Archive, String> {
     sources(project)?
         .into_iter()
-        .map(|(file, source)| Ok((file, STANDARD.encode(read(root, source)?))))
+        .map(|(file, source)| {
+            let encoded = if let Some(bytes) = source.pending() {
+                check(source, &bytes)?;
+                STANDARD.encode(&*bytes)
+            } else {
+                STANDARD.encode(read(root, source)?)
+            };
+            Ok((file, encoded))
+        })
         .collect()
 }
 

@@ -385,6 +385,13 @@ pub fn describe(cmd: &Command, project: &Project) -> String {
             Some(id) => format!("auditioned take {} of {}", id.0, clip_name(*clip)),
             None => format!("stopped auditioning {}", clip_name(*clip)),
         },
+        Command::RecordAudioTakes { track, takes, .. } => {
+            format!(
+                "recorded {} audio takes on {}",
+                takes.len(),
+                track_name(*track)
+            )
+        }
         Command::RecordTakes { track, takes, .. } => {
             format!("recorded {} takes on {}", takes.len(), track_name(*track))
         }

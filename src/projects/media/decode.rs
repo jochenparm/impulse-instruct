@@ -137,14 +137,21 @@ pub(crate) fn prepare(
     Ok(source)
 }
 
+impl MediaRef {
+    pub(crate) fn for_output(mut self, rate: u32) -> Result<Self, String> {
+        let pcm = self.pcm().ok_or("missing audio recording")?;
+        self.pcm = Some(converted(&self, pcm, rate)?);
+        Ok(self)
+    }
+}
+
 fn media_mut(project: &mut Project) -> impl Iterator<Item = &mut MediaRef> {
     project
         .tracks
         .iter_mut()
         .filter(|track| track.is_audio())
         .flat_map(|track| &mut Arc::make_mut(track).clips)
-        .filter_map(|clip| Arc::make_mut(clip).audio.as_mut())
-        .map(|audio| &mut Arc::make_mut(audio).media)
+        .flat_map(|clip| Arc::make_mut(clip).recordings_mut())
 }
 
 pub fn at_rate(project: &Project, rate: u32) -> Result<Project, String> {

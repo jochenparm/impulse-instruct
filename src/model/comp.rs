@@ -25,12 +25,18 @@ pub struct TakeId(pub u32);
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Take {
     pub id: TakeId,
+    /// Original, unedited recording. The assembled clip keeps its own source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio: Option<super::audio::MediaRef>,
     pub notes: Arc<Vec<Note>>,
     pub midi: Arc<Vec<MidiEvent>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Comp {
+    /// Source timing stays fixed when later edits change the arrangement tempo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timing: Option<super::audio::TakeTiming>,
     /// Oldest first. The last take supplies all unpicked ranges.
     pub takes: Vec<Take>,
     /// Ordered, disjoint exceptions to the newest pass.

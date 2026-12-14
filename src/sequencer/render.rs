@@ -116,12 +116,23 @@ pub fn compile_playback(
         if owner.id != track || muted.contains(&track) {
             return None;
         }
-        let (notes, midi) = match take {
+        let (notes, midi, audio) = match take {
             Some(id) => {
                 let t = clip.comp.as_ref()?.take(id)?;
-                (&t.notes, &t.midi)
+                let audio = if let Some(source) = &t.audio {
+                    let mut solo = clip.as_ref().clone();
+                    solo.audio = Some(Arc::new(crate::model::AudioClip::new(source.clone())));
+                    audio::Source::for_clip(owner, &solo)
+                } else {
+                    None
+                };
+                (&t.notes, &t.midi, audio)
             }
-            None => (&clip.notes, &clip.midi),
+            None => (
+                &clip.notes,
+                &clip.midi,
+                audio::Source::for_clip(owner, clip),
+            ),
         };
         Some(TrackPlay {
             track,
@@ -129,7 +140,7 @@ pub fn compile_playback(
             len: clip.len.max(1),
             launch,
             duration: None,
-            audio: audio::Source::for_clip(owner, clip),
+            audio,
             offset: 0,
             notes: notes.clone(),
             automation: Arc::new(clip.automation.clone()),

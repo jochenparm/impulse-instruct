@@ -218,12 +218,20 @@ Choose **Create → Audio track**, then **Choose input** on its Timeline header 
 
 **Auto** opens the input while the track is armed. **In** keeps it open while disarmed. **Off** silences monitoring even when armed. The input meter and measured delay show what reaches the track before its effects. Monitored sound passes through the track's effects, mute, solo, sends and fader. **Disconnect** clears the choice and disarms that track. Input choices last for the current session.
 
+### Record audio
+
+Choose an input and arm the audio track. You can arm MIDI tracks at the same time. Set the metronome and count-in in the transport, then press **Shift+F9** in Scenes or on the Timeline. Start from stopped to hear the count-in. The waveform grows as you play. **Stop** finishes all armed tracks together. One **Undo** removes the whole pass.
+
+- In **Scenes**, start with an empty slot. To record a new clip in a playing audio slot, choose **Replace** in the recording settings. The previous clip remains in the project. **Overdub** adds MIDI only.
+- On the **Timeline**, drag a brace and switch on **Punch in** and **Punch out** to record inside it. Leave **Loop** on for separate takes. Select the recorded clip, click the headphones to hear an original take, then drag across its waveform to use that range. Clip gain, fades, reverse and warping apply to the assembled audio. **Flatten comp** keeps the result and removes the take lanes.
+
+Audio comes directly from the selected channels, before the track's effects and fader. **Off** silences monitoring while recording continues. Kapellmeister aligns the input's capture timestamp with the audible playhead, including device and plugin delay. Input quantization applies only to MIDI. The project keeps the recorded audio as stereo 32-bit float WAV files under `media/`.
+
 ## Known limits
 
 Kapellmeister is at 0.9. What it does not do:
 
 - It runs on Linux only.
-- Audio recording is not available yet.
 - There is no CV output, MPE or MIDI 2.0.
 - An LV2 plugin whose own interface is not an X11 one (Gtk, Qt, external) gets the generic knob panel only.
 - Some LV2 plugins, including Surge XT, omit their parameter values. Undo in their native window may lack the first value.
@@ -298,17 +306,17 @@ For a musician's MIDI controller, send these commands to `POST /api/cmd/<name>` 
 | `set_audio_input` | `{"track":0,"input":{"device":"alsa:pulse","channel":1,"stereo":true,"monitor":"auto"}}` | Set a device ID and channel for an audio track. Monitor modes are `in`, `auto` and `off`. Use `null` for the input to disconnect. |
 | `set_record_input` | `{"track":0,"input":{"kind":"port","name":"Keys:Input"}}` | Use a named input. Choose `{"kind":"free"}` for unclaimed inputs or `{"kind":"routed"}` for the track's existing routes. |
 | `set_record_settings` | `{"settings":{"grid":240,"replace":false}}` | Snap new notes to sixteenths and overdub a playing clip. Use `null` for the original timing or `true` for replacement. |
-| `record_scene` | `{"scene":3}` | Start a pass in the armed cells of scene 3. Each must be empty or playing. Send `{"scene":null}` to finish without stopping playback. |
-| `record_timeline` | `{"start":{"cursor":960,"punch_in":true,"punch_out":true}}` | Record from tick 960 when stopped or from the moving playhead. Both punch switches use the loop range. Send `{"start":null}` to finish and keep playing. |
+| `record_scene` | `{"scene":3}` | Record armed MIDI and audio tracks in scene 3. Use empty or playing cells. A playing audio cell requires replacement. Send `{"scene":null}` to finish without stopping playback. |
+| `record_timeline` | `{"start":{"cursor":960,"punch_in":true,"punch_out":true}}` | Record armed MIDI and audio tracks from tick 960 when stopped or from the moving playhead. Both punch switches use the loop range. Send `{"start":null}` to finish and keep playing. |
 | `set_loop_enabled` | `{"enabled":false}` | Keep the project’s loop range for a single punch without repeating. Set `enabled` to `true` to loop again. |
 | `record_takes` | `{"track":0,"name":"Voice","len":3840,"takes":[{"notes":[{"start":0,"len":480,"pitch":60}],"midi":[]}]}` | Make one clip from passes in recording order. Notes and MIDI ticks are relative to the start of the clip. |
 | `audition_take` | `{"clip":1,"take":2}` | Hear just that pass on the live transport. Omit `take` to return to the mix or to stop if playback was stopped. |
 
-On the Timeline, each completed loop becomes a take. Recording before the loop with punch-in off keeps the pickup in a separate clip. Recording splits overlapping placements at the punch edges and leaves their source clips intact. A track with no input keeps its placements.
+On the Timeline, each completed loop becomes a take. Recording before the loop with punch-in off keeps the pickup in a separate clip. Recording splits overlapping placements at the punch edges and leaves their source clips intact. A MIDI track with no input keeps its placements. An armed audio track records silence too.
 
 Stop or launch another scene to finish a pass. One Undo removes the pass across all recorded tracks. Finish recording before moving through history. Studio’s single-track `record` control still records on Play.
 
-The newest take plays wherever no range has been picked. In a clip with takes, `pick_take` with `{"clip":1,"take":2,"from":960,"to":1920}` uses take 2 from tick 960 up to, but excluding, tick 1920. Use the pass numbers in `comp.takes` from `get_project`. Deleting a pass with `delete_take` leaves those numbers intact and fills its ranges from the newest remaining pass. Before editing notes, expression or length directly, use `flatten_comp` with the clip ID. It keeps what plays and removes the take lanes. Undo restores them.
+The newest take plays wherever no range has been picked. In a clip with takes, `pick_take` with `{"clip":1,"take":2,"from":960,"to":1920}` uses take 2 from tick 960 up to, but excluding, tick 1920. Use the pass numbers in `comp.takes` from `get_project`. Deleting a pass with `delete_take` leaves those numbers intact and fills its ranges from the newest remaining pass. For audio takes, the ranges select original samples using the tempo map at recording time. Before editing notes, expression or length directly, use `flatten_comp` with the clip ID. It keeps what plays and removes the take lanes. Undo restores them.
 
 Use `get_history` to read the tree of edits. Use `undo`, `redo` or `goto_step` to move through it. Supply the project's `epoch` to guard against a project switch.
 

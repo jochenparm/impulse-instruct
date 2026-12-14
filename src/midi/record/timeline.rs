@@ -1,4 +1,4 @@
-//! Slice absolute MIDI time at the punch and loop boundaries before committing.
+//! Slice absolute recording time at the punch and loop boundaries before committing.
 use super::{ClipId, Command, NoteSpec, Take, TimelinePass, TrackId};
 use crate::command::TakeSpec;
 use crate::model::{MidiEvent, MidiPoint, MidiShape, Placement};
@@ -15,7 +15,13 @@ pub(super) struct Recorded {
 struct Part {
     start: u32,
     len: u32,
-    takes: Vec<TakeSpec>,
+    takes: Takes,
+}
+
+#[derive(Clone, Debug)]
+enum Takes {
+    Midi(Vec<TakeSpec>),
+    Audio(super::audio::Part),
 }
 
 impl Recorded {
@@ -50,11 +56,14 @@ impl Recorded {
         for Part { start, len, takes } in self.clips {
             let clip = ClipId(*next_id);
             *next_id += 1;
-            cmds.push(Command::RecordTakes {
-                track,
-                name: format!("Take {number}"),
-                len,
-                takes,
+            cmds.push(match takes {
+                Takes::Midi(takes) => Command::RecordTakes {
+                    track,
+                    name: format!("Take {number}"),
+                    len,
+                    takes,
+                },
+                Takes::Audio(audio) => audio.command(track, number),
             });
             cmds.push(Command::PlaceClip {
                 clip,
@@ -68,8 +77,6 @@ impl Recorded {
 
 pub(super) fn finish(mut take: Take, end: f64, pass: &TimelinePass) -> Option<Recorded> {
     take.finish_notes(end);
-    let first = pass.first();
-    let begin = pass.tick(first);
     // An event may have arrived just after the worker's last transport sample.
     let latest = take
         .notes
@@ -79,41 +86,65 @@ pub(super) fn finish(mut take: Take, end: f64, pass: &TimelinePass) -> Option<Re
         .reduce(f64::max)?;
     let end = (end.max(latest).round() as u64).min(pass.until().unwrap_or(u64::MAX));
     let mut clips = Vec::new();
+    for (start, len, until) in spans(pass, end)? {
+        take.part(&mut clips, pass, start, len, until);
+    }
+    recorded(take.track, pass, clips)
+}
+
+/// The pickup and the repeating brace each own their own clip.
+pub(super) fn spans(pass: &TimelinePass, end: u64) -> Option<Vec<(u32, u32, u64)>> {
+    let first = pass.first();
+    let begin = pass.tick(first);
+    let mut parts = Vec::new();
     if let Some(region) = pass.region.filter(|_| pass.looped)
         && (end > pass.tick(region.end) || (first < region.start && end > pass.tick(region.start)))
     {
         // With punch-in off, material before the brace is played just once.
         if first < region.start {
-            take.part(
-                &mut clips,
-                pass,
-                first,
-                region.start - first,
-                pass.tick(region.start),
-            );
+            parts.push((first, region.start - first, pass.tick(region.start)));
         }
-        take.part(
-            &mut clips,
-            pass,
+        parts.push((
             region.start,
             (end.min(pass.tick(region.end)) - pass.tick(region.start)) as u32,
             end,
-        );
+        ));
     } else {
         let len = u32::try_from(end.checked_sub(begin)?).ok()?;
-        take.part(&mut clips, pass, first, len, end);
+        parts.push((first, len, end));
     }
+    parts.retain(|(start, len, until)| *len > 0 && pass.tick(*start) < *until);
+    Some(parts)
+}
+
+pub(super) fn audio(
+    track: TrackId,
+    pass: &TimelinePass,
+    parts: Vec<(u32, super::audio::Part)>,
+) -> Option<Recorded> {
+    let clips = parts
+        .into_iter()
+        .map(|(start, part)| Part {
+            start,
+            len: part.len,
+            takes: Takes::Audio(part),
+        })
+        .collect();
+    recorded(track, pass, clips)
+}
+
+fn recorded(track: TrackId, pass: &TimelinePass, clips: Vec<Part>) -> Option<Recorded> {
     let from = clips.first()?.start;
     let last = clips.last()?;
     let to = last.start + last.len;
-    let replace = pass.tracks[&take.track]
+    let replace = pass.tracks[&track]
         .timeline
         .iter()
         .copied()
         .filter(|p| p.start < to && p.end() > from)
         .collect();
     Some(Recorded {
-        track: take.track,
+        track,
         replace,
         clips,
     })
@@ -127,7 +158,11 @@ impl Take {
         }
         let takes = self.slices(origin, end, len, pass.grid);
         if !takes.is_empty() {
-            clips.push(Part { start, len, takes });
+            clips.push(Part {
+                start,
+                len,
+                takes: Takes::Midi(takes),
+            });
         }
     }
 

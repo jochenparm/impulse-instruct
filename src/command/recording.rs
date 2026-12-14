@@ -24,17 +24,6 @@ pub(super) fn apply(
     if perf.audition.is_some() {
         return invalid("stop auditioning the take before changing recording controls");
     }
-    if matches!(
-        cmd,
-        Command::RecordScene { scene: Some(_) } | Command::RecordTimeline { start: Some(_) }
-    ) && perf
-        .arming
-        .tracks
-        .iter()
-        .any(|id| perf.arming.audio.contains_key(id))
-    {
-        return invalid("audio input monitoring is available, but this pass can only record MIDI");
-    }
     if matches!(cmd, Command::RecordScene { scene: None }) {
         perf.scene_pass = None;
         return Ok(());
@@ -152,6 +141,9 @@ pub(super) fn apply(
                     if source.comp.is_some() {
                         return invalid(format!("flatten {clip} before recording into it"));
                     }
+                    if track.is_audio() && !perf.arming.settings.replace {
+                        return invalid("choose an empty audio slot or enable Replace");
+                    }
                     let len = u64::from(source.len);
                     let phase = ((at_tick - active.launch) % len + u64::from(offset)) % len;
                     // Live launches start at clip zero. Keep the current pass in phase.
@@ -196,7 +188,11 @@ pub(super) fn apply(
                 settings: perf.arming.settings,
                 new_clip_bar: slots
                     .values()
-                    .any(|slot| slot.playing.is_none())
+                    .any(|slot| {
+                        slot.playing
+                            .as_ref()
+                            .is_none_or(|(clip, _)| clip.audio.is_some())
+                    })
                     .then(|| project.tempo.bar_ticks()),
                 allocation: row.allocation.clone(),
                 slots,

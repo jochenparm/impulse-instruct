@@ -1,6 +1,8 @@
 //! One clock and one undoable edit for all tracks of a recording pass.
 
+mod audio;
 mod timeline;
+pub(crate) use audio::Peak;
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -63,6 +65,7 @@ pub struct FinishedPass {
 enum Capture {
     Clip(Recording),
     Timeline(timeline::Recorded),
+    Audio(TrackId, crate::model::SceneId, audio::Part),
 }
 
 impl FinishedPass {
@@ -73,6 +76,17 @@ impl FinishedPass {
             let recording = match recording {
                 Capture::Timeline(recorded) => {
                     recorded.place(&mut cmds, number, &mut next_id);
+                    continue;
+                }
+                Capture::Audio(track, scene, audio) => {
+                    let clip = ClipId(next_id);
+                    next_id += 1;
+                    cmds.push(audio.command(track, number));
+                    cmds.push(Command::SetSceneClip {
+                        scene,
+                        track,
+                        clip: Some(clip),
+                    });
                     continue;
                 }
                 Capture::Clip(recording) => recording,
@@ -148,15 +162,62 @@ impl FinishedPass {
     }
 }
 
-/// A short view of the latest notes for the window. Only the MIDI worker writes it.
+/// The I/O worker publishes drafts. The conductor stamps each stopped pass.
 #[derive(Default)]
 pub(crate) struct Monitor {
     draft: std::sync::RwLock<Option<Arc<Draft>>>,
     loop_changed: std::sync::atomic::AtomicBool,
     notice: std::sync::Mutex<Option<String>>,
+    stopped: std::sync::Mutex<Vec<Stop>>,
+}
+
+struct Stop {
+    scene: std::sync::Weak<ScenePass>,
+    timeline: std::sync::Weak<TimelinePass>,
+    at: std::time::Instant,
 }
 
 impl Monitor {
+    /// Stamp the handoff so the last period includes sound between I/O polls.
+    pub(crate) fn transition(
+        &self,
+        before: &crate::model::Performance,
+        after: &crate::model::Performance,
+        at: std::time::Instant,
+    ) {
+        let scene = before.scene_pass.as_ref().filter(|p| {
+            after
+                .scene_pass
+                .as_ref()
+                .is_none_or(|next| !Arc::ptr_eq(next, p))
+        });
+        let timeline = before.timeline_pass.as_ref().filter(|p| {
+            after
+                .timeline_pass
+                .as_ref()
+                .is_none_or(|next| !Arc::ptr_eq(next, p))
+        });
+        if scene.is_some() || timeline.is_some() {
+            let mut stops = self.stopped.lock().unwrap();
+            stops.retain(|stop| stop.scene.strong_count() > 0 || stop.timeline.strong_count() > 0);
+            stops.push(Stop {
+                scene: scene.map(Arc::downgrade).unwrap_or_default(),
+                timeline: timeline.map(Arc::downgrade).unwrap_or_default(),
+                at,
+            });
+        }
+    }
+
+    fn stopped_at(&self, destination: &Destination) -> Option<std::time::Instant> {
+        let mut stopped = self.stopped.lock().unwrap();
+        let index = stopped.iter().position(|stop| match destination {
+            Destination::Timeline(pass) => std::ptr::eq(stop.timeline.as_ptr(), Arc::as_ptr(pass)),
+            Destination::Scene(pass) => std::ptr::eq(stop.scene.as_ptr(), Arc::as_ptr(pass)),
+            Destination::Studio(..) => false,
+        })?;
+        Some(stopped.swap_remove(index).at)
+    }
+
     pub(crate) fn show(&self, pass: Option<&Pass>, now: u64) {
         let draft = pass.and_then(|p| p.draft(now)).map(Arc::new);
         let looped = draft
@@ -208,6 +269,7 @@ impl Monitor {
 
 pub(crate) struct Draft {
     pass: Destination,
+    pub peaks: BTreeMap<TrackId, Vec<Peak>>,
     pub notes: BTreeMap<TrackId, Vec<DraftNote>>,
     pub playback: BTreeMap<TrackId, Vec<crate::sequencer::render::TrackPlay>>,
 }
@@ -221,6 +283,7 @@ pub(crate) struct DraftNote {
 pub(crate) struct Pass {
     destination: Destination,
     takes: BTreeMap<TrackId, Take>,
+    audio: Option<Result<audio::Audio, String>>,
 }
 
 impl Pass {
@@ -231,18 +294,21 @@ impl Pass {
         }
         if let Some(pass) = &perf.timeline_pass {
             return Some(Self {
+                audio: None,
                 destination: Destination::Timeline(pass.clone()),
                 takes: pass.tracks.keys().map(|&id| (id, Take::new(id))).collect(),
             });
         }
         if let Some(pass) = &perf.scene_pass {
             return Some(Self {
+                audio: None,
                 destination: Destination::Scene(pass.clone()),
                 takes: pass.slots.keys().map(|&id| (id, Take::new(id))).collect(),
             });
         }
         let track = session.project.track(perf.record?)?;
         Some(Self {
+            audio: None,
             destination: Destination::Studio(track.id, track.allocation.clone()),
             takes: BTreeMap::from([(track.id, Take::new(track.id))]),
         })
@@ -285,6 +351,7 @@ impl Pass {
             _ => BTreeMap::new(),
         };
         Some(Draft {
+            peaks: self.peaks(),
             pass: self.destination.clone(),
             playback,
             notes,

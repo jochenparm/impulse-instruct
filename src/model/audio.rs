@@ -9,14 +9,34 @@ pub use warp::{Warp, WarpMarker, WarpMode, Warped};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
+impl super::Clip {
+    pub(crate) fn recordings(&self) -> impl Iterator<Item = &MediaRef> {
+        self.audio.iter().map(|audio| &audio.media).chain(
+            self.comp
+                .iter()
+                .flat_map(|comp| &comp.takes)
+                .filter_map(|take| take.audio.as_ref()),
+        )
+    }
+
+    pub(crate) fn recordings_mut(&mut self) -> impl Iterator<Item = &mut MediaRef> {
+        self.audio
+            .iter_mut()
+            .map(|audio| &mut Arc::make_mut(audio).media)
+            .chain(
+                self.comp
+                    .iter_mut()
+                    .flat_map(|comp| &mut Arc::make_mut(comp).takes)
+                    .filter_map(|take| take.audio.as_mut()),
+            )
+    }
+}
+
 impl super::Project {
     /// Only fill missing buffers. Clip edits and file references stay unchanged.
     pub(crate) fn recover_audio(&mut self, source: &MediaRef) -> bool {
-        let missing = |clip: &super::Clip| {
-            clip.audio
-                .as_ref()
-                .is_some_and(|a| a.media.pcm.is_none() && a.media == *source)
-        };
+        let missing =
+            |clip: &super::Clip| clip.recordings().any(|a| a.pcm.is_none() && a == source);
         let mut found = false;
         for track in &mut self.tracks {
             if !track.clips.iter().any(|clip| missing(clip)) {
@@ -24,8 +44,12 @@ impl super::Project {
             }
             for clip in &mut Arc::make_mut(track).clips {
                 if missing(clip) {
-                    let audio = Arc::make_mut(clip).audio.as_mut().unwrap();
-                    Arc::make_mut(audio).media.pcm = source.pcm.clone();
+                    for media in Arc::make_mut(clip)
+                        .recordings_mut()
+                        .filter(|m| m.pcm.is_none() && *m == source)
+                    {
+                        media.pcm = source.pcm.clone();
+                    }
                     found = true;
                 }
             }
@@ -46,6 +70,8 @@ pub struct Pcm {
     /// Analysis always describes the original file, even at a different output rate.
     pub rhythm: Arc<Rhythm>,
     pub(crate) original: Option<Arc<Pcm>>,
+    /// The journal releases the encoded bytes after syncing the immutable file.
+    pub(crate) pending: Option<Arc<std::sync::Mutex<Vec<u8>>>>,
 }
 
 impl Pcm {
@@ -56,6 +82,7 @@ impl Pcm {
             rhythm,
             peaks: Peaks::new(&samples),
             original: None,
+            pending: None,
             samples,
         }
     }
@@ -66,6 +93,7 @@ impl Pcm {
             peaks: Peaks::new(&samples),
             rhythm: original.rhythm.clone(),
             original: Some(original),
+            pending: None,
             samples,
         }
     }
@@ -116,12 +144,72 @@ impl MediaRef {
         Ok(())
     }
 
+    /// Adjacent comp selections share one rounded source boundary.
+    pub(crate) fn frames_at_tick(&self, tick: u32, len: u32) -> usize {
+        ((u128::from(tick) * u128::from(self.frames) + u128::from(len / 2)) / u128::from(len))
+            as usize
+    }
+
     pub fn at_rate(&self, frame: u64, rate: u32) -> usize {
         let from = u128::from(self.sample_rate.max(1));
         let scaled = (u128::from(frame) * u128::from(rate) + from / 2) / from;
         // Preserve the last frame of a nonempty file shorter than half an output frame.
         let min = usize::from(frame > 0 && frame == self.frames);
         usize::try_from(scaled).unwrap_or(usize::MAX).max(min)
+    }
+}
+
+/// The part of the tempo map that was heard while this audio was recorded.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct TakeTiming {
+    pub bpm: f64,
+    pub changes: Vec<super::TempoChange>,
+}
+
+impl TakeTiming {
+    pub(crate) fn at(project: &super::Project, start: u32, len: u32) -> Self {
+        Self::range(&project.tempo_changes, project.tempo.bpm, start, len)
+    }
+
+    pub(crate) fn slice(&self, start: u32, len: u32) -> Self {
+        Self::range(&self.changes, self.bpm, start, len)
+    }
+
+    fn range(map: &[super::TempoChange], base: f64, start: u32, len: u32) -> Self {
+        let bpm = super::tempo::tempo_at(map, base, f64::from(start));
+        let mut changes = Vec::new();
+        for change in map.iter().filter(|c| c.tick > start) {
+            let tick = change.tick - start;
+            if tick >= len && !change.ramp {
+                break;
+            }
+            changes.push(super::TempoChange { tick, ..*change });
+            if tick >= len {
+                break;
+            }
+        }
+        Self { bpm, changes }
+    }
+
+    pub(crate) fn seconds(&self, ticks: f64) -> f64 {
+        super::tempo::seconds_between(&self.changes, self.bpm, 0., ticks)
+    }
+
+    pub(crate) fn fraction(&self, at: f64, len: u32) -> f64 {
+        self.seconds(at.clamp(0., f64::from(len))) / self.seconds(f64::from(len))
+    }
+
+    pub(crate) fn valid(&self) -> bool {
+        (20.0..=400.0).contains(&self.bpm)
+            && self
+                .changes
+                .iter()
+                .all(|c| c.tick > 0 && (20.0..=400.0).contains(&c.bpm))
+            && self
+                .changes
+                .iter()
+                .map(|c| c.tick)
+                .is_sorted_by(|a, b| a < b)
     }
 }
 

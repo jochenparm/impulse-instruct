@@ -2109,3 +2109,146 @@ fn ci_audio_input_monitor() {
         (!a.has_microphone_stream()).then_some(())
     });
 }
+
+#[test]
+#[ignore = "private microphone, punch, original takes and a saved audio comp"]
+fn ci_audio_record_takes() {
+    use crate::sound;
+    use std::fs;
+    let app = App::start(Opts {
+        private_midi: true,
+        ..Default::default()
+    });
+    app.fullscreen();
+    let click = |id: &str| app.click(&app.by_id(id));
+    click("view.timeline");
+    command(&app, json!({"cmd":"set_tempo","bpm":120}));
+    for id in 0..2 {
+        command(
+            &app,
+            json!({"cmd":"add_audio_track","name":format!("Voice {id}")}),
+        );
+        command(
+            &app,
+            json!({"cmd":"set_audio_input","track":id,"input":{"device":"alsa:pulse","channel":1,"monitor":"off"}}),
+        );
+        command(&app, json!({"cmd":"arm_track","track":id,"armed":true}));
+    }
+    app.until("microphone open", 5., |a| {
+        a.has_microphone_stream().then_some(())
+    });
+    command(
+        &app,
+        json!({"cmd":"set_loop_region","region":{"start":3840,"end":7680}}),
+    );
+    app.until("brace ready", 5., |a| {
+        (a.tree().by_id("timeline.loop.enabled")?.toggled == Some(true)).then_some(())
+    });
+    for id in ["timeline.punch.in", "timeline.punch.out"] {
+        click(id);
+        app.until(id, 5., |a| {
+            (a.tree().by_id(id)?.toggled == Some(true)).then_some(())
+        });
+    }
+    click("transport.record_timeline");
+    app.by_id("timeline.record.0.1");
+    app.speak(&sound::sine(220., 0.4));
+    for (n, freq) in [(1, 440.), (2, 660.)] {
+        let label = format!("Take {n} · Recording");
+        app.until(&label, 6., |a| {
+            let tree = a.tree();
+            for track in 0..2 {
+                if tree
+                    .by_id(&format!("timeline.record.{track}.{n}"))?
+                    .name()?
+                    != label
+                {
+                    return None;
+                }
+            }
+            Some(())
+        });
+        app.speak(&sound::sine(freq, 0.65));
+    }
+    app.shot("recording-audio");
+    click("transport.stop");
+    let tracks = |a: &App| a.get("/api/project").1["project"]["tracks"].clone();
+    let recorded = app.until("both tracks have two audio takes", 8., |a| {
+        let t = tracks(a);
+        for id in 0..2 {
+            if t[id]["clips"][0]["comp"]["takes"].as_array()?.len() != 2 {
+                return None;
+            }
+        }
+        Some(t)
+    });
+    let dir = app.dir.join("data/projects");
+    let samples = |media: &serde_json::Value| {
+        let sha = media["sha256"].as_str().unwrap();
+        let file = app.until("synced recording", 5., |_| {
+            fs::read_dir(&dir)
+                .ok()?
+                .flatten()
+                .map(|e| e.path().join("media").join(format!("{sha}.wav")))
+                .find(|p| p.is_file())
+        });
+        let bytes = fs::read(file).unwrap();
+        assert_eq!(&bytes[..4], b"RIFF");
+        let rate = u32::from_le_bytes(bytes[24..28].try_into().unwrap());
+        let (stereo, remainder) = bytes[44..].as_chunks::<8>();
+        assert!(remainder.is_empty());
+        let frames = stereo
+            .iter()
+            .map(|p| f32::from_le_bytes(p[..4].try_into().unwrap()))
+            .collect::<Vec<_>>();
+        assert_eq!(frames.len(), 2 * rate as usize);
+        (frames, rate)
+    };
+    for id in 0..2 {
+        assert_eq!(recorded[id]["timeline"][0]["start"], 3840);
+        let clip = &recorded[id]["clips"][0];
+        let takes = &clip["comp"]["takes"];
+        for (i, pitch) in [(0, 440.), (1, 660.)] {
+            let (pcm, rate) = samples(&takes[i]["audio"]);
+            let hz = sound::pitch_hz(sound::loudest(&pcm, 9600), rate).unwrap();
+            assert!((hz - pitch).abs() < 5., "{hz}");
+        }
+        assert_eq!(clip["audio"]["media"], takes[1]["audio"]);
+    }
+    app.key("ctrl+z");
+    app.until("one Undo removes both audio parts", 5., |a| {
+        let t = tracks(a);
+        (0..2)
+            .all(|i| t[i]["clips"].as_array().is_some_and(Vec::is_empty))
+            .then_some(())
+    });
+    app.key("ctrl+shift+z");
+    app.until("recovered both audio parts", 5., |a| {
+        (tracks(a) == recorded).then_some(())
+    });
+    let clip = &recorded[0]["clips"][0];
+    command(
+        &app,
+        json!({"cmd":"pick_take","clip":clip["id"],"take":1,"from":0,"to":1920}),
+    );
+    let assembled = tracks(&app);
+    let (pcm, rate) = samples(&assembled[0]["clips"][0]["audio"]["media"]);
+    let hz = sound::pitch_hz(sound::loudest(&pcm, 9600), rate).unwrap();
+    assert!((hz - 440.).abs() < 5., "{hz}");
+    app.shot("audio-takes");
+    let (status, result) = app.post(
+        "/api/projects/checkpoint",
+        json!({"name":"Both microphones"}),
+    );
+    assert_eq!(status, 200, "{result}");
+    app.restart();
+    assert_eq!(tracks(&app), assembled);
+    command(
+        &app,
+        json!({"cmd":"delete_take","clip":clip["id"],"take":2}),
+    );
+    assert_eq!(
+        tracks(&app)[0]["clips"][0]["audio"]["media"],
+        clip["comp"]["takes"][0]["audio"]
+    );
+}

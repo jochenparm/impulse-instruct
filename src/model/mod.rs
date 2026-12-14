@@ -159,6 +159,10 @@ pub struct Clip {
 }
 
 impl Clip {
+    pub fn has_takes(&self) -> bool {
+        self.comp.is_some()
+    }
+
     pub(crate) fn same_instance(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.allocation, &other.allocation)
     }

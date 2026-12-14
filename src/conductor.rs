@@ -3271,6 +3271,24 @@ impl Conductor {
         let mut before = session.clone();
         let knobs = self.check_plugins(tx, &mut before.project, gesture_start)?;
         let mut applied = apply_tx(session.clone(), tx, at_tick)?;
+        if tx.cmds.iter().any(|c| {
+            matches!(
+                c,
+                Command::RecordScene { scene: Some(_) }
+                    | Command::RecordTimeline { start: Some(_) }
+            )
+        }) {
+            let session = &applied.session;
+            for (&id, source) in &session.perf.arming.audio {
+                if session.perf.armed(id) {
+                    let track = session.project.track(id).ok_or(Refusal::NoTrack(id))?;
+                    self.shared
+                        .inputs
+                        .recording(track, source)
+                        .map_err(Refusal::Invalid)?;
+                }
+            }
+        }
         if expect.is_some_and(|ids| ids != applied.created) {
             return Err(Refusal::Invalid(IDS_MOVED.into()));
         }
@@ -3851,6 +3869,9 @@ impl Conductor {
                 km_ipc::handover::now_ns()
             };
         }
+        self.shared
+            .recording
+            .transition(&current.session.perf, &view.session.perf, Instant::now());
         *current = Arc::new(view);
     }
 }

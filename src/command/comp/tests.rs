@@ -675,3 +675,236 @@ fn take_edits_follow_clip_locks_and_ownership_and_the_player_can_see_the_pass_nu
     let text = summarize(&s.project, &s.perf, Some(TRACK));
     assert!(text.contains("takes 1, 3") && text.contains("take 1 at ticks 20..50"));
 }
+
+#[test]
+fn audio_takes_share_one_reversible_edit_and_use_half_open_source_ranges() {
+    use crate::model::{TakeId, audio::MediaRef};
+    let pass = |v: f32| MediaRef::recorded(48000, vec![[v, -v]; 10]).unwrap();
+    let command = |takes| Command::RecordAudioTakes {
+        timing: None,
+        track: TRACK,
+        name: "Lead".into(),
+        len: 4,
+        takes,
+    };
+    let newest = pass(0.75);
+    let first = pass(0.25);
+    let setup = Command::AddAudioTrack {
+        name: "Voice".into(),
+        role: None,
+    };
+    let recorded = apply_tx(
+        Session::default(),
+        &transaction(vec![
+            setup.clone(),
+            command(vec![first.clone(), newest.clone()]),
+        ]),
+        0,
+    )
+    .unwrap()
+    .session;
+    let clip = |session: &Session| session.project.clip(CLIP).unwrap().1.clone();
+    assert_eq!(clip(&recorded).audio.as_ref().unwrap().media, newest);
+    let select = Command::PickTake {
+        clip: CLIP,
+        take: TakeId(1),
+        from: 1,
+        to: 3,
+    };
+    let mixed = apply(recorded.clone(), &select, &Author::User, 0)
+        .unwrap()
+        .0;
+    let current = clip(&mixed);
+    let media = &current.audio.as_ref().unwrap().media;
+    let samples = &media.pcm().unwrap().samples;
+    assert_eq!(samples[0..3], [[0.75, -0.75]; 3]);
+    assert_eq!(samples[3..8], [[0.25, -0.25]; 5]);
+    assert_eq!(samples[8..], [[0.75, -0.75]; 2]);
+    assert_eq!(clip(&recorded).audio.as_ref().unwrap().media, newest);
+    let content = Content::of(&mixed.project, &mixed.perf, vec![]);
+    let restored = folder::read(&folder::files(&content).unwrap()).unwrap();
+    assert_eq!(restored, content);
+    let deleted = apply(
+        mixed.clone(),
+        &Command::DeleteTake {
+            clip: CLIP,
+            take: TakeId(2),
+        },
+        &Author::User,
+        0,
+    )
+    .unwrap()
+    .0;
+    assert_eq!(clip(&deleted).audio.as_ref().unwrap().media, first);
+    let flat = apply(
+        mixed,
+        &Command::FlattenComp { clip: CLIP },
+        &Author::User,
+        0,
+    )
+    .unwrap()
+    .0;
+    assert!(!clip(&flat).has_takes());
+    assert_eq!(clip(&flat).audio.as_ref().unwrap().media, *media);
+    let short = MediaRef::recorded(48000, vec![[0.; 2]; 9]).unwrap();
+    assert!(
+        apply_tx(
+            Session::default(),
+            &transaction(vec![setup, command(vec![first, short])]),
+            0
+        )
+        .is_err()
+    );
+    assert!(apply(track(), &command(vec![newest]), &Author::User, 0).is_err());
+}
+
+fn audio_passes() -> Session {
+    let tracks = Command::AddAudioTrack {
+        name: "Voice".into(),
+        role: None,
+    };
+    let pass = |v: f32| crate::model::audio::MediaRef::recorded(48000, vec![[v, -v]; 10]).unwrap();
+    let record = Command::RecordAudioTakes {
+        timing: None,
+        track: TRACK,
+        name: "Lead".into(),
+        len: 4,
+        takes: vec![pass(0.25), pass(0.75)],
+    };
+    apply_tx(Session::default(), &transaction(vec![tracks, record]), 0)
+        .unwrap()
+        .session
+}
+
+#[test]
+fn recording_over_a_playing_audio_slot_requires_explicit_replace() {
+    use crate::model::{AudioInput, RecordSettings, SceneId};
+    let scene = SceneId(2);
+    let s = apply_tx(
+        audio_passes(),
+        &transaction(vec![
+            Command::FlattenComp { clip: CLIP },
+            Command::AddScene {
+                name: "Voices".into(),
+            },
+            Command::SetSceneClip {
+                scene,
+                track: TRACK,
+                clip: Some(CLIP),
+            },
+            Command::SetAudioInput {
+                track: TRACK,
+                input: Some(AudioInput {
+                    device: "Mic".into(),
+                    channel: 1,
+                    stereo: false,
+                    monitor: Default::default(),
+                }),
+            },
+            Command::ArmTrack {
+                track: TRACK,
+                armed: true,
+            },
+            Command::LaunchScene { scene },
+        ]),
+        0,
+    )
+    .unwrap()
+    .session;
+    let record = Command::RecordScene { scene: Some(scene) };
+    assert!(
+        matches!(apply(s.clone(),&record,&Author::User,0),Err(crate::command::Refusal::Invalid(reason)) if reason.contains("Replace"))
+    );
+    let replace = apply(
+        s,
+        &Command::SetRecordSettings {
+            settings: RecordSettings {
+                grid: None,
+                replace: true,
+            },
+        },
+        &Author::User,
+        0,
+    )
+    .unwrap()
+    .0;
+    let pass = apply(replace, &record, &Author::User, 0).unwrap().0;
+    assert_eq!(
+        pass.perf.scene_pass.as_ref().unwrap().new_clip_bar,
+        Some(pass.project.tempo.bar_ticks())
+    );
+}
+
+#[test]
+fn no_edit_can_promote_a_missing_audio_take() {
+    use std::sync::Arc;
+    let mut s = audio_passes();
+    let track = Arc::make_mut(&mut s.project.tracks[0]);
+    let c = Arc::make_mut(&mut track.clips[0]);
+    Arc::make_mut(c.comp.as_mut().unwrap()).takes[0]
+        .audio
+        .as_mut()
+        .unwrap()
+        .pcm = None;
+    assert!(apply(s.clone(), &delete(2), &Author::User, 0).is_err());
+    assert!(apply(s.clone(), &pick(1, 1, 2), &Author::User, 0).is_err());
+    assert!(apply(s.clone(), &hear(Some(1)), &Author::User, 0).is_err());
+    assert!(apply(s, &delete(1), &Author::User, 0).is_ok());
+}
+
+#[test]
+fn audition_uses_the_original_audio_take_before_clip_edits() {
+    use crate::sequencer::render::compile_playback;
+    use std::sync::Arc;
+    let mut s = apply(audio_passes(), &hear(Some(1)), &Author::User, 0)
+        .unwrap()
+        .0;
+    let original = compile_playback(&s.project, &s.perf, None).tracks[0]
+        .audio
+        .clone();
+    assert!(original.is_some());
+    let track = Arc::make_mut(&mut s.project.tracks[0]);
+    let clip = Arc::make_mut(&mut track.clips[0]);
+    let audio = Arc::make_mut(clip.audio.as_mut().unwrap());
+    audio.reverse = true;
+    audio.start = 1;
+    assert_eq!(
+        original,
+        compile_playback(&s.project, &s.perf, None).tracks[0].audio
+    );
+}
+
+#[test]
+fn cuts_keep_the_recorded_timing_across_a_ramp_even_if_the_song_tempo_changes() {
+    use crate::model::{TempoChange, audio::TakeTiming};
+    use std::sync::Arc;
+    let mut s = audio_passes();
+    s.project.tempo.bpm = 120.;
+    s.project.tempo_changes = vec![TempoChange {
+        tick: 4,
+        bpm: 30.,
+        ramp: true,
+    }];
+    let timing = TakeTiming::at(&s.project, 0, 4);
+    let at = (timing.fraction(2., 4) * 10.).round() as usize;
+    assert_eq!(at, 3);
+    let track = Arc::make_mut(&mut s.project.tracks[0]);
+    let c = Arc::make_mut(&mut track.clips[0]);
+    Arc::make_mut(c.comp.as_mut().unwrap()).timing = Some(timing);
+    s.project.tempo_changes.clear();
+    let s = edit(s, pick(1, 0, 2));
+    let samples = &s
+        .project
+        .clip(CLIP)
+        .unwrap()
+        .1
+        .audio
+        .as_ref()
+        .unwrap()
+        .media
+        .pcm()
+        .unwrap()
+        .samples;
+    assert_eq!(samples[at - 1], [0.25, -0.25]);
+    assert_eq!(samples[at], [0.75, -0.75]);
+}

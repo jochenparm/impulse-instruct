@@ -30,3 +30,25 @@ pub fn hz_to_midi(hz: f32) -> f32 {
 pub fn midi_to_hz(note: f32) -> f32 {
     A4_HZ * 2.0_f32.powf((note - A4_MIDI) / 12.0)
 }
+
+/// The project recorder and offline renders share an IEEE float stereo format.
+pub(crate) fn stereo_header(sample_rate: u32, frames: usize) -> Option<Vec<u8>> {
+    let data = u32::try_from(frames.checked_mul(8)?).ok()?;
+    let size = data.checked_add(36)?;
+    let byte_rate = sample_rate.checked_mul(8)?;
+    let mut header = Vec::with_capacity(44);
+    header.extend_from_slice(b"RIFF");
+    header.extend_from_slice(&size.to_le_bytes());
+    header.extend_from_slice(b"WAVEfmt ");
+    header.extend_from_slice(&16u32.to_le_bytes());
+    // IEEE float, two channels, eight bytes a frame.
+    header.extend_from_slice(&3u16.to_le_bytes());
+    header.extend_from_slice(&2u16.to_le_bytes());
+    header.extend_from_slice(&sample_rate.to_le_bytes());
+    header.extend_from_slice(&byte_rate.to_le_bytes());
+    header.extend_from_slice(&8u16.to_le_bytes());
+    header.extend_from_slice(&32u16.to_le_bytes());
+    header.extend_from_slice(b"data");
+    header.extend_from_slice(&data.to_le_bytes());
+    Some(header)
+}
