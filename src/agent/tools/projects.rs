@@ -10,15 +10,18 @@ use crate::projects::Named;
 /// The Producer's tools for its projects, offered where there are projects.
 /// A project is always saved; checkpoints, opening, starting and
 /// duplicating one happen once the turn is over.
-pub(super) const PROJECT_TOOLS: [&str; 4] = [
+pub(super) const PROJECT_TOOLS: [&str; 6] = [
     "checkpoint_project",
     "open_project",
     "new_project",
     "duplicate_project",
+    "freeze_track",
+    "bounce_in_place",
 ];
 pub(super) const LIST_PROJECTS: &str = "list_projects";
 
-pub fn project_tools() -> [ToolDef; 5] {
+pub fn project_tools() -> [ToolDef; 7] {
+    let track = json!({"track":{"type":"integer","minimum":0}});
     let name = |what: &str| json!({ "type": "string", "description": what });
     [
         read_tool(
@@ -54,6 +57,18 @@ pub fn project_tools() -> [ToolDef; 5] {
              this turn's changes, and go on in the copy.",
             json!({ "name": name("A name no project has.") }),
             &["name"],
+        ),
+        read_tool(
+            "freeze_track",
+            "Render a track through its devices and stop those devices until unfreeze_track. Use in its own turn.",
+            track.clone(),
+            &["track"],
+        ),
+        read_tool(
+            "bounce_in_place",
+            "Replace a track's material and devices with rendered audio in one undoable edit. Use in its own turn.",
+            track,
+            &["track"],
         ),
     ]
 }
@@ -93,6 +108,27 @@ pub(super) fn project(
 ) -> Result<Value, String> {
     let projects = world.projects.ok_or("there are no project files here")?;
     let effect = match name {
+        "freeze_track" | "bounce_in_place" => {
+            if !stage.effects.is_empty() || !stage.cmds.is_empty() {
+                return Err("render a track in its own turn".into());
+            }
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Target {
+                track: crate::model::TrackId,
+            }
+            let Target { track } =
+                serde_json::from_value(args.clone().into()).map_err(|e| e.to_string())?;
+            let project = &stage.session.project;
+            crate::command::freeze::ready(project, &stage.session.perf, &stage.author, track)
+                .map_err(|why| why.to_string())?;
+            let target = project.track(track).ok_or("no such track")?.clone();
+            let replace = name == "bounce_in_place";
+            if target.frozen.is_some() && !replace {
+                return Err("the track is already frozen".into());
+            }
+            Effect::RenderTrack { target, replace }
+        }
         "checkpoint_project" | "duplicate_project"
             if stage
                 .effects

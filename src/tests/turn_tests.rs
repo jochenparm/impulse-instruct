@@ -336,8 +336,10 @@ fn no_agent_moves_through_history_and_only_the_producer_checkpoints() {
     };
     let producer_names = names([producer_tools(), project_tools().to_vec()].concat());
     let player_names = names(player_tools());
-    assert!(producer_names.iter().any(|n| n == "checkpoint_project"));
-    assert!(!player_names.iter().any(|n| n == "checkpoint_project"));
+    for tool in ["checkpoint_project", "freeze_track", "bounce_in_place"] {
+        assert!(producer_names.iter().any(|n| n == tool));
+        assert!(!player_names.iter().any(|n| n == tool));
+    }
     for moves in ["goto_step", "get_history", "undo", "redo"] {
         assert!(!producer_names.iter().any(|n| n == moves), "{moves}");
         assert!(!player_names.iter().any(|n| n == moves), "{moves}");

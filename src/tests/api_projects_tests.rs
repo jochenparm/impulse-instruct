@@ -98,6 +98,78 @@ async fn post(app: &Router, route: &str, body: Value) -> (StatusCode, Value) {
     send(app, "POST", &format!("/api/projects/{route}"), Some(body)).await
 }
 
+fn recorded_track(h: &Handle, projects: &Projects) {
+    use crate::engine::{bounce::Studio, registry::Registry};
+    use crate::model::{AudioClip, TrackId, audio::MediaRef};
+    projects.attach_renderer(Studio {
+        helper: PathBuf::new(),
+        registry: Registry::default(),
+        exports: PathBuf::new(),
+        live: None,
+    });
+    let mut audio = AudioClip::new(MediaRef::recorded(48_000, vec![[0.25, -0.5]; 400]).unwrap());
+    audio.gain = 0.5;
+    let done = h.submit(crate::command::Transaction {
+        author: Author::User,
+        label: "Voice".into(),
+        at: crate::command::At::Now,
+        cmds: vec![
+            Command::AddAudioTrack {
+                name: "Voice".into(),
+                role: None,
+            },
+            Command::AddAudioClip {
+                track: TrackId(0),
+                name: "Pass".into(),
+                len: 16,
+                audio: audio.into(),
+            },
+        ],
+    });
+    done.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn http_freeze_and_mcp_bounce_use_the_recorded_source_and_keep_undo() {
+    let (app, h, projects) = app("freeze-http");
+    recorded_track(&h, &projects);
+    let epoch = h.view().epoch();
+    let path = "/api/tracks/freeze";
+    let (status, _) = send(&app, "POST", path, Some(json!({"track":0,"epoch":epoch+1}))).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, _) = send(&app, "POST", path, Some(json!({"track":0,"path":"x"}))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, body) = send(&app, "POST", path, Some(json!({"track":0,"epoch":epoch}))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let track = || h.view().session.project.tracks[0].clone();
+    let frozen = track();
+    assert!(frozen.frozen.is_some());
+    let call = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+        "params":{"name":"bounce_in_place","arguments":{"track":0,"epoch":epoch}}});
+    let (_, response) = send(&app, "POST", "/mcp", Some(call)).await;
+    assert!(
+        response["result"]["structuredContent"]["rev"].is_u64(),
+        "{response}"
+    );
+    let bounced = track();
+    assert!(bounced.frozen.is_none());
+    let audio = bounced.clips[0].audio.as_ref().unwrap();
+    assert_eq!(audio.gain, 1.);
+    assert_eq!(audio.media.pcm().unwrap().samples[0], [0.125, -0.25]);
+    h.undo()
+        .recv_timeout(Duration::from_secs(3))
+        .unwrap()
+        .unwrap();
+    assert_eq!(track(), frozen);
+    h.undo()
+        .recv_timeout(Duration::from_secs(3))
+        .unwrap()
+        .unwrap();
+    assert!(track().frozen.is_none());
+    assert_eq!(track().clips[0].audio.as_ref().unwrap().gain, 0.5);
+    projects.close(Duration::from_secs(5)).unwrap();
+}
+
 #[tokio::test]
 async fn projects_are_named_checkpointed_and_opened_over_http() {
     let (app, conductor, projects) = app("http");
@@ -310,6 +382,46 @@ mod producer {
     }
 
     #[test]
+    fn producer_render_is_exclusive_and_cannot_follow_a_reused_track_number() {
+        let (_, h, projects) = app("freeze-producer");
+        recorded_track(&h, &projects);
+        let stage = || {
+            Stage::new(
+                h.view().session.clone(),
+                Author::Agent(crate::agent::PRODUCER.into()),
+            )
+        };
+        let mut turn = stage();
+        let (ok, msg) = tool(&mut turn, &projects, "freeze_track", json!({"track":0}));
+        assert!(ok, "{msg}");
+        assert!(!tool(&mut turn, &projects, "new_project", json!({})).0);
+        h.undo()
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap();
+        recorded_track(&h, &projects);
+        project_files(&projects, turn.effects);
+        assert!(h.view().session.project.tracks[0].frozen.is_none());
+        let mut current = stage();
+        assert!(tool(&mut current, &projects, "freeze_track", json!({"track":0})).0);
+        project_files(&projects, current.effects);
+        assert!(h.view().session.project.tracks[0].frozen.is_some());
+        let mut turn = stage();
+        assert!(
+            tool(
+                &mut turn,
+                &projects,
+                "checkpoint_project",
+                json!({"name":"Before"})
+            )
+            .0
+        );
+        let (ok, why) = tool(&mut turn, &projects, "bounce_in_place", json!({"track":0}));
+        assert!(!ok && why.contains("own turn"), "{why}");
+        projects.close(Duration::from_secs(5)).unwrap();
+    }
+
+    #[test]
     fn the_producer_checkpoints_and_switches_projects_once_its_turn_is_over() {
         let names: Vec<_> = project_tools().iter().map(|t| t.name.clone()).collect();
         assert_eq!(
@@ -319,7 +431,9 @@ mod producer {
                 "checkpoint_project",
                 "open_project",
                 "new_project",
-                "duplicate_project"
+                "duplicate_project",
+                "freeze_track",
+                "bounce_in_place"
             ]
         );
         let conductor = conductor();

@@ -45,7 +45,18 @@ static TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
         })
         .collect();
     let relative = json!({"type":"object","properties":{"epoch":{"type":"integer","minimum":0},"move_id":{"type":"integer","minimum":1}},"additionalProperties":false});
+    let render = json!({"type":"object","properties":{"track":{"type":"integer","minimum":0},"epoch":{"type":"integer","minimum":0}},"required":["track"],"additionalProperties":false});
     let extra = [
+        (
+            "freeze_track",
+            "Render a track through its devices and stop those devices until unfreeze_track. Pass the project epoch to guard against a project change.",
+            render.clone(),
+        ),
+        (
+            "bounce_in_place",
+            "Replace a track's material and devices with rendered audio in one undoable edit. Pass the project epoch to guard against a project change.",
+            render,
+        ),
         (
             "get_project",
             "Read the project, performance, and available undo and redo.",
@@ -159,6 +170,13 @@ impl Server {
                     return Err("list_projects takes no arguments".into());
                 }
                 return blocking(self.1.clone(), |p| listing(&p)).await;
+            }
+            "freeze_track" | "bounce_in_place" => {
+                let request: super::projects::Render =
+                    serde_json::from_value(Value::Object(args)).map_err(|e| e.to_string())?;
+                return request
+                    .run(&self.0, &self.1, Author::Mcp, name == "bounce_in_place")
+                    .await;
             }
             "new_project" => {
                 if !args.is_empty() {

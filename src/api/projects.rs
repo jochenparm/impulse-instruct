@@ -21,6 +21,40 @@ type Shared = Extension<Option<Projects>>;
 #[serde(deny_unknown_fields)]
 struct NewBody {}
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Render {
+    track: crate::model::TrackId,
+    epoch: Option<u64>,
+}
+
+impl Render {
+    pub(super) async fn run(
+        self,
+        conductor: &Handle,
+        projects: &Option<Projects>,
+        author: Author,
+        replace: bool,
+    ) -> Result<Value, String> {
+        let view = conductor.view();
+        if self.epoch.is_some_and(|epoch| epoch != view.epoch()) {
+            return Err(crate::conductor::REPLACED.into());
+        }
+        let track = view
+            .session
+            .project
+            .track(self.track)
+            .cloned()
+            .ok_or("no such track")?;
+        let projects = projects.as_ref().map(|p| p.in_epoch(view.epoch()));
+        blocking(projects, move |p| {
+            let rev = p.render_track(&track, replace, author)?;
+            Ok(json!({"rev":rev}))
+        })
+        .await
+    }
+}
+
 /// The projects and what is open: the same for HTTP and MCP.  Blocking.
 pub(super) fn listing(projects: &Projects) -> Result<Value, String> {
     Ok(json!({ "current": projects.status(), "projects": projects.list()? }))
@@ -156,6 +190,21 @@ async fn post_rename(
     .await
 }
 
+async fn post_render<const REPLACE: bool>(
+    State(conductor): State<Handle>,
+    Extension(projects): Shared,
+    body: Bytes,
+) -> Response {
+    match parse::<Render>(&body, false) {
+        Ok(body) => reply(
+            body.run(&conductor, &projects, Author::Api, REPLACE)
+                .await
+                .map_err(|why| (StatusCode::CONFLICT, why)),
+        ),
+        Err(why) => bad_request(why),
+    }
+}
+
 /// The project routes, for the guarded router.
 pub fn routes(projects: Option<Projects>) -> Router<Handle> {
     Router::new()
@@ -165,5 +214,7 @@ pub fn routes(projects: Option<Projects>) -> Router<Handle> {
         .route("/api/projects/checkpoint", post(post_checkpoint))
         .route("/api/projects/duplicate", post(post_duplicate))
         .route("/api/projects/rename", post(post_rename))
+        .route("/api/tracks/freeze", post(post_render::<false>))
+        .route("/api/tracks/bounce-in-place", post(post_render::<true>))
         .layer(Extension(projects))
 }

@@ -270,6 +270,10 @@ pub enum Effect {
     DuplicateProject {
         name: String,
     },
+    RenderTrack {
+        target: Arc<Track>,
+        replace: bool,
+    },
 }
 
 /// A turn's private copy of the session and what the turn did to it.
@@ -742,6 +746,13 @@ fn write(
         return Err(
             "only the user may lock, unlock, route MIDI, bind controllers and arm tracks".into(),
         );
+    }
+    if stage
+        .effects
+        .iter()
+        .any(|e| matches!(e, Effect::RenderTrack { .. }))
+    {
+        return Err("render a track in its own turn".into());
     }
     let replaces = |e: &Effect| {
         matches!(

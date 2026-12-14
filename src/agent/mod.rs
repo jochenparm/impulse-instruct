@@ -274,6 +274,14 @@ pub(crate) fn project_files(projects: &crate::projects::Handle, files: Vec<Effec
                 format!("duplicate the project as \"{name}\""),
                 projects.duplicate(&name, author.clone()),
             ),
+            Effect::RenderTrack { target, replace } => (
+                format!(
+                    "{} {}",
+                    if replace { "bounce" } else { "freeze" },
+                    target.name
+                ),
+                projects.render_track(&target, replace, author.clone()),
+            ),
             _ => continue,
         };
         match done {
