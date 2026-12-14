@@ -2195,8 +2195,10 @@ fn ci_audio_record_takes() {
         let bytes = fs::read(file).unwrap();
         assert_eq!(&bytes[..4], b"RIFF");
         let rate = u32::from_le_bytes(bytes[24..28].try_into().unwrap());
-        let frames = bytes[44..]
-            .chunks_exact(8)
+        let (stereo, remainder) = bytes[44..].as_chunks::<8>();
+        assert!(remainder.is_empty());
+        let frames = stereo
+            .iter()
             .map(|p| f32::from_le_bytes(p[..4].try_into().unwrap()))
             .collect::<Vec<_>>();
         assert_eq!(frames.len(), 2 * rate as usize);

@@ -777,6 +777,65 @@ fn audio_passes() -> Session {
 }
 
 #[test]
+fn recording_over_a_playing_audio_slot_requires_explicit_replace() {
+    use crate::model::{AudioInput, RecordSettings, SceneId};
+    let scene = SceneId(2);
+    let s = apply_tx(
+        audio_passes(),
+        &transaction(vec![
+            Command::FlattenComp { clip: CLIP },
+            Command::AddScene {
+                name: "Voices".into(),
+            },
+            Command::SetSceneClip {
+                scene,
+                track: TRACK,
+                clip: Some(CLIP),
+            },
+            Command::SetAudioInput {
+                track: TRACK,
+                input: Some(AudioInput {
+                    device: "Mic".into(),
+                    channel: 1,
+                    stereo: false,
+                    monitor: Default::default(),
+                }),
+            },
+            Command::ArmTrack {
+                track: TRACK,
+                armed: true,
+            },
+            Command::LaunchScene { scene },
+        ]),
+        0,
+    )
+    .unwrap()
+    .session;
+    let record = Command::RecordScene { scene: Some(scene) };
+    assert!(
+        matches!(apply(s.clone(),&record,&Author::User,0),Err(crate::command::Refusal::Invalid(reason)) if reason.contains("Replace"))
+    );
+    let replace = apply(
+        s,
+        &Command::SetRecordSettings {
+            settings: RecordSettings {
+                grid: None,
+                replace: true,
+            },
+        },
+        &Author::User,
+        0,
+    )
+    .unwrap()
+    .0;
+    let pass = apply(replace, &record, &Author::User, 0).unwrap().0;
+    assert_eq!(
+        pass.perf.scene_pass.as_ref().unwrap().new_clip_bar,
+        Some(pass.project.tempo.bar_ticks())
+    );
+}
+
+#[test]
 fn no_edit_can_promote_a_missing_audio_take() {
     use std::sync::Arc;
     let mut s = audio_passes();
