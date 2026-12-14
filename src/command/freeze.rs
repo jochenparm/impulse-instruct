@@ -40,9 +40,36 @@ fn instrument_lanes(t: &Track) -> impl Iterator<Item = &Arc<crate::model::Timeli
         .filter(|l| matches!(l.target, LaneTarget::Parameter { .. }))
 }
 
-/// Include indirect edits such as reassigning an insert's sidechain on another strip.
-pub(super) fn guard(before: &Project, after: &Project) -> Result<(), Refusal> {
-    for old in before.tracks.iter().filter(|t| t.frozen.is_some()) {
+// Hold just the locked material across an edit, including indirect changes to a
+// device's sidechain or modulation. Projects without freezes allocate nothing.
+pub(super) struct Locked {
+    track: Arc<Track>,
+    modulation: Vec<crate::model::Modulation>,
+}
+
+pub(super) fn locked(project: &Project) -> Vec<Locked> {
+    project
+        .tracks
+        .iter()
+        .filter(|t| t.frozen.is_some())
+        .map(|t| Locked {
+            track: t.clone(),
+            modulation: project
+                .modulators
+                .iter()
+                .filter(|m| m.track == t.id)
+                .cloned()
+                .collect(),
+        })
+        .collect()
+}
+
+pub(super) fn guard(locked: &[Locked], after: &Project) -> Result<(), Refusal> {
+    for Locked {
+        track: old,
+        modulation,
+    } in locked
+    {
         let Some(new) = after.track(old.id).filter(|t| t.frozen.is_some()) else {
             continue;
         };
@@ -60,10 +87,8 @@ pub(super) fn guard(before: &Project, after: &Project) -> Result<(), Refusal> {
             || old.clips != new.clips
             || old.timeline != new.timeline
             || instrument_lanes(old).ne(instrument_lanes(new))
-            || before
-                .modulators
+            || modulation
                 .iter()
-                .filter(|m| m.track == old.id)
                 .ne(after.modulators.iter().filter(|m| m.track == old.id))
         {
             return invalid(format!(

@@ -35,6 +35,65 @@ fn play(s: &Session, ticks: u64) -> Rendered {
 }
 
 #[test]
+fn shared_clips_cannot_silently_change_their_sidechain() {
+    use crate::model::{Scene, SceneId, mixer::Sidechain};
+    let Some((helper, plugin)) = fixtures() else {
+        return;
+    };
+    let studio = Studio {
+        helper,
+        registry: Registry::with(vec![sine_entry(plugin.clone()), delay_entry(plugin)]),
+        exports: PathBuf::new(),
+        live: None,
+    };
+    let mut s = song(2, vec![note(0, 8, 64)], Some(0));
+    for t in &mut s.project.tracks {
+        Arc::make_mut(&mut Arc::make_mut(t).clips[0]).len = 16;
+    }
+    let key = TrackId(1);
+    let target = s.project.tracks[0].clips[0].id;
+    Arc::make_mut(&mut s.project.tracks[0]).inserts[0].sidechain = Some(Sidechain {
+        source: StripRef::Track { track: key },
+        enabled: true,
+    });
+    let t = Arc::make_mut(&mut s.project.tracks[1]);
+    let first = t.clips[0].id;
+    let mut other = t.clips[0].as_ref().clone();
+    other.id = ClipId(10);
+    other.notes = Arc::default();
+    t.clips.push(Arc::new(other));
+    s.project.next_id = 13;
+    for (id, clip) in [(11, first), (12, ClipId(10))] {
+        s.project.scenes.push(Arc::new(Scene {
+            id: SceneId(id),
+            allocation: Arc::default(),
+            name: format!("Scene {id}"),
+            clips: [(TRACK, target), (key, clip)].into(),
+        }));
+    }
+    let result = render_track(&s, TRACK, &studio, RATE, vec![]);
+    assert!(matches!(result,Err(why) if why.contains("sidechain")));
+    Arc::make_mut(&mut s.project.scenes[1])
+        .clips
+        .insert(key, first);
+    assert!(render_track(&s, TRACK, &studio, RATE, vec![]).is_ok());
+    // An upstream frozen render can be absent while the target remains available.
+    let mut media = crate::model::audio::MediaRef::recorded(RATE, vec![[1.; 2]; 400]).unwrap();
+    media.pcm = None;
+    let audio = Arc::new(crate::model::AudioClip::new(media));
+    Arc::make_mut(&mut s.project.tracks[1]).frozen = Some(Arc::new(Frozen {
+        allocation: Arc::default(),
+        clips: [(first, audio.clone()), (ClipId(10), audio)].into(),
+        timeline: None,
+    }));
+    check::check(&s.project).unwrap();
+    let result = render_track(&s, TRACK, &studio, RATE, vec![]);
+    assert!(matches!(result,Err(why) if why.contains("missing sidechain")));
+    Arc::make_mut(&mut s.project.tracks[0]).inserts[0].bypass = true;
+    assert!(render_track(&s, TRACK, &studio, RATE, vec![]).is_ok());
+}
+
+#[test]
 fn freeze_keeps_the_mix_live_and_releases_the_original_instrument_and_inserts() {
     let mut s = song(1, vec![note(0, 8, 64)], Some(0));
     let t = Arc::make_mut(&mut s.project.tracks[0]);

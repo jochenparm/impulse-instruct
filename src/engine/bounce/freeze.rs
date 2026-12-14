@@ -6,10 +6,98 @@ use crate::model::{
     Active, AudioClip, Frozen, LaneTarget, SongTransport, TimelinePrint, TrackId, audio::MediaRef,
     tempo,
 };
-use std::collections::BTreeMap;
+use crate::model::{ClipId, Performance, Project, StripRef};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-const RELEASE: f32 = 2.0;
+// Follow only audible signal paths back to the tracks that can drive this
+// track's processors. Groups and returns can themselves be keys.
+fn inputs(project: &Project, target: TrackId) -> Result<BTreeSet<TrackId>, String> {
+    let mut needed = BTreeSet::from([StripRef::Track { track: target }]);
+    let mut sources = BTreeSet::new();
+    for strip in project.signal_layers()?.into_iter().rev().flatten() {
+        if let StripRef::Track { track } = strip {
+            let t = project.track(track).ok_or("missing sidechain source")?;
+            if !needed.contains(&strip)
+                && !t
+                    .parent
+                    .is_some_and(|track| needed.contains(&StripRef::Track { track }))
+                && !t
+                    .sends
+                    .iter()
+                    .any(|s| needed.contains(&StripRef::Bus { bus: s.bus }))
+            {
+                continue;
+            }
+            if track != target && !t.is_group() {
+                sources.insert(track);
+            }
+            if t.frozen.is_some() {
+                continue;
+            }
+        } else if !needed.contains(&strip) {
+            continue;
+        }
+        for insert in project.inserts(strip).unwrap_or_default() {
+            if let Some(key) = insert.sidechain
+                && key.enabled
+                && !insert.bypass
+            {
+                needed.insert(key.source);
+            }
+        }
+    }
+    Ok(sources)
+}
+
+fn check_inputs(
+    project: &Project,
+    sources: &BTreeSet<TrackId>,
+    target: TrackId,
+    clip: Option<ClipId>,
+    perf: &Performance,
+) -> Result<(), String> {
+    for &track in sources {
+        let t = project.track(track).ok_or("missing sidechain source")?;
+        let absent = |id: ClipId| {
+            t.clips
+                .iter()
+                .find(|c| c.id == id)
+                .is_none_or(|c| t.playback_audio(c).is_some_and(|a| a.media.pcm().is_none()))
+        };
+        let missing = if let Some(id) = clip {
+            let mut selected = project
+                .scenes
+                .iter()
+                .filter(|s| s.clips.get(&target) == Some(&id))
+                .map(|s| s.clips.get(&track).copied());
+            let first = selected.next().flatten();
+            if selected.any(|c| c != first) {
+                return Err(format!(
+                    "This clip uses different sidechain clips from {} across Scenes. Duplicate it before rendering.",
+                    t.name
+                ));
+            }
+            first
+                .or_else(|| perf.active.get(&track).map(|a| a.clip))
+                .is_some_and(absent)
+        } else if let Some(frozen) = &t.frozen {
+            frozen
+                .timeline
+                .as_ref()
+                .is_some_and(|p| p.audio.media.pcm().is_none())
+        } else {
+            t.timeline.iter().any(|p| absent(p.clip))
+        };
+        if missing {
+            return Err(format!(
+                "Locate the missing sidechain audio on {} before rendering.",
+                t.name
+            ));
+        }
+    }
+    Ok(())
+}
 
 pub(crate) fn render_track(
     source: &Session,
@@ -19,6 +107,16 @@ pub(crate) fn render_track(
     seeds: Vec<Seed>,
 ) -> Result<Arc<Frozen>, String> {
     let owner = source.project.track(track).ok_or("the track is gone")?;
+    let keys = inputs(&source.project, track)?;
+    if !keys.is_empty() {
+        let check = |clip| check_inputs(&source.project, &keys, track, clip, &source.perf);
+        if !owner.timeline.is_empty() {
+            check(None)?;
+        }
+        for clip in &owner.clips {
+            check(Some(clip.id))?;
+        }
+    }
     let mut session = source.clone();
     session.perf = Default::default();
     for t in &mut session.project.tracks {
@@ -69,7 +167,7 @@ pub(crate) fn render_track(
 
     let timeline = if let Some(last) = owner.timeline.last() {
         job.to = u64::from(last.end());
-        job.tail = RELEASE;
+        job.tail = super::TAIL;
         job.session.perf.song = Some(SongTransport {
             timeline: true,
             ..Default::default()
@@ -78,7 +176,7 @@ pub(crate) fn render_track(
         // Do not extend the arrangement with silent padding.
         let end = frames
             .len()
-            .saturating_sub((rate as f32 * RELEASE) as usize);
+            .saturating_sub((rate as f32 * super::TAIL) as usize);
         let release = frames[end..]
             .iter()
             .rposition(|f| f[0] != 0. || f[1] != 0.)

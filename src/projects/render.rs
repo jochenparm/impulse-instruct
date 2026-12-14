@@ -24,6 +24,11 @@ impl Handle {
         replace: bool,
         author: Author,
     ) -> Result<u64, String> {
+        let _render = self
+            .0
+            .rendering
+            .try_lock()
+            .map_err(|_| "another track is rendering")?;
         let track = target.id;
         let handle = &self.0.conductor;
         let view = handle.view();
@@ -54,7 +59,7 @@ impl Handle {
                 return Err(CHANGED.into());
             }
             let seeds = self.active().journal.states_at(rev)?.states;
-            (captured.map(|c| c.sequence), seeds)
+            (captured.map(|c| (c.engine_instance, c.sequence)), seeds)
         };
         let render = if let Some(print) = &target.frozen {
             if !replace {
@@ -70,10 +75,17 @@ impl Handle {
         let (current, seal) = self.capture(CaptureAt::CursorMove, lifecycle::WAIT)?;
         if current.epoch() != epoch
             || current.session.project.rev != rev
-            || seal.as_ref().map(|s| s.sequence) != sequence
-            || seal
-                .as_ref()
-                .is_some_and(|s| s.states.iter().any(|seed| !seeds.contains(seed)))
+            || seal.as_ref().map(|s| (s.engine_instance, s.sequence)) != sequence
+            || seal.as_ref().is_some_and(|s| {
+                s.states.iter().any(|seed| !seeds.contains(seed))
+                    || seeds.iter().any(|seed| {
+                        !s.states.contains(seed)
+                            && !s
+                                .unavailable
+                                .iter()
+                                .any(|(slot, plugin)| *slot == seed.0 && *plugin == seed.1)
+                    })
+            })
         {
             return Err(CHANGED.into());
         }
