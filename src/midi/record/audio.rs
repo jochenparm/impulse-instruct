@@ -255,13 +255,11 @@ impl Audio {
                     .collect()
             }
             Destination::Scene(pass) => {
+                let bar = pass.new_clip_bar.unwrap_or(1);
                 let played = end
                     .saturating_sub(self.origin)
-                    .min(u64::from(crate::command::MAX_CLIP_TICKS));
-                let bar = u64::from(pass.new_clip_bar.unwrap_or(1));
-                let len = (played.div_ceil(bar) * bar)
-                    .min(u64::from(crate::command::MAX_CLIP_TICKS))
-                    as u32;
+                    .min(u64::from(super::clip_limit(bar)));
+                let len = (played as u32).div_ceil(bar) * bar;
                 if len == 0 {
                     Vec::new()
                 } else {
