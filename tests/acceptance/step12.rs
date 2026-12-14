@@ -11,7 +11,7 @@ use crate::step02::{add_track, load_instrument};
 
 /// The left channel of a 32-bit float stereo WAV file as the export writes
 /// them, and its sample rate.
-fn left_channel(path: &Path) -> (Vec<f32>, u32) {
+pub(super) fn left_channel(path: &Path) -> (Vec<f32>, u32) {
     let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     let u16_at = |i: usize| u16::from_le_bytes([bytes[i], bytes[i + 1]]);
     let rate = u32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]);

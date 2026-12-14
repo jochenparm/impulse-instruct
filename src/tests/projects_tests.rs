@@ -3331,3 +3331,67 @@ fn recorded_sources_reach_disk_before_their_reference_and_reopen_bit_exactly() {
         assert!(MediaRef::recorded(rate, invalid).is_err());
     }
 }
+
+#[test]
+fn a_portable_frozen_comp_keeps_the_print_mix_and_original_passes() {
+    use crate::model::{AudioClip, ClipId, Frozen, TakeId, audio::MediaRef};
+    let home = test_dir("portable-frozen-comp");
+    let (h, projects) = start(&home);
+    let pass = |level| MediaRef::recorded(projects.sample_rate(), vec![[level; 2]; 100]).unwrap();
+    let track = TrackId(0);
+    let clip = ClipId(1);
+    edit(
+        &h,
+        vec![
+            Command::AddAudioTrack {
+                name: "Voice".into(),
+                role: None,
+            },
+            Command::RecordAudioTakes {
+                track,
+                name: "Line".into(),
+                len: 4,
+                timing: None,
+                takes: vec![pass(0.25), pass(0.75)],
+            },
+            Command::PickTake {
+                clip,
+                take: TakeId(1),
+                from: 0,
+                to: 2,
+            },
+        ],
+    );
+    edit(
+        &h,
+        vec![Command::CommitRender {
+            track,
+            render: Arc::new(Frozen {
+                allocation: Arc::default(),
+                clips: [(clip, Arc::new(AudioClip::new(pass(0.5))))].into(),
+                timeline: None,
+            }),
+            replace: false,
+        }],
+    );
+    let archive = home.join("Comp.kmproj");
+    projects.export(&archive, false).unwrap();
+    let doc: serde_json::Value = serde_json::from_slice(&std::fs::read(&archive).unwrap()).unwrap();
+    assert_eq!(doc["media"].as_object().unwrap().len(), 4);
+    projects.import(&archive).unwrap();
+    let loaded = h.view();
+    let t = &loaded.session.project.tracks[0];
+    let print = t.playback_audio(&t.clips[0]).unwrap();
+    assert_eq!(print.media.pcm().unwrap().samples, [[0.5; 2]; 100]);
+    edit(&h, vec![Command::UnfreezeTrack { track }]);
+    let editable = h.view();
+    let mut sources = editable.session.project.tracks[0].clips[0]
+        .recordings()
+        .map(|m| &m.pcm().unwrap().samples);
+    let assembled = sources.next().unwrap();
+    assert_eq!(assembled[..50], [[0.25; 2]; 50]);
+    assert_eq!(assembled[50..], [[0.75; 2]; 50]);
+    assert_eq!(sources.next().unwrap().as_slice(), [[0.25; 2]; 100]);
+    assert_eq!(sources.next().unwrap().as_slice(), [[0.75; 2]; 100]);
+    projects.close(WAIT).unwrap();
+}

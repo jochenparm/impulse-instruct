@@ -809,4 +809,102 @@ fn ci_audio_and_midi_scene() {
             .all(|i| t[i]["clips"].as_array().is_some_and(Vec::is_empty))
             .then_some(())
     });
+
+    app.key("ctrl+shift+z");
+    app.until("restore both recorded parts", 5., |a| {
+        (tracks(a) == recorded).then_some(())
+    });
+    preserve_mixed_recording(&app, &recorded);
+}
+
+fn preserve_mixed_recording(app: &App, recorded: &Value) {
+    for id in 0..2 {
+        cmd(app, json!({"cmd":"arm_track","track":id,"armed":false}));
+        let clip = &recorded[id]["clips"][0];
+        cmd(
+            app,
+            json!({"cmd":"place_clip","clip":clip["id"],"start":0,"len":clip["len"]}),
+        );
+    }
+    let voice = &recorded[1]["clips"][0];
+    cmd(
+        app,
+        json!({"cmd":"edit_audio_clip","clip":voice["id"],"gain":0.75}),
+    );
+    cmd(
+        app,
+        json!({"cmd":"set_audio_warp","clip":voice["id"],"warp":{
+            "enabled":true,"mode":"repitch","bpm":96
+        }}),
+    );
+    cmd(app, json!({"cmd":"set_instrument","track":0,"plugin":SINE}));
+    let octave = |a: &App| {
+        let (status, params) = a.get("/api/engine/params?track=0");
+        (status == 200).then_some(())?;
+        params
+            .as_array()?
+            .iter()
+            .find(|p| p["name"] == "octave")
+            .cloned()
+    };
+    let param = app.until("synth octave", 15., octave);
+    let raised = param["value"].as_f64().unwrap()
+        + (param["max"].as_f64().unwrap() - param["min"].as_f64().unwrap()) / 4.;
+    cmd(
+        app,
+        json!({"cmd":"set_param","track":0,"plugin":SINE,"id":param["id"],"value":raised}),
+    );
+    let tuned = |a: &App| ((octave(a)?["value"].as_f64()? - raised).abs() < 0.0001).then_some(());
+    app.until("synth tuned up one octave", 5., tuned);
+    for id in 0..2 {
+        let (status, body) = app.post("/api/tracks/freeze", json!({"track":id}));
+        assert_eq!(status, 200, "{body}");
+    }
+    let frozen = get(app, "/api/project")["project"]["tracks"].clone();
+    for id in 0..2 {
+        assert!(frozen[id]["frozen"]["timeline"].is_object());
+    }
+    let export = |name| {
+        let (status, body) = app.post(
+            "/api/bounce",
+            json!({"name":name,"tail":0,"stems":[{"track":0},{"track":1}]}),
+        );
+        assert_eq!(status, 202, "{body}");
+        let files = app.until("mixed audio export", 30., |a| {
+            let b = get(a, "/api/bounce");
+            assert_ne!(b["state"], "failed", "{b}");
+            (b["state"] == "done").then(|| b["files"].clone())
+        });
+        let paths = files.as_array().unwrap();
+        assert_eq!(paths.len(), 3);
+        paths
+            .iter()
+            .map(|p| {
+                let path = std::path::Path::new(p.as_str().unwrap());
+                let (left, _) = super::step12::left_channel(path);
+                assert!(peak(&left) > 0.001, "Silent export {}", path.display());
+                std::fs::read(path).unwrap()
+            })
+            .collect::<Vec<_>>()
+    };
+    let reference = export("Original");
+    let (status, body) = app.post("/api/projects/duplicate", json!({"name":"Mixed copy"}));
+    assert_eq!(status, 200, "{body}");
+    app.restart();
+    assert_eq!(get(app, "/api/projects")["current"]["name"], "Mixed copy");
+    assert_eq!(get(app, "/api/project")["project"]["tracks"], frozen);
+    assert!(
+        reference == export("Copy"),
+        "The reopened mix or its stems changed"
+    );
+    for id in 0..2 {
+        cmd(app, json!({"cmd":"unfreeze_track","track":id}));
+    }
+    app.until("restored synth octave", 15., tuned);
+    let reopened = get(app, "/api/project");
+    let clip = &reopened["project"]["tracks"][1]["clips"][0];
+    assert_eq!(clip["audio"]["media"], voice["audio"]["media"]);
+    assert_eq!(clip["comp"], voice["comp"]);
+    assert_eq!(clip["audio"]["gain"], 0.75);
+    assert_eq!(clip["audio"]["warp"]["bpm"], 96.);
 }
