@@ -15,13 +15,43 @@ pub(super) struct Audio {
     origin: u64,
     anchor: Anchor,
     timing: TakeTiming,
-    peaks: BTreeMap<TrackId, Vec<Peak>>,
+    peaks: BTreeMap<TrackId, Wave>,
 }
 
 #[derive(Clone, Copy)]
 pub(crate) struct Peak {
     pub at: u64,
     pub level: f32,
+}
+
+/// Keep the entire take visible without copying a growing list on every redraw.
+#[derive(Default)]
+struct Wave {
+    peaks: Vec<Peak>,
+    shift: u32,
+    periods: u64,
+}
+
+impl Wave {
+    fn push(&mut self, peak: Peak) {
+        const COLUMNS: usize = 2048;
+        if self.periods >> self.shift == COLUMNS as u64 {
+            for i in 0..COLUMNS / 2 {
+                let mut pair = self.peaks[2 * i];
+                pair.level = pair.level.max(self.peaks[2 * i + 1].level);
+                self.peaks[i] = pair;
+            }
+            self.peaks.truncate(COLUMNS / 2);
+            self.shift += 1;
+        }
+        let column = (self.periods >> self.shift) as usize;
+        if let Some(old) = self.peaks.get_mut(column) {
+            old.level = old.level.max(peak.level);
+        } else {
+            self.peaks.push(peak);
+        }
+        self.periods += 1;
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -51,7 +81,7 @@ impl Pass {
             .map(|a| {
                 a.peaks
                     .iter()
-                    .map(|(track, wave)| (*track, wave[wave.len().saturating_sub(2048)..].to_vec()))
+                    .map(|(track, wave)| (*track, wave.peaks.clone()))
                     .collect()
             })
             .unwrap_or_default()
@@ -326,6 +356,24 @@ mod tests {
             grid: None,
             tracks: Default::default(),
         }
+    }
+
+    #[test]
+    fn the_live_wave_keeps_early_and_late_attacks_on_long_takes() {
+        let mut wave = Wave::default();
+        for at in 0..12500 {
+            wave.push(Peak {
+                at,
+                level: if matches!(at, 1 | 12499) { 0.9 } else { 0. },
+            });
+        }
+        assert!(wave.peaks.len() <= 2048);
+        assert_eq!(wave.peaks[0].at, 0);
+        assert_eq!(wave.peaks[0].level, 0.9);
+        let last = wave.peaks.last().unwrap();
+        assert!(last.at >= 12490);
+        assert_eq!(last.level, 0.9);
+        assert!(wave.peaks.windows(2).all(|p| p[0].at < p[1].at));
     }
 
     #[test]
