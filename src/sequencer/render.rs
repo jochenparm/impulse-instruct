@@ -119,13 +119,10 @@ pub fn compile_playback(
         let (notes, midi, audio) = match take {
             Some(id) => {
                 let t = clip.comp.as_ref()?.take(id)?;
-                let audio = if let Some(source) = &t.audio {
-                    let mut solo = clip.as_ref().clone();
-                    solo.audio = Some(Arc::new(crate::model::AudioClip::new(source.clone())));
-                    audio::Source::for_clip(owner, &solo)
-                } else {
-                    None
-                };
+                let audio = t.audio.as_ref().map(|source| {
+                    let raw = Arc::new(crate::model::AudioClip::new(source.clone()));
+                    audio::Source::new(owner, &raw)
+                });
                 (&t.notes, &t.midi, audio)
             }
             None => (
