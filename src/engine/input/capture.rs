@@ -1,6 +1,7 @@
 //! Timestamp input independently of monitoring. Only the device thread writes.
 //! The recording worker crops against the audible transport, before mixer effects.
 use rtrb::{Consumer, Producer, RingBuffer};
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -20,20 +21,43 @@ pub(super) struct Writer {
 }
 
 pub(crate) struct Tape {
-    rx: Mutex<Consumer<Packet>>,
-    keep: usize,
+    history: Mutex<History>,
     pub rate: u32,
 }
 
+// A callback may cover the end of one take and the beginning of the next.
+// Readers have independent positions even while a previous take is landing.
+struct History {
+    rx: Consumer<Packet>,
+    packets: VecDeque<Packet>,
+}
+
+impl History {
+    fn collect(&mut self, rate: u32) {
+        while let Ok(packet) = self.rx.pop() {
+            let oldest = packet.index.saturating_sub(u64::from(rate) / 2);
+            while self
+                .packets
+                .front()
+                .is_some_and(|p| p.index + p.count as u64 <= oldest)
+            {
+                self.packets.pop_front();
+            }
+            self.packets.push_back(packet);
+        }
+    }
+}
+
 pub(super) fn channel(rate: u32) -> (Writer, Arc<Tape>) {
-    // At the smallest device period one second takes one packet per 16 frames.
-    let keep = rate as usize / 32;
-    let (tx, rx) = RingBuffer::new(keep * 2);
+    // A quarter second at the smallest device period of 16 frames.
+    let (tx, rx) = RingBuffer::new(rate as usize / 64);
     (
         Writer { tx, next: 0, rate },
         Arc::new(Tape {
-            rx: Mutex::new(rx),
-            keep,
+            history: Mutex::new(History {
+                rx,
+                packets: VecDeque::new(),
+            }),
             rate,
         }),
     )
@@ -65,10 +89,7 @@ impl Writer {
 
 impl Tape {
     pub(super) fn trim(&self) {
-        let mut rx = self.rx.lock().unwrap();
-        while rx.slots() > self.keep {
-            let _ = rx.pop();
-        }
+        self.history.lock().unwrap().collect(self.rate);
     }
 
     pub(crate) fn from(self: &Arc<Self>, start: Instant) -> Recording {
@@ -94,8 +115,11 @@ impl Recording {
     }
 
     pub fn drain(&mut self) -> Result<(), String> {
-        let mut rx = self.tape.rx.lock().unwrap();
-        while let Ok(packet) = rx.pop() {
+        let mut history = self.tape.history.lock().unwrap();
+        history.collect(self.rate());
+        let next = self.next.unwrap_or_default();
+        let start = history.packets.partition_point(|p| p.index < next);
+        for packet in history.packets.range(start..) {
             let offset = if let Some(expected) = self.next {
                 if expected != packet.index {
                     return Err("Audio input overrun during recording".into());
@@ -127,7 +151,7 @@ impl Recording {
             if self.samples.len() >= count {
                 break;
             }
-            if self.tape.rx.lock().unwrap().is_abandoned() || Instant::now() >= deadline {
+            if self.tape.history.lock().unwrap().rx.is_abandoned() || Instant::now() >= deadline {
                 return Err("Audio input stopped before the end of the take".into());
             }
             std::thread::sleep(Duration::from_millis(2));
@@ -140,6 +164,31 @@ impl Recording {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn short_stop_start_keeps_both_halves_of_a_late_input_period() {
+        for next_first in [false, true] {
+            let (mut tx, tape) = channel(48000);
+            let at = Instant::now() - Duration::from_millis(6);
+            let mut first = tape.from(at);
+            tx.write(at, (0..48).map(|i| [i as f32; 2]));
+            first.drain().unwrap();
+            let second = tape.from(at + Duration::from_millis(2));
+            tx.write(
+                at + Duration::from_millis(1),
+                (48..144).map(|i| [i as f32; 2]),
+            );
+            drop(tx);
+            let (a, b) = if next_first {
+                let b = second.finish(48).unwrap();
+                (first.finish(96).unwrap(), b)
+            } else {
+                (first.finish(96).unwrap(), second.finish(48).unwrap())
+            };
+            assert_eq!(a[95], [95.; 2]);
+            assert_eq!(b[0], [96.; 2]);
+            assert_eq!(b[47], [143.; 2]);
+        }
+    }
     #[test]
     fn crop_at_the_audible_frame_even_when_input_arrives_late() {
         let (mut tx, tape) = channel(48000);
