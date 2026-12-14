@@ -117,10 +117,7 @@ impl Pass {
         let mut changed = false;
         for (&track, recording) in &mut pass.tracks {
             let from = recording.samples.len();
-            if let Err(e) = recording.drain() {
-                *audio = Err(e);
-                return false;
-            }
+            recording.drain();
             let new = &recording.samples[from..];
             if new.is_empty() {
                 continue;

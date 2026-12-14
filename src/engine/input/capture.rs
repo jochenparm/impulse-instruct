@@ -97,6 +97,7 @@ impl Tape {
             tape: self.clone(),
             start,
             next: None,
+            overrun: false,
             samples: Vec::new(),
         }
     }
@@ -106,6 +107,7 @@ pub(crate) struct Recording {
     tape: Arc<Tape>,
     start: Instant,
     next: Option<u64>,
+    overrun: bool,
     pub samples: Vec<[f32; 2]>,
 }
 
@@ -114,25 +116,35 @@ impl Recording {
         self.tape.rate
     }
 
-    pub fn drain(&mut self) -> Result<(), String> {
+    pub fn drain(&mut self) {
+        if self.overrun {
+            return;
+        }
         let mut history = self.tape.history.lock().unwrap();
         history.collect(self.rate());
         let next = self.next.unwrap_or_default();
         let start = history.packets.partition_point(|p| p.index < next);
+        let mut previous_end = 0;
         for packet in history.packets.range(start..) {
             let offset = if let Some(expected) = self.next {
                 if expected != packet.index {
-                    return Err("Audio input overrun during recording".into());
+                    self.overrun = true;
+                    return;
                 }
                 0
             } else {
                 let elapsed = self.start.saturating_duration_since(packet.first);
                 let before = (elapsed.as_secs_f64() * f64::from(self.rate())).round() as usize;
                 if before >= packet.count {
+                    previous_end = packet.index + packet.count as u64;
                     continue;
                 }
                 let late = packet.first.saturating_duration_since(self.start);
                 let silence = (late.as_secs_f64() * f64::from(self.rate())).round() as usize;
+                if silence > 0 && previous_end != packet.index {
+                    self.overrun = true;
+                    return;
+                }
                 self.samples.resize(silence, [0.; 2]);
                 before
             };
@@ -140,16 +152,19 @@ impl Recording {
                 .extend_from_slice(&packet.samples[offset..packet.count]);
             self.next = Some(packet.index + packet.count as u64);
         }
-        Ok(())
     }
 
     /// The last input period may reach the application after the stop command.
     pub fn finish(mut self, count: usize) -> Result<Vec<[f32; 2]>, String> {
         let deadline = Instant::now() + Duration::from_secs(1);
         while self.samples.len() < count {
-            self.drain()?;
+            self.drain();
             if self.samples.len() >= count {
                 break;
+            }
+            // A gap after Stop cannot invalidate an already complete take.
+            if self.overrun {
+                return Err("Audio input overrun during recording".into());
             }
             if self.tape.history.lock().unwrap().rx.is_abandoned() || Instant::now() >= deadline {
                 return Err("Audio input stopped before the end of the take".into());
@@ -171,7 +186,7 @@ mod tests {
             let at = Instant::now() - Duration::from_millis(6);
             let mut first = tape.from(at);
             tx.write(at, (0..48).map(|i| [i as f32; 2]));
-            first.drain().unwrap();
+            first.drain();
             let second = tape.from(at + Duration::from_millis(2));
             tx.write(
                 at + Duration::from_millis(1),
@@ -204,14 +219,43 @@ mod tests {
     }
 
     #[test]
+    fn only_a_gap_in_the_recorded_range_is_an_overrun() {
+        let (mut writer, tape) = channel(48000);
+        let at = Instant::now();
+        writer.write(at, (0..96).map(|i| [i as f32; 2]));
+        writer.next += 96;
+        writer.write(at + Duration::from_millis(4), std::iter::once([0.75; 2]));
+        drop(writer);
+        let starts_in_gap = tape.from(at + Duration::from_millis(3));
+        assert!(starts_in_gap.finish(49).unwrap_err().contains("overrun"));
+        assert_eq!(tape.from(at).finish(96).unwrap()[95], [95.; 2]);
+        assert_eq!(
+            tape.from(at + Duration::from_millis(4)).finish(1).unwrap(),
+            [[0.75; 2]]
+        );
+    }
+
+    #[test]
+    fn a_late_device_may_pad_the_start_but_never_splice_a_gap() {
+        let (mut writer, tape) = channel(48000);
+        let at = Instant::now();
+        writer.write(at + Duration::from_millis(1), std::iter::once([0.5; 2]));
+        drop(writer);
+        let take = tape.from(at).finish(49).unwrap();
+        assert_eq!(take[..48], [[0.; 2]; 48]);
+        assert_eq!(take[48], [0.5; 2]);
+    }
+
+    #[test]
     fn recording_reports_dropped_frames_instead_of_splicing_across_a_gap() {
         let (mut tx, tape) = channel(48000);
         let now = Instant::now();
         tx.write(now, std::iter::once([1.; 2]));
         let mut take = tape.from(now);
-        take.drain().unwrap();
+        take.drain();
         tx.next += 17;
         tx.write(now, std::iter::once([0.; 2]));
-        assert!(take.drain().unwrap_err().contains("overrun"));
+        take.drain();
+        assert!(take.finish(2).unwrap_err().contains("overrun"));
     }
 }
