@@ -3869,6 +3869,9 @@ impl Conductor {
                 km_ipc::handover::now_ns()
             };
         }
+        self.shared
+            .recording
+            .transition(&current.session.perf, &view.session.perf, Instant::now());
         *current = Arc::new(view);
     }
 }

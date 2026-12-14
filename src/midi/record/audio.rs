@@ -13,6 +13,7 @@ use std::collections::BTreeMap;
 pub(super) struct Audio {
     tracks: BTreeMap<TrackId, Recording>,
     origin: u64,
+    anchor: Anchor,
     timing: TakeTiming,
     peaks: BTreeMap<TrackId, Vec<Peak>>,
 }
@@ -104,6 +105,7 @@ impl Pass {
             Ok(Audio {
                 tracks,
                 origin,
+                anchor,
                 timing,
                 peaks: BTreeMap::new(),
             })
@@ -111,6 +113,7 @@ impl Pass {
         let Ok(pass) = audio else {
             return false;
         };
+        pass.anchor = anchor;
         let mut changed = false;
         for (&track, recording) in &mut pass.tracks {
             let from = recording.samples.len();
@@ -140,6 +143,13 @@ impl Pass {
         epoch: u64,
         number: u32,
     ) -> Option<Receiver<Result<Done, Refusal>>> {
+        let end = match (
+            &self.audio,
+            handle.shared().recording.stopped_at(&self.destination),
+        ) {
+            (Some(Ok(pass)), Some(stop)) => pass.anchor.tick_at(stop).max(pass.origin as f64),
+            _ => end,
+        };
         let audio = self.audio.take();
         let destination = self.destination.clone();
         let midi = self.finish(end, bars);
@@ -248,7 +258,9 @@ impl Audio {
                     .collect()
             }
             Destination::Scene(pass) => {
-                let played = end.saturating_sub(self.origin);
+                let played = end
+                    .saturating_sub(self.origin)
+                    .min(u64::from(crate::command::MAX_CLIP_TICKS));
                 let bar = u64::from(pass.new_clip_bar.unwrap_or(1));
                 let len = (played.div_ceil(bar) * bar)
                     .min(u64::from(crate::command::MAX_CLIP_TICKS))
@@ -308,9 +320,8 @@ impl Audio {
 mod tests {
     use super::*;
     use std::sync::Arc;
-    #[test]
-    fn loop_starting_midway_preserves_the_first_hits_offset() {
-        let pass = crate::model::TimelinePass {
+    fn loop_pass() -> crate::model::TimelinePass {
+        crate::model::TimelinePass {
             start: 6,
             from: 6,
             region: Some(crate::model::LoopRegion { start: 4, end: 8 }),
@@ -319,9 +330,54 @@ mod tests {
             punch_out: false,
             grid: None,
             tracks: Default::default(),
+        }
+    }
+
+    #[test]
+    fn stop_between_input_polls_belongs_to_the_original_pass() {
+        use crate::model::Performance;
+        use std::time::{Duration, Instant};
+        let monitor = super::super::Monitor::default();
+        let running = || Performance {
+            timeline_pass: Some(Arc::new(loop_pass())),
+            playing: true,
+            ..Default::default()
         };
+        let first = running();
+        let later = running();
+        let start = Instant::now();
+        let stop = start + Duration::from_millis(250);
+        let anchor = Anchor {
+            at: start,
+            tick: 6.,
+            rate: 1920.,
+            end: None,
+        };
+        let destination = |p: &Performance| Destination::Timeline(p.timeline_pass.clone().unwrap());
+        monitor.transition(&first, &first.clone(), start);
+        assert!(monitor.stopped_at(&destination(&first)).is_none());
+        monitor.transition(&first, &later, stop);
+        assert!(monitor.stopped_at(&destination(&later)).is_none());
+        let next = stop + Duration::from_millis(10);
+        monitor.transition(&later, &Performance::default(), next);
+        assert_eq!(
+            anchor.tick_at(monitor.stopped_at(&destination(&first)).unwrap()),
+            486.
+        );
+        assert_eq!(monitor.stopped_at(&destination(&later)), Some(next));
+    }
+
+    #[test]
+    fn loop_starting_midway_preserves_the_first_hits_offset() {
+        let pass = loop_pass();
         let audio = Audio {
             origin: 6,
+            anchor: Anchor {
+                at: std::time::Instant::now(),
+                tick: 6.,
+                rate: 1920.,
+                end: None,
+            },
             tracks: Default::default(),
             timing: TakeTiming {
                 bpm: 120.,
