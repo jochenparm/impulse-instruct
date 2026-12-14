@@ -329,6 +329,7 @@ pub fn take_turn(
                 Effect::CheckpointProject { .. }
                 | Effect::OpenProject { .. }
                 | Effect::NewProject
+                | Effect::RenderTrack { .. }
                 | Effect::DuplicateProject { .. } => continue,
             };
             if let Some(&new) = ids.get(&u64::from(*id)) {

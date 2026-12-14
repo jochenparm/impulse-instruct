@@ -578,6 +578,7 @@ impl Leader {
                 Effect::CheckpointProject { .. }
                 | Effect::OpenProject { .. }
                 | Effect::NewProject
+                | Effect::RenderTrack { .. }
                 | Effect::DuplicateProject { .. } => {
                     files.push(effect.clone());
                 }
