@@ -12,6 +12,7 @@ pub mod journal;
 mod lifecycle;
 pub mod media;
 pub mod recovery;
+mod render;
 pub(crate) mod sound;
 mod transaction;
 mod working_file;
@@ -97,6 +98,7 @@ struct Inner {
     conductor: conductor::Handle,
     directory: Directory,
     active: RwLock<OpenFolder>,
+    renderer: OnceLock<crate::engine::bounce::Studio>,
     capture: OnceLock<sound::Capture>,
     capture_warning: RwLock<Option<String>>,
     operations: Mutex<Option<std::fs::File>>,
@@ -134,6 +136,7 @@ impl Handle {
                 conductor,
                 directory,
                 active: RwLock::new(first.clone()),
+                renderer: OnceLock::new(),
                 capture: OnceLock::new(),
                 capture_warning: RwLock::default(),
                 operations: Mutex::new(Some(owner)),

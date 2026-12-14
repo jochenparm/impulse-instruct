@@ -226,7 +226,11 @@ pub(crate) fn track_notes_in(
 
 impl Output {
     fn destination(&mut self, project: &Project, track: TrackId) -> Option<(Addr, u8)> {
-        let midi = project.track(track)?.midi_out.as_ref()?;
+        let midi = project
+            .track(track)
+            .filter(|t| t.frozen.is_none())?
+            .midi_out
+            .as_ref()?;
         Some((self.resolve(&midi.port)?, midi.channel))
     }
 
@@ -720,7 +724,7 @@ impl Routing {
                 let to = (self.epoch == epoch && view.epoch() == epoch)
                     .then(|| view.session.project.track_by_allocation(&track))
                     .flatten()
-                    .filter(|t| t.is_midi());
+                    .filter(|t| t.is_midi() && t.frozen.is_none());
                 match to {
                     Some(t) => self.send(client, &End::Track(t.id), msg),
                     None => log::debug!("MIDI: the auditioned track is gone"),

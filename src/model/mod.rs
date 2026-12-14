@@ -18,7 +18,9 @@ pub use writing::{AutomationArm, AutomationPass};
 pub mod audio;
 pub use audio::AudioClip;
 mod comp;
+mod frozen;
 mod groups;
+pub use frozen::{Frozen, TimelinePrint};
 mod signal;
 pub use comp::{Audition, Comp, Pick, Take, TakeId};
 pub use groups::{TrackKind, TrackTree};
@@ -305,6 +307,8 @@ pub struct Track {
     #[serde(default, skip_serializing_if = "modulation::is_default")]
     pub kind: TrackKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frozen: Option<Arc<Frozen>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<TrackId>,
     /// Edits and undo snapshots retain the allocation; a new track receives
     /// its own, even under an id an undone track had. Its unit value keeps
@@ -372,6 +376,7 @@ impl Track {
         Self {
             id,
             kind: TrackKind::Midi,
+            frozen: None,
             parent: None,
             allocation: Arc::default(),
             name,
@@ -622,8 +627,13 @@ impl Project {
     pub fn timeline_end(&self) -> u32 {
         self.tracks
             .iter()
-            .flat_map(|t| t.timeline.last())
-            .map(|p| p.end())
+            .filter_map(|t| {
+                t.frozen
+                    .as_ref()
+                    .and_then(|f| f.timeline.as_ref())
+                    .map(|r| r.len)
+                    .or_else(|| t.timeline.last().map(|p| p.end()))
+            })
             .max()
             .unwrap_or(0)
     }

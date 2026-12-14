@@ -28,6 +28,9 @@ impl Track {
     }
 
     pub(crate) fn check_kind(&self) -> Result<(), String> {
+        if let Some(frozen) = &self.frozen {
+            frozen.check(self)?;
+        }
         if self.is_group() && (!self.clips.is_empty() || !self.timeline.is_empty()) {
             return Err("a group sums its members and cannot hold clips".into());
         }
@@ -64,7 +67,9 @@ pub type TrackTree = BTreeMap<TrackId, Branch>;
 impl Project {
     /// Only these tracks can own live MIDI notes or be armed for MIDI input.
     pub fn midi_tracks(&self) -> impl Iterator<Item = &std::sync::Arc<Track>> {
-        self.tracks.iter().filter(|t| t.is_midi())
+        self.tracks
+            .iter()
+            .filter(|t| t.is_midi() && t.frozen.is_none())
     }
 
     pub fn track_tree(&self) -> TrackTree {

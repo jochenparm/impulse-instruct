@@ -21,6 +21,17 @@ pub(super) fn apply(
     if author.automated() {
         return invalid("only the user may arm or disarm a track or control recording");
     }
+    if let Command::Record { track: Some(track) }
+    | Command::ArmTrack { track, armed: true }
+    | Command::SetAudioInput {
+        track,
+        input: Some(_),
+    }
+    | Command::SetRecordInput { track, .. } = cmd
+        && project.track(*track).is_some_and(|t| t.frozen.is_some())
+    {
+        return invalid("unfreeze the track before selecting an input or arming it");
+    }
     if perf.audition.is_some() {
         return invalid("stop auditioning the take before changing recording controls");
     }

@@ -1,0 +1,201 @@
+//! Freeze runs through the offline helpers. Playback must skip the original strip.
+use super::*;
+use crate::{
+    command::{apply, check},
+    engine::bounce::{Studio, render_track},
+    model::{ClipId, Frozen, Placement, SongTransport},
+    projects::{file::Content, folder},
+};
+use std::sync::Arc;
+
+fn print(s: &Session) -> Option<Arc<Frozen>> {
+    let (helper, plugin) = fixtures()?;
+    let studio = Studio {
+        helper,
+        registry: Registry::with(vec![sine_entry(plugin.clone()), delay_entry(plugin)]),
+        exports: PathBuf::new(),
+        live: None,
+    };
+    Some(render_track(s, TRACK, &studio, RATE, vec![]).unwrap())
+}
+fn commit(s: &Session, print: &Arc<Frozen>, replace: bool) -> Session {
+    let cmd = Command::CommitRender {
+        track: TRACK,
+        render: print.clone(),
+        replace,
+    };
+    let (s, _) = apply(s.clone(), &cmd, &Author::User, 0).unwrap();
+    check::check(&s.project).unwrap();
+    s
+}
+fn play(s: &Session, ticks: u64) -> Rendered {
+    let mut j = job(s.clone(), 0, ticks, 0.);
+    j.stems.push(ListenPoint::Track(TRACK));
+    bounce(&j).unwrap()
+}
+
+#[test]
+fn freeze_keeps_the_mix_live_and_releases_the_original_instrument_and_inserts() {
+    let mut s = song(1, vec![note(0, 8, 64)], Some(0));
+    let t = Arc::make_mut(&mut s.project.tracks[0]);
+    Arc::make_mut(&mut t.clips[0]).len = 16;
+    t.mix.gain = 0.25;
+    t.mix.pan = -0.5;
+    let Some(print) = print(&s) else { return };
+    let frozen = commit(&s, &print, false);
+    let source = play(&s, 16);
+    assert!(source.master.iter().any(|f| f[0] != 0.));
+    let result = play(&frozen, 16);
+    assert_eq!(result.master, source.master);
+    assert_eq!(result.stems, source.stems);
+    // A cold replay must work even when none of the original devices is installed.
+    let cold = render(
+        &job(frozen.clone(), 0, 16, 0.),
+        std::path::Path::new("no-plugin-helper"),
+        &Registry::default(),
+        &|_| {},
+    )
+    .unwrap();
+    assert_eq!(cold.master, source.master);
+    assert_eq!(supervisor::all_slots(&frozen.project).len(), 2);
+    let content = Content::of(&frozen.project, &frozen.perf, vec![]);
+    let restored = folder::read(&folder::files(&content).unwrap()).unwrap();
+    assert_eq!(restored, content);
+    let edit = Command::SetMix {
+        track: TRACK,
+        gain: Some(0.),
+        pan: None,
+        mute: None,
+        solo: None,
+    };
+    let (quiet, _) = apply(frozen.clone(), &edit, &Author::User, 0).unwrap();
+    assert!(play(&quiet, 16).master.iter().all(|f| *f == [0.; 2]));
+    let (thawed, _) = apply(
+        frozen.clone(),
+        &Command::UnfreezeTrack { track: TRACK },
+        &Author::User,
+        0,
+    )
+    .unwrap();
+    assert_eq!(thawed.project.tracks, s.project.tracks);
+    let audio = commit(&frozen, &print, true);
+    let track = &audio.project.tracks[0];
+    assert!(track.is_audio());
+    assert!(track.instrument.is_none() && track.inserts.is_empty() && track.frozen.is_none());
+    assert_eq!(track.clips[0].id, ClipId(1));
+    assert!(track.clips[0].notes.is_empty());
+    assert_eq!(play(&audio, 16).master, source.master);
+}
+
+#[test]
+fn freeze_preserves_arranged_gaps_offsets_and_tempo_changes_through_bounce_in_place() {
+    let mut s = song(1, vec![note(3, 3, 69)], Some(0));
+    let t = Arc::make_mut(&mut s.project.tracks[0]);
+    Arc::make_mut(&mut t.clips[0]).len = 12;
+    t.timeline = vec![
+        Placement {
+            clip: ClipId(1),
+            start: 5,
+            len: 10,
+            offset: 2,
+        },
+        Placement {
+            clip: ClipId(1),
+            start: 27,
+            len: 14,
+            offset: 0,
+        },
+    ];
+    s.project.tempo_changes.push(crate::model::TempoChange {
+        tick: 19,
+        bpm: 140.,
+        ramp: true,
+    });
+    s.perf.song = Some(SongTransport {
+        timeline: true,
+        ..Default::default()
+    });
+    let Some(print) = print(&s) else { return };
+    let source = play(&s, 41);
+    assert!(
+        source.master[..5 * SAMPLES_PER_TICK]
+            .iter()
+            .all(|f| *f == [0.; 2])
+    );
+    assert!(source.master.iter().any(|f| f[0] != 0.));
+    for replace in [false, true] {
+        let after = commit(&s, &print, replace);
+        let result = play(&after, 41);
+        assert_eq!(source.master.len(), result.master.len());
+        let delta = source
+            .master
+            .iter()
+            .zip(&result.master)
+            .map(|(x, y)| (x[0] - y[0]).abs())
+            .fold(0., f32::max);
+        assert!(
+            delta < 0.00001,
+            "assembled print changed the mix by {delta} (replace={replace})"
+        );
+    }
+}
+#[test]
+fn frozen_devices_clips_and_recording_destinations_are_protected_for_every_writer() {
+    let s = song(1, vec![], Some(0));
+    let Some(print) = print(&s) else { return };
+    let frozen = commit(&s, &print, false);
+    let edits = [
+        Command::SetInstrument {
+            track: TRACK,
+            plugin: None,
+        },
+        Command::SetParam {
+            track: TRACK,
+            plugin: SINE.into(),
+            id: 0,
+            value: 0.25,
+        },
+        Command::SetMidiOut {
+            track: TRACK,
+            port: Some("keys".into()),
+            channel: None,
+        },
+        Command::RenameClip {
+            clip: ClipId(1),
+            name: "Changed".into(),
+        },
+        Command::ArmTrack {
+            track: TRACK,
+            armed: true,
+        },
+        Command::Record { track: Some(TRACK) },
+    ];
+    for author in [
+        Author::Agent("Keys".into()),
+        Author::Mcp,
+        Author::Api,
+        Author::User,
+    ] {
+        for edit in &edits {
+            assert!(
+                apply(frozen.clone(), edit, &author, 0).is_err(),
+                "{author:?} {edit:?}"
+            );
+        }
+    }
+    let mut armed = s;
+    armed.perf.arming.tracks.insert(TRACK);
+    assert!(
+        apply(
+            armed,
+            &Command::CommitRender {
+                track: TRACK,
+                render: print,
+                replace: false
+            },
+            &Author::User,
+            0
+        )
+        .is_err()
+    );
+}

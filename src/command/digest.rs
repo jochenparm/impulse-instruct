@@ -75,6 +75,14 @@ pub fn describe(cmd: &Command, project: &Project) -> String {
         None => id.to_string(),
     };
     match cmd {
+        Command::UnfreezeTrack { track } => format!("unfroze {}", track_name(*track)),
+        Command::CommitRender { track, replace, .. } => {
+            if *replace {
+                format!("bounced {} in place", track_name(*track))
+            } else {
+                format!("froze {}", track_name(*track))
+            }
+        }
         Command::AddAudioTrack { name, .. } => format!("added audio track {name:?}"),
         Command::AddAudioClip { track, name, .. } => {
             format!("added audio clip {name:?} to {}", track_name(*track))
@@ -799,7 +807,13 @@ pub fn summarize(project: &Project, perf: &Performance, focus: Option<TrackId>) 
             track.id,
             track.name,
             track.role,
-            if track.is_group() { " [group]" } else { "" },
+            if track.is_group() {
+                " [group]"
+            } else if track.frozen.is_some() {
+                " [frozen]"
+            } else {
+                ""
+            },
             track
                 .parent
                 .map(|p| format!(", routed to {p}"))

@@ -87,6 +87,8 @@ struct TrackDoc {
     id: TrackId,
     #[serde(default)]
     kind: TrackKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    frozen: Option<Arc<crate::model::Frozen>>,
     #[serde(default)]
     parent: Option<TrackId>,
     name: String,
@@ -294,6 +296,9 @@ fn format_track(track: &Track) -> Result<Vec<u8>, String> {
     push_field(&mut out, &mut first, "id", &track.id)?;
     if track.kind != TrackKind::Midi {
         push_field(&mut out, &mut first, "kind", &track.kind)?;
+    }
+    if let Some(render) = &track.frozen {
+        push_field(&mut out, &mut first, "frozen", render)?;
     }
     if let Some(parent) = track.parent {
         push_field(&mut out, &mut first, "parent", &parent)?;
@@ -614,6 +619,7 @@ pub(super) fn read_project(files: &Files) -> Result<Project, String> {
                 Ok(Arc::new(Track {
                     id: doc.id,
                     kind: doc.kind,
+                    frozen: doc.frozen,
                     parent: doc.parent,
                     allocation: Default::default(),
                     name: doc.name,

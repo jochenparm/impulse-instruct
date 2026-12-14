@@ -96,12 +96,12 @@ fn name(source: &MediaRef) -> Result<String, String> {
 }
 
 fn recordings(project: &Project) -> impl Iterator<Item = &MediaRef> {
-    project
-        .tracks
-        .iter()
-        .filter(|t| t.is_audio())
-        .flat_map(|t| &t.clips)
-        .flat_map(|clip| clip.recordings())
+    project.tracks.iter().flat_map(|t| {
+        t.clips
+            .iter()
+            .flat_map(|clip| clip.recordings())
+            .chain(t.frozen.iter().flat_map(|f| f.media()))
+    })
 }
 
 fn sources(project: &Project) -> Result<BTreeMap<String, &MediaRef>, String> {

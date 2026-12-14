@@ -18,14 +18,17 @@ pub struct Source {
 
 impl Source {
     pub(crate) fn for_clip(track: &crate::model::Track, clip: &crate::model::Clip) -> Option<Self> {
-        let audio = clip.audio.as_ref()?;
-        Some(Self {
+        Some(Self::new(track, track.playback_audio(clip)?))
+    }
+
+    pub(crate) fn new(track: &crate::model::Track, audio: &Arc<AudioClip>) -> Self {
+        Self {
             clip: audio.clone(),
             stretch_key: audio.warped().map(stretch::key),
             first_grain: None,
             loop_grain: None,
-            owner: track.allocation.clone(),
-        })
+            owner: track.audio_owner().clone(),
+        }
     }
 
     /// Resolve whole phrases on the snapshot producer. A cut through a

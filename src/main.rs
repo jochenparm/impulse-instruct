@@ -435,6 +435,7 @@ fn run(args: Args) -> anyhow::Result<()> {
         }
     }
 
+    projects.attach_renderer(engine_api.studio());
     let ui_tree = args.ui_test.then(ui::probe::Latest::default);
     engine_api.ui_tree = ui_tree.clone();
 
