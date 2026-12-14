@@ -143,7 +143,11 @@ pub fn compile_playback(
             audio,
             offset: 0,
             notes: notes.clone(),
-            automation: Arc::new(clip.automation.clone()),
+            automation: if owner.frozen.is_some() {
+                Arc::default()
+            } else {
+                Arc::new(clip.automation.clone())
+            },
             midi: Arc::new(crate::model::MidiEvent::lanes(midi)),
         })
     };
@@ -171,7 +175,11 @@ pub fn compile_playback(
         modulators: project
             .modulators
             .iter()
-            .filter(|m| m.modulator.check(m.target).is_ok() && !muted.contains(&m.track))
+            .filter(|m| {
+                m.modulator.check(m.target).is_ok()
+                    && !muted.contains(&m.track)
+                    && project.track(m.track).is_some_and(|t| t.frozen.is_none())
+            })
             .cloned()
             .collect(),
         song: perf

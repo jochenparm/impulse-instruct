@@ -57,13 +57,16 @@ impl EngineApi {
         session: crate::command::Session,
         order: Order,
     ) -> Result<PathBuf, String> {
-        let studio = Studio {
+        self.bouncer.start(session, order, self.studio())
+    }
+
+    pub fn studio(&self) -> Studio {
+        Studio {
             helper: self.helper.clone(),
             registry: self.registry.clone(),
             exports: self.data_dir.join("exports"),
             live: self.supervisor.clone(),
-        };
-        self.bouncer.start(session, order, studio)
+        }
     }
 }
 

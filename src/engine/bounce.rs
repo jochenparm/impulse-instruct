@@ -20,6 +20,9 @@
 //! master's inserts and gain.  A track's sends are in its buses' stems.
 //! MIDI to outboard gear is not in a bounce.
 
+mod freeze;
+pub(crate) use freeze::render_track;
+
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -341,7 +344,7 @@ fn play(
             .project
             .tracks
             .iter()
-            .filter(|t| t.is_audio())
+            .filter(|t| t.is_audio() || t.frozen.is_some())
             .count(),
     )?;
     for (slot, id) in &job.presets {
@@ -541,8 +544,8 @@ pub(crate) fn render_audition(
 
 /// Where the timeline's last placement ends, if anything is arranged.
 pub fn arranged_end(project: &Project) -> Option<u64> {
-    let placements = project.tracks.iter().flat_map(|t| &t.timeline);
-    placements.map(|p| u64::from(p.end())).max()
+    let end = project.timeline_end();
+    (end > 0).then_some(u64::from(end))
 }
 
 /// Write `frames` as a 32-bit float stereo WAV file.

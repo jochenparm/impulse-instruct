@@ -115,7 +115,11 @@ impl SongPlay {
                             launch: length,
                             duration: None,
                             offset: 0,
-                            automation: Arc::new(c.automation.clone()),
+                            automation: if owner.frozen.is_some() {
+                                Arc::default()
+                            } else {
+                                Arc::new(c.automation.clone())
+                            },
                             midi: midi
                                 .entry(clip)
                                 .or_insert_with(|| Arc::new(c.midi_lanes()))
@@ -154,43 +158,63 @@ impl SongPlay {
             if transport.overrides.contains(&track.id) || !tree[&track.id].audible {
                 continue;
             }
+            let print = track.frozen.as_ref().and_then(|f| f.timeline.as_ref());
             let lines: Vec<_> = track
                 .automation_lanes
                 .iter()
-                .filter(|l| l.enabled)
+                .filter(|l| {
+                    l.enabled
+                        && (print.is_none() || !matches!(l.target, LaneTarget::Parameter { .. }))
+                })
                 .cloned()
                 .collect();
             let mut lane = Vec::new();
-            for p in &track.timeline {
-                if let Some(clip) = track.clips.iter().find(|c| c.id == p.clip) {
-                    boundaries.extend([u64::from(p.start), u64::from(p.end())]);
-                    lane.push(TrackPlay {
-                        track: track.id,
-                        clip: clip.id,
-                        len: clip.len.max(1),
-                        launch: u64::from(p.start),
-                        duration: Some(p.len),
-                        offset: p.offset,
-                        audio: Source::for_clip(track, clip),
-                        notes: clip.notes.clone(),
-                        automation: Arc::new(
-                            clip.automation
-                                .iter()
-                                .filter(|env| {
-                                    let target = LaneTarget::Parameter {
-                                        insert: env.target.insert,
-                                        id: env.target.id,
-                                    };
-                                    !lines.iter().any(|line| line.target == target)
-                                })
-                                .cloned()
-                                .collect(),
-                        ),
-                        midi: midi
-                            .entry(clip.id)
-                            .or_insert_with(|| Arc::new(clip.midi_lanes()))
-                            .clone(),
-                    });
+            if let Some(print) = print {
+                boundaries.extend([0, u64::from(print.len)]);
+                lane.push(TrackPlay {
+                    track: track.id,
+                    clip: track.timeline[0].clip,
+                    len: print.len,
+                    launch: 0,
+                    duration: Some(print.len),
+                    offset: 0,
+                    audio: Some(Source::new(track, &print.audio)),
+                    notes: Arc::default(),
+                    automation: Arc::default(),
+                    midi: Arc::default(),
+                });
+            } else {
+                for p in &track.timeline {
+                    if let Some(clip) = track.clips.iter().find(|c| c.id == p.clip) {
+                        boundaries.extend([u64::from(p.start), u64::from(p.end())]);
+                        lane.push(TrackPlay {
+                            track: track.id,
+                            clip: clip.id,
+                            len: clip.len.max(1),
+                            launch: u64::from(p.start),
+                            duration: Some(p.len),
+                            offset: p.offset,
+                            audio: Source::for_clip(track, clip),
+                            notes: clip.notes.clone(),
+                            automation: Arc::new(
+                                clip.automation
+                                    .iter()
+                                    .filter(|env| {
+                                        let target = LaneTarget::Parameter {
+                                            insert: env.target.insert,
+                                            id: env.target.id,
+                                        };
+                                        !lines.iter().any(|line| line.target == target)
+                                    })
+                                    .cloned()
+                                    .collect(),
+                            ),
+                            midi: midi
+                                .entry(clip.id)
+                                .or_insert_with(|| Arc::new(clip.midi_lanes()))
+                                .clone(),
+                        });
+                    }
                 }
             }
             if !lines.is_empty() {

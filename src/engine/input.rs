@@ -134,7 +134,7 @@ fn routes(view: &View) -> Vec<Route> {
             let armed = perf.armed(id);
             let listen = source.monitored(armed);
             let track = view.session.project.track(id)?;
-            (track.is_audio() && (listen || armed)).then(|| Route {
+            (track.is_audio() && track.frozen.is_none() && (listen || armed)).then(|| Route {
                 epoch: view.epoch(),
                 track: id,
                 owner: track.allocation.clone(),

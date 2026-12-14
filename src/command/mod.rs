@@ -9,6 +9,7 @@ mod comp;
 pub use comp::TakeSpec;
 pub mod digest;
 mod editing;
+pub(crate) mod freeze;
 mod groups;
 mod midi_lane;
 mod mixer;
@@ -167,6 +168,18 @@ pub enum Command {
     /// Removing a group keeps its children at the next level up.
     RemoveTrack {
         track: TrackId,
+    },
+    /// Restore the original clips and devices on a frozen track.
+    UnfreezeTrack {
+        track: TrackId,
+    },
+    // The render worker supplies prepared audio after checking the project and its sounds.
+    #[serde(skip_deserializing)]
+    #[schemars(skip)]
+    CommitRender {
+        track: TrackId,
+        render: Arc<crate::model::Frozen>,
+        replace: bool,
     },
     RenameTrack {
         track: TrackId,
@@ -1208,6 +1221,11 @@ pub fn apply(
         mut project,
         mut perf,
     } = session;
+    let locked = project
+        .tracks
+        .iter()
+        .any(|t| t.frozen.is_some())
+        .then(|| project.clone());
     let was_playing = perf.playing;
     let pass = perf.scene_pass.clone();
     if perf.audition.is_some()
@@ -1304,6 +1322,25 @@ pub fn apply(
                 LockTarget::Param { .. } => true,
             });
             perf.active.remove(track);
+        }
+        Command::CommitRender {
+            track,
+            render,
+            replace,
+        } => {
+            project = freeze::commit(project, &mut perf, author, *track, render, *replace)?;
+        }
+        Command::UnfreezeTrack { track } => {
+            let t = writable_track(&project, author, *track)?;
+            for clip in &t.clips {
+                writable(&project, author, t, Some(clip.id))?;
+            }
+            project = edit_track(project, *track, |mut t| {
+                if t.frozen.take().is_none() {
+                    return invalid("the track is not frozen");
+                }
+                Ok(t)
+            })?;
         }
         Command::RenameTrack { track, name } => {
             writable_track(&project, author, *track)?;
@@ -2214,6 +2251,9 @@ pub fn apply(
         return invalid("only the user may start or stop recording");
     }
     writing::follow(&mut project, &mut perf, cmd, author, at_tick)?;
+    if let Some(old) = locked {
+        freeze::guard(&old, &project)?;
+    }
     Ok((Session { project, perf }, created))
 }
 

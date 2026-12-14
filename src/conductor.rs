@@ -3674,9 +3674,9 @@ impl Conductor {
         }
         perf.retain_inputs(|id| {
             self.session.project.track(id).is_some_and(|before| {
-                project
-                    .track(id)
-                    .is_some_and(|after| Arc::ptr_eq(&before.allocation, &after.allocation))
+                project.track(id).is_some_and(|after| {
+                    after.frozen.is_none() && Arc::ptr_eq(&before.allocation, &after.allocation)
+                })
             })
         });
         perf.active.retain(|track, active| {

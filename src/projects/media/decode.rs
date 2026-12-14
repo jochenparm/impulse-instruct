@@ -149,9 +149,19 @@ fn media_mut(project: &mut Project) -> impl Iterator<Item = &mut MediaRef> {
     project
         .tracks
         .iter_mut()
-        .filter(|track| track.is_audio())
-        .flat_map(|track| &mut Arc::make_mut(track).clips)
-        .flat_map(|clip| Arc::make_mut(clip).recordings_mut())
+        .filter(|track| track.is_audio() || track.frozen.is_some())
+        .flat_map(|track| {
+            let t = Arc::make_mut(track);
+            t.clips
+                .iter_mut()
+                .filter(|c| c.audio.is_some())
+                .flat_map(|clip| Arc::make_mut(clip).recordings_mut())
+                .chain(
+                    t.frozen
+                        .iter_mut()
+                        .flat_map(|f| Arc::make_mut(f).media_mut()),
+                )
+        })
 }
 
 pub fn at_rate(project: &Project, rate: u32) -> Result<Project, String> {

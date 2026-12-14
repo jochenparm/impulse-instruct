@@ -39,6 +39,20 @@ impl super::Project {
             |clip: &super::Clip| clip.recordings().any(|a| a.pcm.is_none() && a == source);
         let mut found = false;
         for track in &mut self.tracks {
+            if track
+                .frozen
+                .as_ref()
+                .is_some_and(|f| f.media().any(|m| m.pcm.is_none() && m == source))
+            {
+                let frozen = Arc::make_mut(track).frozen.as_mut().unwrap();
+                for m in Arc::make_mut(frozen)
+                    .media_mut()
+                    .filter(|m| m.pcm.is_none() && *m == source)
+                {
+                    m.pcm = source.pcm.clone();
+                    found = true;
+                }
+            }
             if !track.clips.iter().any(|clip| missing(clip)) {
                 continue;
             }
@@ -58,7 +72,9 @@ impl super::Project {
     }
 
     pub fn has_audio(&self) -> bool {
-        self.tracks.iter().any(|t| t.is_audio())
+        self.tracks
+            .iter()
+            .any(|t| t.is_audio() || t.frozen.is_some())
     }
 }
 

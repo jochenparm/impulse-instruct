@@ -472,6 +472,10 @@ pub fn mix_plan(project: &Project, running: &[Running], taps: &Taps, fed: &Feeds
         .iter()
         .filter_map(|t| {
             let strip = StripRef::Track { track: t.id };
+            if t.frozen.is_some() {
+                let input = Input::Audio(crate::sequencer::render::audio::Voice::new(MAX_FRAMES));
+                return Some((t, None, 0, input));
+            }
             let input = match &t.instrument {
                 Some(i) if !i.bypass => {
                     let (chain, latency) =
@@ -554,7 +558,7 @@ pub fn mix_plan(project: &Project, running: &[Running], taps: &Taps, fed: &Feeds
             let audible = tree[&t.id].audible;
             Strip {
                 track: t.id,
-                owner: t.allocation.clone(),
+                owner: t.audio_owner().clone(),
                 chain,
                 mix: t.mix,
                 fader: super::automation::Lag::new(latency),
@@ -2031,6 +2035,28 @@ fn shelved_seeds(
         .collect()
 }
 
+fn trim_shelf(shelf: &mut VecDeque<(SlotOwner, Vec<u8>)>, project: &Project) {
+    let owned = all_slots(project);
+    let dormant = |(key, strip, plugin, instance): &SlotOwner| {
+        owned
+            .get(key)
+            .is_some_and(|(s, p, i)| s == strip && *p == plugin && i == instance)
+    };
+    let mut excess = shelf
+        .iter()
+        .filter(|(o, _)| !dormant(o))
+        .count()
+        .saturating_sub(SHELF);
+    shelf.retain(|(owner, _)| {
+        if excess == 0 || dormant(owner) {
+            true
+        } else {
+            excess -= 1;
+            false
+        }
+    });
+}
+
 /// Only inserts on a track with an instrument or an audio feed run.
 pub(super) fn wanted<'p>(project: &'p Project, fed: &Feeds) -> BTreeMap<SlotKey, SlotSpec<'p>> {
     project_slots(project, Some(fed))
@@ -2056,6 +2082,9 @@ fn project_slots<'p>(project: &'p Project, fed: Option<&Feeds>) -> BTreeMap<Slot
     }
     let mut wanted = BTreeMap::new();
     for t in &project.tracks {
+        if fed.is_some() && t.frozen.is_some() {
+            continue;
+        }
         if let Some(instrument) = &t.instrument {
             let strip = StripRef::Track { track: t.id };
             let plugin = instrument.plugin.as_str();
@@ -2317,6 +2346,11 @@ impl State {
                 self.start(key, strip, plugin, instance, view);
             }
         }
+        // A dormant slot still belongs to the project. Limit only the history
+        // cache, never the sole copy of a frozen device's sound.
+        if self.shelf.len() > SHELF && self.reconciled_revision != Some(project.rev) {
+            trim_shelf(&mut self.shelf, project);
+        }
         self.reconciled_revision = Some(project.rev);
         for slot in self
             .slots
@@ -2543,7 +2577,8 @@ impl State {
                 // Losing the track's instrument or live input can make its inserts dormant.
                 // Keep an open editor until the user closes it or its insert is replaced.
                 wanted.get(key).is_none_or(|spec| !slot.matches(spec))
-                    && !(slot.editor && slot.belongs_to(project, **key))
+                    && !(slot.editor && slot.belongs_to(project, **key) && !matches!(slot.strip,
+                        StripRef::Track{track} if project.track(track).is_some_and(|t| t.frozen.is_some())))
             })
             .map(|(key, _)| *key)
             .collect();
@@ -2569,9 +2604,6 @@ impl State {
                 (key, slot.strip, slot.plugin.clone(), slot.instance.clone()),
                 state,
             ));
-            if self.shelf.len() > SHELF {
-                self.shelf.pop_front();
-            }
         }
         if let Some(helper) = slot.helper.take() {
             self.leaving.push((Instant::now(), helper));
@@ -3712,7 +3744,8 @@ fn plan_inputs(
             .collect();
         (
             t.id,
-            Arc::as_ptr(&t.allocation),
+            Arc::as_ptr(t.audio_owner()),
+            t.frozen.is_some(),
             t.is_group(),
             t.is_audio(),
             t.parent,

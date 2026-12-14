@@ -156,6 +156,9 @@ pub(super) fn audition(
         );
     }
     let (track, c) = project.clip(clip).ok_or(Refusal::NoClip(clip))?;
+    if track.frozen.is_some() {
+        return invalid("unfreeze the track before auditioning its takes");
+    }
     if source(c, take)?
         .take(take)
         .and_then(|t| t.audio.as_ref())

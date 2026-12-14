@@ -13,6 +13,8 @@ use crate::engine::supervisor::{ListenPoint, SlotKey};
 
 #[path = "audio_playback_tests.rs"]
 mod audio;
+#[path = "freeze_tests.rs"]
+mod freeze;
 
 /// `tracks` tracks of the test instrument, each playing `notes` from a
 /// launched clip, with the test delay on track `delayed`.
