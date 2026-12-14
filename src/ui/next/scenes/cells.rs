@@ -384,6 +384,18 @@ fn recording_slot(
         .with_min_y(body.top() + t::SPACE_XL)
         .with_max_y(area.bottom() - t::SPACE_XS);
     let draft = shared.recording.draft(pass);
+    let peaks = draft.as_ref().and_then(|d| d.peaks.get(&track));
+    if let Some(peaks) = peaks {
+        for peak in peaks {
+            let radius = (peak.level.min(1.) * graph.height() * 0.45).max(t::HAIRLINE);
+            let center = graph.center().y;
+            painter.vline(
+                x(peak.at.saturating_sub(start)),
+                (center - radius)..=(center + radius),
+                Stroke::new(t::STROKE_WIDTH, ink),
+            );
+        }
+    }
     let notes = draft
         .as_ref()
         .and_then(|d| d.notes.get(&track))
@@ -415,13 +427,18 @@ fn recording_slot(
         [area.left_bottom(), pos2(x(elapsed), area.bottom())],
         Stroke::new(t::STROKE_WIDTH, ink),
     );
+    let detail = match peaks {
+        Some(p) if p.iter().any(|v| v.level > 0.001) => "Audio signal".to_owned(),
+        Some(_) => "Audio silence".to_owned(),
+        None => format!("{} notes", notes.len()),
+    };
     readout(
         ui,
         body,
         &format!("{id}.recording"),
         Role::Label,
         label,
-        &format!("{} notes", notes.len()),
+        &detail,
     );
 }
 
