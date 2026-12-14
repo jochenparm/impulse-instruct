@@ -729,3 +729,84 @@ fn ci_record_timeline_takes() {
     app.restart();
     assert!(matches(&app), "reopened notes, passes, picks and placement");
 }
+
+#[test]
+#[ignore = "requires a virtual display, private audio and the ALSA sequencer"]
+fn ci_audio_and_midi_scene() {
+    use super::sound;
+    let keyboard = Keyboard::open();
+    let app = App::start(Opts {
+        private_midi: true,
+        midi_input: Some(keyboard.addr),
+        ..Default::default()
+    });
+    app.fullscreen();
+    cmd(
+        &app,
+        json!({"cmds":[
+            {"cmd":"add_track","name":"Keys"},
+            {"cmd":"add_audio_track","name":"Voice"},
+            {"cmd":"add_scene","name":"Verse"}
+        ]}),
+    );
+    cmd(
+        &app,
+        json!({"cmd":"set_audio_input","track":1,"input":{"device":"alsa:pulse","channel":1}}),
+    );
+    for track in 0..2 {
+        cmd(&app, json!({"cmd":"arm_track","track":track,"armed":true}));
+    }
+    let receiver =
+        i32::try_from(get(&app, "/api/midi/routes")["client"].as_i64().unwrap()).unwrap();
+    app.until("microphone and keyboard connected", 5., |a| {
+        (a.has_microphone_stream() && keyboard.subscribed_by(receiver)).then_some(())
+    });
+    let click = |id: &str| app.click(&app.by_id(id));
+    click("scenes.cell.2.1.select");
+    click("transport.count_in");
+    click("transport.count_in.1");
+    app.until("one bar before recording", 5., |a| {
+        (a.tree().by_id("transport.count_in")?.value.as_deref() == Some("1 bar")).then_some(())
+    });
+    app.key("shift+F9");
+    app.by_id("transport.count_in.progress");
+    keyboard.note_to(receiver, 59, 90, 120);
+    app.speak(&sound::sine(220., 0.4));
+    app.until("both cells recording", 5., |a| {
+        let t = a.tree();
+        (t.by_id("scenes.cell.2.0.recording")?.name()? == "Recording"
+            && t.by_id("scenes.cell.2.1.recording")?.name()? == "Recording")
+            .then_some(())
+    });
+    keyboard.note_to(receiver, 64, 96, 180);
+    app.speak(&sound::sine(440., 0.55));
+    app.until("waveform beside recorded notes", 5., |a| {
+        let t = a.tree();
+        (t.by_id("scenes.cell.2.0.recording")?.value.as_deref() == Some("1 notes")
+            && t.by_id("scenes.cell.2.1.recording")?.value.as_deref() == Some("Audio signal"))
+        .then_some(())
+    });
+    app.shot("microphone-keys");
+    click("transport.stop");
+    let tracks = |a: &App| get(a, "/api/project")["project"]["tracks"].clone();
+    let recorded = app.until("both cells landed", 8., |a| {
+        let t = tracks(a);
+        t[0]["clips"][0]["notes"].as_array()?;
+        t[1]["clips"][0]["audio"]["media"]["sha256"].as_str()?;
+        Some(t)
+    });
+    let notes = recorded[0]["clips"][0]["notes"].as_array().unwrap();
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0]["pitch"], 64);
+    assert_eq!(
+        recorded[0]["clips"][0]["len"],
+        recorded[1]["clips"][0]["len"]
+    );
+    app.key("ctrl+z");
+    app.until("one Undo removes both cells", 5., |a| {
+        let t = tracks(a);
+        (0..2)
+            .all(|i| t[i]["clips"].as_array().is_some_and(Vec::is_empty))
+            .then_some(())
+    });
+}
