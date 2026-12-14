@@ -1221,11 +1221,7 @@ pub fn apply(
         mut project,
         mut perf,
     } = session;
-    let locked = project
-        .tracks
-        .iter()
-        .any(|t| t.frozen.is_some())
-        .then(|| project.clone());
+    let locked = freeze::locked(&project);
     let was_playing = perf.playing;
     let pass = perf.scene_pass.clone();
     if perf.audition.is_some()
@@ -2251,9 +2247,7 @@ pub fn apply(
         return invalid("only the user may start or stop recording");
     }
     writing::follow(&mut project, &mut perf, cmd, author, at_tick)?;
-    if let Some(old) = locked {
-        freeze::guard(&old, &project)?;
-    }
+    freeze::guard(&locked, &project)?;
     Ok((Session { project, perf }, created))
 }
 
