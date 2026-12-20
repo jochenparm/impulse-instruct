@@ -1260,6 +1260,7 @@ fn the_drawn_playhead_follows_clip_time_across_splits_and_wraps() {
     }
 }
 
+mod automation_points;
 mod header_edits;
 mod keys;
 mod pointer;

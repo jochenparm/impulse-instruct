@@ -5,15 +5,15 @@ use egui::{ComboBox, DragValue, Ui};
 use km_ipc::wire::ParamInfo;
 
 use super::instrument::plain_value;
-use crate::command::Command;
 use crate::conductor::Handle;
 use crate::engine::params::Parameters;
 use crate::model::{AutoPoint, Clip, ClipId, InsertId, ParamTarget, Track};
+use crate::ui::next::kit;
 
 #[derive(Default)]
 pub(super) struct Lane {
     active: Option<(ClipId, ParamTarget)>,
-    selected: Option<u32>,
+    selected: Option<AutoPoint>,
     tick: u32,
     value: f64,
     filter: String,
@@ -21,11 +21,19 @@ pub(super) struct Lane {
 
 pub(super) struct LaneControls<'a> {
     pub points: &'a [AutoPoint],
+    pub edit: Option<Vec<AutoPoint>>,
     pub info: Option<ParamInfo>,
     pub picked: bool,
 }
 
 type Bank = (Option<InsertId>, Arc<Parameters>);
+
+pub(super) fn lane_points(clip: &Clip, target: ParamTarget) -> &[AutoPoint] {
+    clip.automation
+        .iter()
+        .find(|a| a.target == target)
+        .map_or(&[], |lane| &lane.points)
+}
 
 fn parameter(banks: &[Bank], target: ParamTarget) -> Option<&ParamInfo> {
     banks
@@ -88,51 +96,59 @@ impl Lane {
             return None;
         };
         let info = parameter(&banks, target);
-        let points = clip
-            .automation
-            .iter()
-            .find(|a| a.target == target)
-            .map_or(&[][..], |lane| lane.points.as_slice());
+        let points = lane_points(clip, target);
+        let at = |tick| {
+            points
+                .binary_search_by_key(&tick, |p| p.tick)
+                .ok()
+                .map(|i| points[i])
+        };
         if self.active != Some((clip.id, target)) {
             self.active = Some((clip.id, target));
-            self.selected = points.first().map(|p| p.tick);
-            self.tick = self.selected.unwrap_or(0);
+            self.selected = points.first().copied();
+            self.tick = self.selected_tick().unwrap_or(0);
             self.value = points
                 .first()
                 .map_or_else(|| info.map_or(0.0, |p| p.value), |p| p.value);
+        } else if let Some(source) = self.selected {
+            // A change elsewhere in the lane must leave this draft alone.
+            match at(source.tick) {
+                Some(updated) if updated != source => self.place(updated, true),
+                None => self.selected = None,
+                _ => {}
+            }
         }
         let length = clip.len.max(1);
         self.tick = self.tick.min(length - 1);
-        self.selected = self
-            .selected
-            .filter(|s| points.iter().any(|p| p.tick == *s));
+        let mut edit = None;
         ui.horizontal_wrapped(|ui| {
-            let previous = self.selected;
             let selector = ComboBox::from_id_salt("automation_point")
                 .selected_text(
-                    previous.map_or_else(|| "New point".into(), |t| format!("Point {t}")),
+                    self.selected_tick()
+                        .map_or_else(|| "New point".into(), |t| format!("Point {t}")),
                 )
                 .show_ui(ui, |ui| {
-                    let new = ui.selectable_value(&mut self.selected, None, "New point");
-                    picked |= new.clicked();
+                    let new = ui.selectable_label(self.selected.is_none(), "New point");
+                    if kit::clicked_on(&new, target) {
+                        self.selected = None;
+                        picked = true;
+                    }
                     super::probe::identify(&new, &id("point.new"));
                     for p in points {
-                        let entry = ui.selectable_value(
-                            &mut self.selected,
-                            Some(p.tick),
+                        let entry = ui.selectable_label(
+                            self.selected == Some(*p),
                             format!("{} · {}", p.tick, p.value),
                         );
-                        picked |= entry.clicked();
+                        if kit::clicked_on(&entry, (target, *p)) {
+                            if self.selected != Some(*p) {
+                                self.place(*p, true);
+                            }
+                            picked = true;
+                        }
                         super::probe::identify(&entry, &id(&format!("point.select.{}", p.tick)));
                     }
                 });
             super::probe::identify(&selector.response, &id("point.select"));
-            if previous != self.selected
-                && let Some(p) = points.iter().find(|p| Some(p.tick) == self.selected)
-            {
-                self.tick = p.tick;
-                self.value = p.value;
-            }
             ui.label("Tick");
             let tick = ui
                 .add(DragValue::new(&mut self.tick).range(0..=length - 1))
@@ -150,10 +166,11 @@ impl Lane {
             super::probe::identify(&value, &id("point.value"));
             let apply = ui.button("Apply point");
             super::probe::identify(&apply, &id("point.apply"));
-            let add = apply.clicked();
+            let add = kit::clicked_on(&apply, (target, self.selected, clip.len, at(self.tick)));
             let remove = ui.add_enabled(self.selected.is_some(), egui::Button::new("Remove point"));
             super::probe::identify(&remove, &id("point.remove"));
-            if add || remove.clicked() {
+            let delete = kit::clicked_on(&remove, (target, self.selected));
+            if add || delete {
                 picked = true;
                 if let Some(p) = info
                     && p.steps > 0
@@ -164,23 +181,14 @@ impl Lane {
                     tick: self.tick,
                     value: self.value,
                 });
-                let edited = edit_points(points, self.selected, new);
-                if edited != points {
-                    handle.user(
-                        "Edit automation point",
-                        Command::SetAutomation {
-                            allow_tail: true,
-                            clip: clip.id,
-                            target,
-                            points: edited,
-                        },
-                    );
-                }
-                self.selected = new.map(|p| p.tick);
+                let edited = edit_points(points, self.selected_tick(), new);
+                edit = (edited != points).then_some(edited);
+                self.selected = new;
             }
         });
         Some(LaneControls {
             points,
+            edit,
             info: info.cloned(),
             picked,
         })
@@ -262,7 +270,7 @@ impl Lane {
     }
 
     pub(super) fn selected_tick(&self) -> Option<u32> {
-        self.selected
+        self.selected.map(|p| p.tick)
     }
 
     pub(super) fn target(&self) -> Option<ParamTarget> {
@@ -279,6 +287,6 @@ impl Lane {
     pub(super) fn place(&mut self, point: AutoPoint, existing: bool) {
         self.tick = point.tick;
         self.value = point.value;
-        self.selected = existing.then_some(point.tick);
+        self.selected = existing.then_some(point);
     }
 }
