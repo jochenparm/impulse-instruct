@@ -1,7 +1,10 @@
-use super::{ClipView, Viewport, control, time::marked, tokens};
+use super::{ClipView, Command, Viewport, control, time::marked, tokens};
 use crate::{
     model::{AutoPoint, Clip, ParamTarget},
-    ui::{automation::Lane, instrument::plain_value},
+    ui::{
+        automation::{Lane, lane_points},
+        instrument::plain_value,
+    },
 };
 use egui::{Pos2, Rect, Sense, Stroke, Ui, pos2};
 
@@ -90,6 +93,21 @@ impl Automation {
             .lane
             .target()
             .expect("controls return a lane with a target");
+        if let Some(edited) = controls.edit {
+            // SetAutomation replaces the whole lane, including any intervening edits.
+            let before = points.to_vec();
+            let len = ctx.clip.len;
+            ctx.submit(
+                "Edit automation point",
+                Command::SetAutomation {
+                    allow_tail: true,
+                    clip: ctx.clip.id,
+                    target,
+                    points: edited,
+                },
+                move |_, clip| clip.len == len && lane_points(clip, target) == before,
+            );
+        }
         let tick = self.lane.selected_tick();
         let pick = |s: &mut super::EditSelection| {
             s.points(
