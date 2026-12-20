@@ -1,6 +1,6 @@
 //! An in-place render uses the same helpers and the same compensated stem
 //! as export. Leave levels, routing and mix automation on the live strip.
-use super::{Job, ListenPoint, Seed, Studio, render};
+use super::{FRAME_EPSILON, Job, ListenPoint, Seed, Studio, render, ticks_per_sample};
 use crate::command::Session;
 use crate::model::{
     Active, AudioClip, Frozen, LaneTarget, SongTransport, TimelinePrint, TrackId, audio::MediaRef,
@@ -217,6 +217,7 @@ pub(crate) fn render_track(
         }
     }
     job.session.perf.song = None;
+    let step = ticks_per_sample(project.tempo.bpm, f64::from(rate));
     let mut clips = BTreeMap::new();
     for clip in &owner.clips {
         let active = &mut job.session.perf.active;
@@ -238,8 +239,21 @@ pub(crate) fn render_track(
                 launch: 0,
             },
         );
-        job.to = u64::from(clip.len);
-        let mut audio = AudioClip::new(MediaRef::recorded(rate, stem(&job)?)?);
+        // Audio repeats at the trim or warped boundary. Render through the
+        // enclosing tick, then remove its padding before it becomes audible.
+        let cycle = clip.audio.as_ref().map(|audio| match audio.warped() {
+            Some(map) => (map.ticks / step - FRAME_EPSILON).ceil().max(1.) as usize,
+            None => audio.region(rate).len(),
+        });
+        job.to = cycle.map_or(u64::from(clip.len), |n| (n as f64 * step).ceil() as u64);
+        let mut frames = stem(&job)?;
+        if let Some(size) = cycle {
+            if frames.len() < size {
+                return Err("the render ended before the clip's audio".into());
+            }
+            frames.truncate(size);
+        }
+        let mut audio = AudioClip::new(MediaRef::recorded(rate, frames)?);
         audio.looped = clip.audio.as_ref().is_none_or(|a| a.looped);
         clips.insert(clip.id, Arc::new(audio));
     }
