@@ -26,6 +26,7 @@ mod clock;
 mod context_actions;
 mod create_clip;
 mod editors;
+mod freeze;
 mod midi;
 mod minimum_rails;
 mod next;

@@ -227,6 +227,16 @@ Choose an input and arm the audio track. You can arm MIDI tracks at the same tim
 
 Audio comes directly from the selected channels, before the track's effects and fader. **Off** silences monitoring while recording continues. Kapellmeister aligns the input's capture timestamp with the audible playhead, including device and plugin delay. Input quantization applies only to MIDI. The project keeps the recorded audio as stereo 32-bit float WAV files under `media/`.
 
+### Freeze and bounce in place
+
+Open the track menu in Scenes or right-click its name in the mixer. Choose **Freeze track** to play rendered audio while the instrument and effects are unloaded. The snowflake on the track header or mixer strip restores the original clips, devices and sound. While frozen, the track still responds to volume, pan, mute, solo, sends and mix automation. Unfreeze before changing the clips, their Timeline placements or the devices.
+
+**Bounce in place** replaces the material with audio and removes the devices and external MIDI output. It reuses an existing freeze when available. One **Undo** restores the track.
+
+The render captures each launcher clip at the project tempo and prints the Timeline separately, including gaps, offsets and up to two seconds of release. The resulting audio plays at its recorded speed. Unfreeze before changing the tempo if you want to render at the new speed. For a clip shared by several Scenes, use separate copies if the Scenes trigger different sidechain sources. Disarm the track and finish recording or auditioning first. MIDI tracks need an active software instrument.
+
+The Producer and MCP offer `freeze_track`, `unfreeze_track` and `bounce_in_place` with a `track` number. Ask the Producer to freeze or bounce in a separate turn. HTTP and MCP can include the current project `epoch` with a freeze or bounce request.
+
 ## Known limits
 
 Kapellmeister is at 0.9. What it does not do:
@@ -333,6 +343,9 @@ POST /api/projects/new      {}: an empty project under a new name, which the ans
 POST /api/projects/checkpoint   {"name": "Verse ready"}: names the project as it stands; refused with the reason without history
 POST /api/projects/duplicate    {"name": "Song 2"}: a copy with its history, then open
 POST /api/projects/rename   {"name": "Song"}
+POST /api/tracks/freeze     {"track": 0}
+POST /api/cmd/unfreeze_track {"track": 0}
+POST /api/tracks/bounce-in-place {"track": 0}
 POST /api/cmd               one command, or {"label", "at", "epoch", "cmds": [...]}; with the epoch of GET /api/project it is refused once another project is open
 POST /api/cmd/{name}        named arguments as JSON, optional ?at=next_bar&label=...
 GET  /api/log?since=<rev>   what changed after a revision

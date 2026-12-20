@@ -19,6 +19,47 @@ pub(super) fn show(
     workspace: &mut Workspace,
     frame_view: &View,
 ) {
+    let selected = workspace.selection.focus;
+    if let Selection::Track(id) | Selection::Clip(id, _) = selected
+        && let Some(track) = frame_view.session.project.track(id)
+        && let Some(print) = &track.frozen
+    {
+        let tick = workspace.handle.clock().1;
+        ui.horizontal_wrapped(|ui| {
+            tabs(ui, &mut workspace.selection, frame_view, track, tick);
+            let (rect, _) = ui.allocate_exact_size(Vec2::splat(tokens::SPACE_XL), Sense::hover());
+            super::freeze::snowflake(ui, rect, frame_view, track, "detail");
+            let label = note(ui, "Frozen · Unfreeze to edit clips and devices");
+            crate::ui::probe::identify(&label, "detail.frozen");
+        });
+        if let Selection::Clip(_, clip) = selected
+            && let Some(audio) = print.clips.get(&clip)
+            && let Some((_, source)) = frame_view.session.project.clip(clip)
+        {
+            if let Some(wave) = super::waveform::Waveform::new(audio, source.len) {
+                let area = ui.available_rect_before_wrap().shrink(tokens::SPACE_SM);
+                wave.overview(&ui.painter_at(area), area, tokens::TRACKS[8].1, true);
+            } else {
+                note(
+                    ui,
+                    "Render missing · Unfreeze to restore the original sound",
+                );
+            }
+        } else {
+            let devices = super::devices::chain(
+                &frame_view.session.project,
+                crate::model::StripRef::Track { track: id },
+                &workspace.engine.registry,
+            );
+            ui.horizontal_wrapped(|ui| {
+                for (i, d) in devices.into_iter().enumerate() {
+                    let label = ui.add_enabled(false, egui::Button::new(d.name));
+                    crate::ui::probe::identify(&label, &format!("detail.frozen.device.{i}"));
+                }
+            });
+        }
+        return;
+    }
     match workspace.selection.focus {
         Selection::Clip(track, clip) => {
             editors::show(ui, state, workspace, track, clip, frame_view)

@@ -643,10 +643,21 @@ fn track_header(
         pos2(head.right() - t::SPACE_XL, head.top()),
         head.right_bottom(),
     );
-    let title = Rect::from_min_max(
+    let mut title = Rect::from_min_max(
         pos2(swatch.right() + t::SPACE_SM, head.top()),
         menu_rect.left_bottom(),
     );
+    if let Some(target) = frame.project.track(track.id).filter(|t| t.frozen.is_some()) {
+        let rect = title.with_min_x(title.right() - t::SPACE_XL);
+        title.max.x = rect.left();
+        super::freeze::snowflake(
+            header,
+            rect,
+            frame.view,
+            target,
+            &format!("track.{}", track.id.0),
+        );
+    }
     p.with_clip_rect(p.clip_rect().intersect(title)).text(
         title.left_center(),
         egui::Align2::LEFT_CENTER,
@@ -665,7 +676,11 @@ fn track_header(
     let menu = named(
         header.interact(
             menu_rect,
-            header.make_persistent_id(&menu_id),
+            header.make_persistent_id((
+                &menu_id,
+                frame.view.epoch(),
+                Arc::as_ptr(&track.allocation),
+            )),
             egui::Sense::click(),
         ),
         &menu_id,

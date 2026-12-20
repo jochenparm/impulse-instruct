@@ -501,6 +501,7 @@ pub(super) fn track_header(
     label(&paint, name, &track.name, TEXT);
     let clips = track.clips.len();
     let caption = match source {
+        _ if track.frozen.is_some() => "Frozen".to_owned(),
         None if track.is_group() => order.summary(track),
         Some(source) => source.caption(),
         None if frame
@@ -526,7 +527,21 @@ pub(super) fn track_header(
     });
     let detail = Rect::from_min_max(name.left_bottom(), pos2(name.right(), rect.bottom()));
     let base = format!("timeline.track.{}", track.id.0);
-    if track.is_audio() {
+    if track.frozen.is_some() {
+        super::super::freeze::snowflake(
+            ui,
+            detail.with_max_x(detail.left() + SPACE_XL),
+            frame.view,
+            track,
+            &base,
+        );
+        label(
+            &paint,
+            detail.with_min_x(detail.left() + SPACE_XL),
+            "Frozen",
+            TEXT_MUTED,
+        );
+    } else if track.is_audio() {
         super::super::inputs::button(ui, detail, &base, frame.handle, frame.view, track);
     } else {
         paint

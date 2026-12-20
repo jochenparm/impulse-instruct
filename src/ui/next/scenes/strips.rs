@@ -271,7 +271,11 @@ impl Mixer<'_> {
         if names.is_empty() {
             names.push('—');
         }
-        let row = ui.add(egui::Label::new(RichText::new(&names).size(t::CAPTION)).truncate());
+        let frozen = matches!(channel,Channel::Track(t) if t.frozen.is_some());
+        let row = ui.add_enabled(
+            !frozen,
+            egui::Label::new(RichText::new(&names).size(t::CAPTION)).truncate(),
+        );
         named(row, &format!("{base}.devices")).on_hover_text(names);
     }
 
@@ -427,6 +431,7 @@ impl Mixer<'_> {
                 }
                 if let Channel::Track(tr) = channel
                     && tr.is_audio()
+                    && tr.frozen.is_none()
                 {
                     let r = section(&mut first, t::CAPTION + t::SPACE_XS);
                     super::super::inputs::button(
@@ -604,7 +609,11 @@ impl Mixer<'_> {
                         ui.allocate_exact_size(vec2(t::SPACE_LG, t::BUTTON_HEIGHT), Sense::hover());
                     self.workspace.groups.chevron(ui, tr, rect, &base);
                 }
-                if let Some(who) = &tr.owner {
+                if tr.frozen.is_some() {
+                    let (rect, _) =
+                        ui.allocate_exact_size(vec2(t::SPACE_XL, t::BUTTON_HEIGHT), Sense::hover());
+                    super::super::freeze::snowflake(ui, rect, self.view, tr, &base);
+                } else if let Some(who) = &tr.owner {
                     let activity = self
                         .workspace
                         .agent
@@ -623,6 +632,13 @@ impl Mixer<'_> {
                 let response =
                     ui.add_sized(vec2(ui.available_width(), ui.available_height()), face);
                 let response = named(response, &format!("{base}.select"));
+                if !tr.is_group() {
+                    egui::Popup::context_menu(&response)
+                        .id(response
+                            .id
+                            .with((self.view.epoch(), Arc::as_ptr(&tr.allocation))))
+                        .show(|ui| super::super::freeze::menu(ui, self.view, tr, &base));
+                }
                 return kit::clicked_target(&response, self.view.epoch(), owner.clone())
                     .map(|_| tr.id);
             }
@@ -834,7 +850,7 @@ impl TrackControls<'_> {
             self.mix("Solo track", None, None, None, Some(!tr.mix.solo));
         }
         let armed = self.view.session.perf.armed(tr.id);
-        let arm = !tr.is_group() && toggle("arm", "Arm", Icon::Arm, armed);
+        let arm = !tr.is_group() && tr.frozen.is_none() && toggle("arm", "Arm", Icon::Arm, armed);
         let lock = locked.is_some_and(|state| toggle("lock", "Lock for agents", Icon::Lock, state));
         if arm {
             if tr.is_audio() && !armed && input.is_none() {

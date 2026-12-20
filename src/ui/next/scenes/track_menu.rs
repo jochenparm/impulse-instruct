@@ -16,10 +16,16 @@ pub(super) fn show(
 ) {
     let track_id = track.id.0;
     if !track.is_group()
+        && track.frozen.is_none()
         && named(ui.button("Add clip"), &format!("track.{track_id}.clip.add")).clicked()
     {
         frame.create_clip(track, create::Destination::Unassigned, open);
         ui.close();
+    }
+    if let Some(target) = frame.project.track(track.id)
+        && open.is_none_or(|o| o.matches(frame.project))
+    {
+        super::super::freeze::menu(ui, frame.view, target, &format!("track.{track_id}"));
     }
     cells::lock(
         ui,
@@ -78,7 +84,9 @@ pub(super) fn show(
                     &format!("clip.{id}.lock"),
                     open,
                 );
-                if named(ui.button("Remove"), &format!("clip.{id}.remove")).clicked() {
+                if track.frozen.is_none()
+                    && named(ui.button("Remove"), &format!("clip.{id}.remove")).clicked()
+                {
                     frame.menu_edit(open, "Remove clip", Command::RemoveClip { clip: clip.id });
                     ui.close();
                 }
