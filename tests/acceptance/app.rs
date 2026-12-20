@@ -876,10 +876,15 @@ impl App {
 
     /// The window as `<name>.png` in the scenario's folder.
     pub fn shot(&self, name: &str) -> PathBuf {
+        self.shot_then(name, || {})
+    }
+
+    /// Act as soon as X11 has returned the pixels, before encoding the PNG.
+    pub fn shot_then(&self, name: &str, action: impl FnOnce()) -> PathBuf {
         // The frame the tree showed last is on the screen once the next one is.
         self.wait_frames(self.frame());
         let path = self.dir.join(format!("{name}.png"));
-        self.display.screenshot(self.window(), &path, None);
+        self.display.screenshot(self.window(), &path, None, action);
         path
     }
 
@@ -966,7 +971,7 @@ impl App {
             self.until_painted(win, (0, 0), win.size);
         }
         let path = self.dir.join(format!("{name}.png"));
-        self.display.screenshot(win.id, &path, panel);
+        self.display.screenshot(win.id, &path, panel, || {});
         path
     }
 
