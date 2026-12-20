@@ -86,6 +86,83 @@ fn port(port: i32, name: &str) -> PortInfo {
     }
 }
 
+#[test]
+fn an_open_port_picker_keeps_the_target_when_a_row_above_it_disappears() {
+    check_port_change(false);
+}
+
+#[test]
+fn a_new_port_cannot_inherit_a_held_click_on_its_predecessor() {
+    check_port_change(true);
+}
+
+fn check_port_change(replace: bool) {
+    let (handle, _ports, _worker) = conductor::spawn(Session::default(), Box::new(|_| true));
+    let publish = |ports| {
+        handle.shared().publish_routing(RouterStatus {
+            ports,
+            ..Default::default()
+        })
+    };
+    let screen = Screen::new(egui::vec2(800., 500.));
+    let mut devices = crate::ui::devices::Devices::default();
+    let mut draw = |events| screen.frame(events, |ui| devices.clock(ui, &handle));
+    let menu = "studio.monitor.port";
+    let target = "studio.monitor.port.choice.21.1";
+    let profile = "studio.monitor.profile";
+
+    publish(vec![port(0, "Other"), port(1, "Keys")]);
+    draw(vec![]);
+    let open = draw(vec![])[menu].rect.center();
+    draw(press(open));
+    draw(release(open));
+    draw(vec![]);
+    let point = draw(vec![])[target].rect.center();
+    if replace {
+        draw(press(point));
+        publish(vec![port(0, "Other"), port(1, "Replacement")]);
+    } else {
+        publish(vec![port(1, "Keys")]);
+    }
+    let held = draw(vec![]);
+    assert!(held[target].rect.contains(point));
+    if replace {
+        // Even the original name returning at the same address needs a fresh click.
+        publish(vec![port(0, "Other"), port(1, "Keys")]);
+        draw(vec![]);
+    } else {
+        draw(press(point));
+    }
+    draw(release(point));
+    let mut after = draw(vec![]);
+    assert_eq!(after.contains_key(profile), !replace);
+
+    // Reopening must use the current list, and a fresh click must work.
+    if after.contains_key(target) {
+        draw(press(open));
+        draw(release(open));
+        after = draw(vec![]);
+    }
+    assert!(!after.contains_key(target));
+    draw(press(open));
+    draw(release(open));
+    draw(vec![]);
+    let updated = draw(vec![]);
+    assert_eq!(
+        updated.contains_key("studio.monitor.port.choice.21.0"),
+        replace
+    );
+    let select = if replace {
+        target
+    } else {
+        "studio.monitor.port.off"
+    };
+    let point = updated[select].rect.center();
+    draw(press(point));
+    draw(release(point));
+    assert_eq!(draw(vec![]).contains_key(profile), replace);
+}
+
 fn tap(port: i32, value: u8) -> Tap {
     Tap {
         at: std::time::Instant::now(),

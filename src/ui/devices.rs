@@ -22,6 +22,21 @@ pub struct Devices {
     chart: chart::Chart,
 }
 
+// A MIDI rescan can move a different port under a pending click. Keep the
+// visible order until the popup closes and retire vanished rows in place.
+#[derive(Clone, Default)]
+struct OpenPicker {
+    frame: u64,
+    rows: Vec<Choice>,
+}
+
+#[derive(Clone)]
+struct Choice {
+    key: String,
+    name: String,
+    available: bool,
+}
+
 fn picker<'a>(
     ui: &mut Ui,
     label: &str,
@@ -29,14 +44,40 @@ fn picker<'a>(
     selected: &mut Option<String>,
     choices: impl Iterator<Item = (String, &'a str)>,
 ) {
+    let popup = ui.make_persistent_id((id, "choices"));
+    let frame = ui.ctx().cumulative_frame_nr();
+    let previous = ui.data_mut(|d| d.remove_temp::<OpenPicker>(popup));
     let pick = ComboBox::from_label(label)
         .selected_text(selected.as_deref().unwrap_or("Off"))
         .show_ui(ui, |ui| {
             let off = ui.selectable_value(selected, None, "Off");
             probe::identify(&off, &format!("{id}.off"));
-            for (key, name) in choices {
-                let row = ui.selectable_value(selected, Some(name.to_owned()), name);
-                probe::identify(&row, &format!("{id}.choice.{key}"));
+            let rows = if let Some(mut old) = previous.filter(|old| frame <= old.frame + 1) {
+                let live: BTreeMap<_, _> = choices.collect();
+                for row in &mut old.rows {
+                    row.available &= live.get(&row.key).copied() == Some(row.name.as_str());
+                }
+                old.rows
+            } else {
+                choices
+                    .map(|(key, name)| Choice {
+                        key,
+                        name: name.into(),
+                        available: true,
+                    })
+                    .collect()
+            };
+            for choice in &rows {
+                let chosen = selected.as_ref() == Some(&choice.name);
+                let mut row = ui.add_enabled(
+                    choice.available,
+                    egui::Button::selectable(chosen, &choice.name),
+                );
+                if row.clicked() && !chosen {
+                    *selected = Some(choice.name.clone());
+                    row.mark_changed();
+                }
+                probe::identify(&row, &format!("{id}.choice.{}", choice.key));
             }
             let viewport = ui.interact(
                 ui.min_rect().intersect(ui.clip_rect()),
@@ -45,7 +86,13 @@ fn picker<'a>(
             );
             viewport.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ScrollView, true, label));
             probe::identify(&viewport, &format!("{id}.choices"));
+            OpenPicker { frame, rows }
         });
+    if let Some(rows) = pick.inner
+        && ComboBox::is_open(ui.ctx(), pick.response.id)
+    {
+        ui.data_mut(|d| d.insert_temp(popup, rows));
+    }
     probe::identify(&pick.response, id);
 }
 
