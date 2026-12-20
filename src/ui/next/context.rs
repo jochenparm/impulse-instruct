@@ -97,7 +97,7 @@ pub(super) struct Open {
 }
 
 impl Open {
-    fn matches(&self, now: &Project) -> bool {
+    pub(super) fn matches(&self, now: &Project) -> bool {
         let before = &self.project;
         let same_track = |t| {
             before

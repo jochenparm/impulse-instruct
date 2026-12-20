@@ -8,6 +8,7 @@ mod clipboard;
 mod context;
 mod detail;
 pub(crate) mod devices;
+mod freeze;
 mod gallery;
 mod groups;
 mod history;
@@ -82,6 +83,7 @@ pub struct Shell {
     ask: ask::Line,
     sheet: menus::ShortcutSheet,
     notes: notes::Actions,
+    render: freeze::Render,
     api: Option<String>,
 }
 
@@ -124,6 +126,7 @@ impl Shell {
             ask: ask::Line::default(),
             sheet: Default::default(),
             notes: Default::default(),
+            render: Default::default(),
             api,
         }
     }
@@ -197,6 +200,7 @@ impl eframe::App for Shell {
             self.last_detail_target = None;
             self.workspace.clipboard.reset_feedback();
             self.notes = Default::default();
+            self.render = Default::default();
             self.workspace.editors = Default::default();
             self.workspace.timeline = timeline::Timeline::default();
             self.workspace.browser.reset(&self.workspace.engine);
@@ -295,6 +299,8 @@ impl eframe::App for Shell {
             &self.workspace.handle,
             &mut self.workspace.selection,
         );
+        self.render
+            .finish(root.ctx(), &self.workspace.handle, projects.as_ref());
         if let Some(projects) = projects {
             self.projects.show_dialog(root.ctx(), &projects, self.epoch);
         }

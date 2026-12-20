@@ -219,8 +219,16 @@ fn badge(ui: &Ui, title: &mut Rect, y: f32, text: String, color: Color32, pill: 
     badge
 }
 
-fn miniature(ui: &Ui, rect: Rect, id: &str, clip: &Arc<Clip>, cache: &mut Cache, color: Color32) {
-    if let Some(audio) = &clip.audio {
+fn miniature(
+    ui: &Ui,
+    rect: Rect,
+    id: &str,
+    track: &Track,
+    clip: &Arc<Clip>,
+    cache: &mut Cache,
+    color: Color32,
+) {
+    if let Some(audio) = track.playback_audio(clip) {
         let waveform = crate::ui::next::waveform::Waveform::new(audio, clip.len);
         let text = if waveform.is_some() {
             "Audio waveform"
@@ -675,6 +683,7 @@ pub(super) fn draw(
                 &ui,
                 mini,
                 &format!("{id}.preview.miniature"),
+                track,
                 clip,
                 cache,
                 ink,
@@ -907,7 +916,15 @@ pub(super) fn draw(
             bounds.left_top() + vec2(t::SPACE_SM, top),
             rect.right_bottom() - vec2(t::SPACE_SM, bottom),
         );
-        miniature(&ui, mini, &format!("{id}.miniature"), clip, cache, ink);
+        miniature(
+            &ui,
+            mini,
+            &format!("{id}.miniature"),
+            track,
+            clip,
+            cache,
+            ink,
+        );
     }
     if let (Some(a), Some(c)) = (active, current)
         && pass.is_none()
