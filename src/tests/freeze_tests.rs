@@ -73,6 +73,55 @@ fn shared_clips_cannot_silently_change_their_sidechain() {
     }
     let result = render_track(&s, TRACK, &studio, RATE, vec![]);
     assert!(matches!(result,Err(why) if why.contains("sidechain")));
+    let mut group = key;
+    for name in ["Keys", "Band"] {
+        let outer = TrackId(s.project.next_id);
+        s = apply(
+            s,
+            &Command::GroupTracks {
+                tracks: vec![group],
+                name: name.into(),
+            },
+            &Author::User,
+            0,
+        )
+        .unwrap()
+        .0;
+        group = outer;
+    }
+    Arc::make_mut(&mut s.project.tracks[0]).inserts[0]
+        .sidechain
+        .as_mut()
+        .unwrap()
+        .source = StripRef::Track { track: group };
+    let nested = render_track(&s, TRACK, &studio, RATE, vec![]);
+    assert!(
+        matches!(nested,Err(why) if why.contains("sidechain")),
+        "the source is inside a subgroup"
+    );
+    let bus = crate::model::BusId(s.project.next_id);
+    for cmd in [
+        Command::AddBus {
+            name: "Return".into(),
+        },
+        Command::SetSend {
+            track: group,
+            bus,
+            level: Some(1.),
+        },
+    ] {
+        s = apply(s, &cmd, &Author::User, 0).unwrap().0;
+    }
+    Arc::make_mut(&mut s.project.tracks[0]).inserts[0]
+        .sidechain
+        .as_mut()
+        .unwrap()
+        .source = StripRef::Bus { bus };
+    let sent = render_track(&s, TRACK, &studio, RATE, vec![]);
+    assert!(
+        matches!(sent,Err(why) if why.contains("sidechain")),
+        "the subgroup also feeds the return"
+    );
     Arc::make_mut(&mut s.project.scenes[1])
         .clips
         .insert(key, first);
@@ -81,7 +130,7 @@ fn shared_clips_cannot_silently_change_their_sidechain() {
     let mut media = crate::model::audio::MediaRef::recorded(RATE, vec![[1.; 2]; 400]).unwrap();
     media.pcm = None;
     let audio = Arc::new(crate::model::AudioClip::new(media));
-    Arc::make_mut(&mut s.project.tracks[1]).frozen = Some(Arc::new(Frozen {
+    Arc::make_mut(&mut s.project.tracks[3]).frozen = Some(Arc::new(Frozen {
         allocation: Arc::default(),
         clips: [(first, audio.clone()), (ClipId(10), audio)].into(),
         timeline: None,

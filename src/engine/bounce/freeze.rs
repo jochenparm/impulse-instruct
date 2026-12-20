@@ -29,7 +29,10 @@ fn inputs(project: &Project, target: TrackId) -> Result<BTreeSet<TrackId>, Strin
             {
                 continue;
             }
-            if track != target && !t.is_group() {
+            if t.is_group() {
+                // Its children will be visited later, even when reached via a send.
+                needed.insert(strip);
+            } else if track != target {
                 sources.insert(track);
             }
             if t.frozen.is_some() {
