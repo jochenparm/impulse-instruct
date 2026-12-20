@@ -34,7 +34,6 @@ impl Handle {
         let view = handle.view();
         let epoch = view.epoch();
         let session = &view.session;
-        let rev = session.project.rev;
         if !session
             .project
             .track(track)
@@ -51,15 +50,22 @@ impl Handle {
             .ok_or("offline rendering is unavailable")?;
 
         // Save the state for Undo and cold reopen before retiring any helper.
-        let (sequence, seeds) = {
+        let (rev, sequence, seeds) = {
             let _guard = self.operation()?;
             self.wait_for_take(&author)?;
             let (saved, captured) = self.persist(CaptureAt::Checkpoint, None, lifecycle::WAIT)?;
-            if saved != rev || handle.view().epoch() != epoch {
+            // Persisting a newly observed sound can itself add a history step.
+            // Check its input against the request, then guard its receipt until commit.
+            let input = captured.as_ref().map_or(saved, |c| c.revision);
+            if input != session.project.rev || handle.view().epoch() != epoch {
                 return Err(CHANGED.into());
             }
-            let seeds = self.active().journal.states_at(rev)?.states;
-            (captured.map(|c| (c.engine_instance, c.sequence)), seeds)
+            let seeds = self.active().journal.states_at(saved)?.states;
+            (
+                saved,
+                captured.map(|c| (c.engine_instance, c.sequence)),
+                seeds,
+            )
         };
         let render = if let Some(print) = &target.frozen {
             if !replace {
