@@ -327,7 +327,13 @@ impl Display {
 
     /// The window's pixels as a PNG, as far as it is on the screen (and
     /// with whatever covers it, as a user would see it).
-    pub fn screenshot(&self, win: Window, path: &Path, panel: Option<Panel>) {
+    pub fn screenshot(
+        &self,
+        win: Window,
+        path: &Path,
+        panel: Option<Panel>,
+        after_capture: impl FnOnce(),
+    ) {
         let setup = self.conn.setup();
         assert_eq!(setup.image_byte_order, ImageOrder::LSB_FIRST);
         let screen = &setup.roots[0];
@@ -368,6 +374,7 @@ impl Display {
         if let Some(panel) = panel {
             check_panel(&image.data, w, (left - x, top - y), panel);
         }
+        after_capture();
         let rgb: Vec<u8> = image
             .data
             .as_chunks::<4>()

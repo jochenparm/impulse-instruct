@@ -2179,8 +2179,8 @@ fn ci_audio_record_takes() {
         });
         app.speak(&sound::sine(freq, 0.65));
     }
-    app.shot("recording-audio");
-    click("transport.stop");
+    // Encoding a full-screen PNG can outlast the remainder of the second loop.
+    app.shot_then("recording-audio", || click("transport.stop"));
     let tracks = |a: &App| a.get("/api/project").1["project"]["tracks"].clone();
     let recorded = app.until("both tracks have two audio takes", 8., |a| {
         let t = tracks(a);
