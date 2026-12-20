@@ -35,6 +35,53 @@ fn play(s: &Session, ticks: u64) -> Rendered {
 }
 
 #[test]
+fn scene_audio_keeps_trimmed_cycles_and_one_shot_ends_across_render() {
+    use crate::model::{
+        AudioClip, TrackKind,
+        audio::{MediaRef, Warp, WarpMarker, WarpMode},
+    };
+    for (looped, warped, frames) in [(true, false, 96), (false, false, 111), (true, true, 150)] {
+        let mut s = song(1, vec![], Some(0));
+        let track = Arc::make_mut(&mut s.project.tracks[0]);
+        track.kind = TrackKind::Audio;
+        track.instrument = None;
+        let clip = Arc::make_mut(&mut track.clips[0]);
+        clip.len = 4;
+        let samples = (1..=200).map(|i| [i as f32 / 256.; 2]).collect();
+        let mut audio = AudioClip::new(MediaRef::recorded(RATE, samples).unwrap());
+        audio.start = 4;
+        audio.end = if looped { 100 } else { 115 };
+        audio.looped = looped;
+        if warped {
+            audio.start = 0;
+            let mut warp = Warp::new(120.);
+            warp.mode = WarpMode::Repitch;
+            warp.markers.push(WarpMarker {
+                frame: 100,
+                tick: 6,
+            });
+            audio.warp = Some(warp);
+        }
+        clip.audio = Some(Arc::new(audio));
+        let Some(print) = print(&s) else { return };
+        let original = play(&s, 18);
+        assert_ne!(original.master[frames - 1], [0.; 2]);
+        for replace in [false, true] {
+            let result = play(&commit(&s, &print, replace), 18);
+            let mismatch = original
+                .master
+                .iter()
+                .zip(&result.master)
+                .position(|(a, b)| a != b);
+            assert_eq!(
+                mismatch, None,
+                "looped={looped} warped={warped} replace={replace}"
+            );
+        }
+    }
+}
+
+#[test]
 fn shared_clips_cannot_silently_change_their_sidechain() {
     use crate::model::{Scene, SceneId, mixer::Sidechain};
     let Some((helper, plugin)) = fixtures() else {
@@ -193,6 +240,67 @@ fn freeze_keeps_the_mix_live_and_releases_the_original_instrument_and_inserts() 
     assert_eq!(track.clips[0].id, ClipId(1));
     assert!(track.clips[0].notes.is_empty());
     assert_eq!(play(&audio, 16).master, source.master);
+}
+
+#[test]
+fn group_and_return_process_the_print_exactly_once() {
+    use crate::model::{BusId, SendTap};
+    let mut s = song(1, vec![note(3, 5, 69)], Some(0));
+    let t = Arc::make_mut(&mut s.project.tracks[0]);
+    Arc::make_mut(&mut t.clips[0]).len = 16;
+    t.mix.gain = 0.25;
+    t.mix.pan = -1.;
+    let group = TrackId(s.project.next_id);
+    let bus = BusId(group.0 + 1);
+    for cmd in [
+        Command::GroupTracks {
+            tracks: vec![TRACK],
+            name: "Group".into(),
+        },
+        Command::AddBus {
+            name: "Return".into(),
+        },
+        Command::SetSend {
+            track: TRACK,
+            bus,
+            level: Some(0.5),
+        },
+        Command::SetSendTap {
+            track: TRACK,
+            bus,
+            tap: SendTap::Pre,
+        },
+        Command::AddInsert {
+            strip: StripRef::Track { track: group },
+            plugin: DELAY.into(),
+            at: None,
+        },
+        Command::AddInsert {
+            strip: StripRef::Bus { bus },
+            plugin: DELAY.into(),
+            at: None,
+        },
+    ] {
+        s = apply(s, &cmd, &Author::User, 0).unwrap().0;
+    }
+    let Some(print) = print(&s) else { return };
+    let routed = |s| {
+        let mut j = job(s, 0, 16, 0.);
+        j.stems = vec![ListenPoint::Track(group), ListenPoint::Bus(bus)];
+        bounce(&j).unwrap()
+    };
+    let original = routed(s.clone());
+    assert!(
+        original
+            .stems
+            .iter()
+            .all(|(_, samples)| first_sound(&left(samples)) == Some(3 * SAMPLES_PER_TICK))
+    );
+    for replace in [false, true] {
+        let result = routed(commit(&s, &print, replace));
+        assert_eq!(result.stems, original.stems);
+        assert_eq!(result.master, original.master);
+    }
 }
 
 #[test]
