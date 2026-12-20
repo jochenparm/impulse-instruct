@@ -181,6 +181,10 @@ fn ci_next_library_targets() {
         &app,
         json!([{"cmd":"bypass_instrument","track":0,"plugin":SINE,"bypass":true}]),
     );
+    app.until("the replacement instrument exposes its gain", 10., |a| {
+        let (id, _, _) = step02::live_and_assumed(a, "gain")?;
+        (id == 1).then_some(())
+    });
     submit(
         &app,
         json!([{"cmd":"set_param","track":0,"plugin":SINE,"id":1,"value":0.75}]),
