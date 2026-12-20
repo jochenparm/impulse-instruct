@@ -2055,15 +2055,24 @@ fn ci_audio_input_monitor() {
     app.key("Return");
     stable();
     app.drag(&app.by_id(channel), 24., 0.);
+    // The drag preview can show the new number before its input owns the field.
+    let displayed = |channel_number: u64| {
+        let tree = app.tree();
+        let number = channel_number.to_string();
+        let label = format!("In {number} · Auto");
+        (tree.by_id(input)?.name()? == label && tree.by_id(channel)?.value.as_deref()? == number)
+            .then_some(())
+    };
     app.until("release commits the new channel", 5., |_| {
-        (source()["channel"].as_u64()? > 1).then_some(())
+        displayed(source()["channel"].as_u64().filter(|n| *n > 1)?)
     });
     click(channel);
     app.key("ctrl+a");
     app.type_text("1");
     app.key("Return");
     app.until("channel one restored", 5., |_| {
-        (source() == original).then_some(())
+        (source() == original).then_some(())?;
+        displayed(1)
     });
     app.key("Escape");
     assert!(!app.has_microphone_stream());
