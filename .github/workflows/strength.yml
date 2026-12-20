@@ -91,12 +91,19 @@ jobs:
           export TMPDIR="$RUNNER_TEMP/km-unit"
           # Cargo runs test binaries serially here. Start clean even after a killed mutant.
           mountpoint -q "$TMPDIR"
+          # A terminated test can leave read-only parents or inaccessible subdirectories.
+          find "$TMPDIR" -xdev -type d ! -perm -0700 -exec chmod u+rwx -- {} \;
           find "$TMPDIR" -xdev -mindepth 1 -delete
           exec "$@"
           SH
           echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=bash $RUNNER_TEMP/run-unit" >> "$GITHUB_ENV"
           mkdir -m 700 "$RUNNER_TEMP/km-unit"
           sudo mount -t tmpfs -o "size=512M,mode=0700,uid=$(id -u),nodev,nosuid,exec" tmpfs "$RUNNER_TEMP/km-unit"
+          mkdir -p "$RUNNER_TEMP/km-unit/locked/tracks"
+          touch "$RUNNER_TEMP/km-unit/locked/tracks/clip"
+          chmod 000 "$RUNNER_TEMP/km-unit/locked/tracks"
+          chmod 500 "$RUNNER_TEMP/km-unit/locked"
+          bash "$RUNNER_TEMP/run-unit" test ! -e "$RUNNER_TEMP/km-unit/locked"
       - name: Collect and export the branch counters
         run: scripts/with-xvfb.sh .github/ci/branch-coverage.sh "$RUNNER_TEMP/product-branches.json"
       - uses: actions/upload-artifact@v4
