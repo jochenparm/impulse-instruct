@@ -475,7 +475,16 @@ fn ci_next_clip_editors() {
     app.click(&app.by_id(&key("automation.point.select.1440")));
     let second_point = key("automation.point.1440");
     assert_eq!(app.by_id(&second_point).toggled, Some(true));
-    app.click(&app.by_id(&key("automation.point.select")));
+    // The graph selects the point on release, while the old popup is still painted.
+    let picker = app.until("the closed point picker shows Point 1440", 5.0, |app| {
+        let tree = app.tree();
+        let picker = tree.by_id(&key("automation.point.select"))?;
+        (picker.bounds.is_some()
+            && picker.name() == Some("Point 1440")
+            && tree.by_id(&key("automation.point.new")).is_none())
+        .then(|| picker.clone())
+    });
+    app.click(&picker);
     app.click(&app.by_id(&key("automation.point.new")));
     assert_eq!(
         app.by_id(&second_point).toggled,
