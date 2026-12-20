@@ -273,7 +273,9 @@ In **Studio → Audio**, choose the output, a supported sample rate and the buff
 
 The **Plugins** card lists scan folders, counts and blocked files. Click **+** and enter a folder's full path to include additional CLAP, VST3 or LV2 plugins. Click the rescan icon to update the Browser after adding or removing folders. A failed scan stays blocked until the plugin changes.
 
-By default, every plugin chain runs on the audio core, one after another, so a project is limited to what one core computes per block. With `--parallel-chains` (or `"parallel_chains": true` in the settings) the tracks' chains run side by side, then the buses', spread over the machine's fast cores: the first on the audio core if selected, each next on the selected core with the fewest, so strips share cores when there are more of them. Hyperthreads count as cores. That only pays while the cores are kept out of deep sleep, which the app does as long as it runs, at the cost of more power. Where `/dev/cpu_dma_latency` belongs to root alone, the app says so beside the audio load and stays on one core; one root command lets it:
+By default, plugin chains run one at a time on the audio core. With `--parallel-chains` (or `"parallel_chains": true` in the settings), independent chains can run together. A group waits for its members, and a track using a return bus as a sidechain waits for that bus. The master runs last.
+
+In parallel mode, the first chain uses the audio core if selected. Each new chain goes to the least busy selected core by chain count. Hyperthreads count as cores. To keep these cores responsive, the app prevents deep sleep while running. This uses more power. Where `/dev/cpu_dma_latency` belongs to root alone, the app says so beside the audio load and stays on one core; one root command lets it:
 
 ```sh
 echo 'KERNEL=="cpu_dma_latency", MODE="0666"' | sudo tee /etc/udev/rules.d/70-kapellmeister.rules >/dev/null && sudo udevadm control --reload && sudo udevadm trigger --name-match=cpu_dma_latency

@@ -6,7 +6,8 @@
 |---|---|
 | **OS** | Linux (Ubuntu 22.04 or later). Plugin windows need X11 or XWayland. |
 | **Rust** | The toolchain pinned in `rust-toolchain.toml` (rustup picks it up). |
-| **System packages** | `sudo apt install build-essential cmake pkg-config libasound2-dev libxkbcommon-dev libxcb-xfixes0-dev libxcb-shape0-dev libxcb-xkb-dev libdbus-1-dev liblilv-dev lv2-dev` |
+| **System packages** | `sudo apt install build-essential clang cmake pkg-config libasound2-dev libxkbcommon-dev libxcb-xfixes0-dev libxcb-shape0-dev libxcb-xkb-dev libdbus-1-dev liblilv-dev lv2-dev` |
+| **Audio warping** | Signalsmith Stretch requires a C++14 compiler and libclang for Rust bindings, even when Link is disabled. On Ubuntu the `clang` package pulls in libclang. |
 | **Ableton Link** (default `link` feature) | `cmake` and a C++ compiler |
 
 For the X11 performance recorder, install `ffmpeg` and `x11-utils`. Application audio capture also uses `pactl` and `parec` from `pulseaudio-utils` with PulseAudio or PipeWire-Pulse.
@@ -61,7 +62,7 @@ The repository is a Cargo workspace.
 | `src/command/` | The command set, transactions and their pure `apply`; text for agents (`digest.rs`) |
 | `src/conductor.rs` | The thread that owns the session: transactions, bar-line landing, undo, log |
 | `src/sequencer/render.rs` | Playback snapshots and the sample-accurate, allocation-free block renderer |
-| `src/engine/mod.rs` | The audio engine: the sound card's callback renders note events, runs every plugin chain through shared memory (tracks, then buses, then the master; with parallel chains the tracks' side by side, then the buses') and mixes them through the safety limiter |
+| `src/engine/mod.rs`, `src/engine/routing.rs` | The audio callback renders notes and audio clips, runs plugin chains in routing order and sends the master through the safety limiter. Independent chains in the same layer can run in parallel. |
 | `src/engine/mix.rs` | The mix plan: chains, faders, sends, buses, the master and the delay lines that keep every path in time |
 | `src/engine/supervisor.rs` | One helper process per plugin, instrument or insert: starts, watches, stops and reloads them; plugin windows, parameters and states |
 | `src/engine/registry.rs` | The plugins on this machine: found, scanned by `km-host scan`, cached in `~/.kapellmeister/plugins.json` |

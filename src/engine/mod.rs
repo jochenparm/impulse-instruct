@@ -1,16 +1,15 @@
-//! The audio engine: the sound card's callback.
+//! The sound card's audio callback.
 //!
-//! Each callback renders the block's note and automation events and runs
-//! every plugin chain in its helpers through shared memory, one chain after
-//! another against one deadline: each track's instrument and inserts, then
-//! each bus's inserts on what the tracks sent it, then the master's
-//! inserts.  Faders, pans and sends apply between them, and delay lines
-//! keep every path as late as the latest, so nothing smears.  The master
-//! goes through the safety limiter to the device.  It locks nothing,
-//! allocates nothing and frees nothing: snapshots and mix plans arrive
-//! through rings and leave through others.  A chain that misses the
-//! deadline plays silence and is not restarted until it is idle again; the
-//! supervisor kills a helper that stays late.
+//! Each callback renders audio clips, notes and automation. Plugin helpers
+//! process each block through shared memory under one deadline. Routing
+//! schedules sources before the groups, buses and sidechains they feed.
+//! Delay lines align the paths before mixing. The master goes through the
+//! safety limiter to the device.
+//!
+//! The callback takes no locks and neither allocates nor frees memory.
+//! Snapshots and mix plans arrive through rings and leave through others.
+//! The callback silences a late chain until it is idle again. The supervisor
+//! kills a helper that stays late.
 
 mod automation;
 pub mod bounce;
@@ -124,9 +123,7 @@ pub struct Engine {
     timeout: Option<Duration>,
     /// Chains that gave nothing for a block (busy, late or out of time).
     missed: u64,
-    /// Whether the chains of one kind (tracks, then buses) all start
-    /// before the callback waits for any: their helpers run on other
-    /// cores, kept awake.
+    /// Start all chains in a routing layer before waiting for any of them.
     parallel: bool,
     /// The callback's load and what went wrong, for the window and the API.
     stats: Arc<meter::EngineStats>,
