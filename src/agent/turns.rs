@@ -200,7 +200,8 @@ pub fn take_turn(
     let stage = stage_on(base);
     let mut opening = opening;
     if stage.session.project.tracks.iter().any(|t| {
-        t.midi_out.is_some()
+        t.frozen.is_none()
+            && t.midi_out.is_some()
             && (job.scope == Scope::Producer || t.owner.as_deref() == Some(job.agent))
     }) {
         match device_control::profile_overview(&device_dir) {

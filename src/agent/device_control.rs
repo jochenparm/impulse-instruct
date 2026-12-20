@@ -125,6 +125,12 @@ impl NamedDeviceChange {
     ) -> Result<&'a MidiOut, String> {
         let track =
             writable_track(&session.project, author, self.track).map_err(|why| why.to_string())?;
+        if track.frozen.is_some() {
+            return Err(format!(
+                "unfreeze {} before changing a device parameter",
+                self.track
+            ));
+        }
         if scope == Scope::Player
             && !matches!((author, &track.owner), (Author::Agent(name), Some(owner)) if name == owner)
         {
