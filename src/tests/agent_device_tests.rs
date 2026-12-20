@@ -225,6 +225,62 @@ fn named_parameter_lands_once_and_failed_or_incomplete_calls_send_nothing() {
 }
 
 #[test]
+fn freezing_blocks_new_and_staged_hardware_edits_until_unfreeze() {
+    use crate::model::{AudioClip, ClipId, Frozen, Instrument, audio::MediaRef};
+    with_studio("frozen", |outside| {
+        let track = TrackId(0);
+        let mut s = session("Desk:sink", Some("Keys"));
+        Arc::make_mut(&mut s.project.tracks[0]).instrument = Some(Instrument::new("synth".into()));
+        let (handle, _clock, _) = conductor::spawn(s, Box::new(|_| true));
+        fake_port(&handle);
+        let inbox = handle.shared().take_midi_inbox().unwrap();
+        user(
+            &handle,
+            Command::AddClip {
+                track,
+                name: None,
+                bars: None,
+                notes: None,
+                launch: Some(false),
+            },
+        );
+        let stage = || {
+            serde_json::from_value::<NamedDeviceChange>(args())
+                .unwrap()
+                .stage(
+                    &handle.view().session,
+                    &Author::Agent("Keys".into()),
+                    Scope::Player,
+                    &outside.home.join("devices"),
+                )
+        };
+        let pending = stage().unwrap();
+        let audio = AudioClip::new(MediaRef::recorded(48000, vec![[0.; 2]; 100]).unwrap());
+        user(
+            &handle,
+            Command::CommitRender {
+                track,
+                render: Arc::new(Frozen {
+                    allocation: Arc::default(),
+                    clips: [(ClipId(1), Arc::new(audio))].into(),
+                    timeline: None,
+                }),
+                replace: false,
+            },
+        );
+        assert!(pending.send(&handle).is_err());
+        assert!(stage().is_err());
+        assert!(inbox.try_recv().is_err());
+        user(&handle, Command::UnfreezeTrack { track });
+        stage().unwrap().send(&handle).unwrap();
+        assert!(matches!(
+            inbox.recv_timeout(WAIT).unwrap(),
+            MidiRequest::Device { .. }
+        ));
+    });
+}
+
+#[test]
 fn player_needs_its_own_track_and_the_output_and_lock_are_rechecked() {
     with_studio("ownership", |outside| {
         let author = Author::Agent("Keys".into());
