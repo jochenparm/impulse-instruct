@@ -471,22 +471,37 @@ impl Handle {
             return Err("The project changed during plugin capture".into());
         }
         if let Some(snapshot) = &capture {
-            let warning = if snapshot.unavailable.is_empty() {
+            // Frozen devices intentionally have no helper. The journal still
+            // needs the unavailable flag to retain their last saved states.
+            let project = &view.session.project;
+            let plugins: Vec<_> = snapshot
+                .unavailable
+                .iter()
+                .filter_map(|(slot, plugin)| {
+                    use crate::engine::supervisor::SlotKey;
+                    let frozen = |id| project.track(id).is_some_and(|t| t.frozen.is_some());
+                    let name = match *slot {
+                        SlotKey::Instrument { track } if frozen(track) => return None,
+                        SlotKey::Instrument { track } => {
+                            format!("{plugin} (track {} instrument)", track.0)
+                        }
+                        SlotKey::Insert { insert } => {
+                            if let Some((crate::model::StripRef::Track { track }, _, _)) =
+                                project.insert(insert)
+                                && frozen(track)
+                            {
+                                return None;
+                            }
+                            format!("{plugin} (insert {})", insert.0)
+                        }
+                    };
+                    Some(name)
+                })
+                .collect();
+            let warning = if plugins.is_empty() {
                 None
             } else {
                 let name = &self.0.active.read().unwrap_or_else(|e| e.into_inner()).name;
-                let plugins: Vec<_> = snapshot
-                    .unavailable
-                    .iter()
-                    .map(|(slot, plugin)| match slot {
-                        crate::engine::supervisor::SlotKey::Instrument { track } => {
-                            format!("{plugin} (track {} instrument)", track.0)
-                        }
-                        crate::engine::supervisor::SlotKey::Insert { insert } => {
-                            format!("{plugin} (insert {})", insert.0)
-                        }
-                    })
-                    .collect();
                 Some(format!(
                     "Could not read the current sound in “{name}” for {}. The last known sound is kept where available.",
                     plugins.join(", ")

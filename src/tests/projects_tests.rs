@@ -3333,6 +3333,67 @@ fn recorded_sources_reach_disk_before_their_reference_and_reopen_bit_exactly() {
 }
 
 #[test]
+fn freeze_accepts_its_own_checkpoint_but_refuses_a_later_native_sound() {
+    use super::engine_tests::{SINE, fixtures, sine_entry, sine_state};
+    use crate::engine::{bounce::Studio, registry::Registry, supervisor::CaptureAt};
+    use std::sync::atomic::AtomicBool;
+
+    let Some((helper, plugin)) = fixtures() else {
+        return;
+    };
+    let (h, projects) = start(&test_dir("freeze-capture"));
+    projects.attach_renderer(Studio {
+        helper,
+        registry: Registry::with(vec![sine_entry(plugin)]),
+        exports: Default::default(),
+        live: None,
+    });
+    let track = TrackId(0);
+    add(&h, "Keys");
+    edit(
+        &h,
+        vec![
+            Command::SetInstrument {
+                track,
+                plugin: Some(SINE.into()),
+            },
+            Command::AddClip {
+                track,
+                name: None,
+                bars: Some(1),
+                notes: None,
+                launch: None,
+            },
+        ],
+    );
+    // The editor moves after the first checkpoint, before the next change notification.
+    let moved = AtomicBool::new(false);
+    capture_with(&projects, move |_, at| {
+        if at == CaptureAt::CursorMove {
+            moved.store(true, Ordering::Relaxed);
+        }
+        let octave = if moved.load(Ordering::Relaxed) {
+            1.
+        } else {
+            0.
+        };
+        Ok(vec![(
+            SlotKey::Instrument { track },
+            SINE.into(),
+            sine_state(0.5, octave),
+        )])
+    });
+    let current = || h.view().session.project.tracks[0].clone();
+    let freeze = || projects.render_track(&current(), false, Author::User);
+    let why = freeze().unwrap_err();
+    assert!(why.contains("changed while rendering"), "{why}");
+    assert!(current().frozen.is_none());
+    freeze().unwrap();
+    assert!(current().frozen.is_some());
+    projects.close(WAIT).unwrap();
+}
+
+#[test]
 fn a_portable_frozen_comp_keeps_the_print_mix_and_original_passes() {
     use crate::model::{AudioClip, ClipId, Frozen, TakeId, audio::MediaRef};
     let home = test_dir("portable-frozen-comp");
