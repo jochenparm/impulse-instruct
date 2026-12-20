@@ -196,6 +196,57 @@ fn freeze_keeps_the_mix_live_and_releases_the_original_instrument_and_inserts() 
 }
 
 #[test]
+fn long_arrangements_keep_one_source_with_contiguous_nonlooping_slices() {
+    use crate::{
+        command::MAX_CLIP_TICKS as LIMIT,
+        model::{AudioClip, TimelinePrint, audio::MediaRef},
+    };
+    let mut s = song(1, vec![], None);
+    let t = Arc::make_mut(&mut s.project.tracks[0]);
+    t.timeline = vec![Placement {
+        clip: ClipId(1),
+        start: LIMIT,
+        len: 12,
+        offset: 8,
+    }];
+    let mut clip = AudioClip::new(MediaRef::recorded(RATE, vec![[1.; 2]; 100]).unwrap());
+    clip.looped = false;
+    let audio = Arc::new(clip);
+    let print = Arc::new(Frozen {
+        allocation: Arc::default(),
+        clips: [(ClipId(1), audio.clone())].into(),
+        timeline: Some(TimelinePrint {
+            len: LIMIT + 18,
+            audio,
+        }),
+    });
+    let s = commit(&s, &print, true);
+    let t = &s.project.tracks[0];
+    assert_eq!(t.timeline.len(), 2);
+    assert_eq!(t.timeline[0].end(), LIMIT);
+    let clip = t.timeline[0].clip;
+    assert_eq!(
+        t.timeline[1],
+        Placement {
+            clip,
+            start: LIMIT,
+            len: 18,
+            offset: LIMIT
+        }
+    );
+    assert!(
+        !s.project
+            .clip(clip)
+            .unwrap()
+            .1
+            .audio
+            .as_ref()
+            .unwrap()
+            .looped
+    );
+}
+
+#[test]
 fn freeze_preserves_arranged_gaps_offsets_and_tempo_changes_through_bounce_in_place() {
     let mut s = song(1, vec![note(3, 3, 69)], Some(0));
     let t = Arc::make_mut(&mut s.project.tracks[0]);

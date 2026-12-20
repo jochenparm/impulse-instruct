@@ -2574,11 +2574,12 @@ impl State {
             .slots
             .iter()
             .filter(|(key, slot)| {
-                // Losing the track's instrument or live input can make its inserts dormant.
-                // Keep an open editor until the user closes it or its insert is replaced.
+                // Removing a source can leave an editor open on a dormant effect.
+                // Freezing explicitly releases every device, including open editors.
+                let frozen = matches!(slot.strip, StripRef::Track { track }
+                    if project.track(track).is_some_and(|t| t.frozen.is_some()));
                 wanted.get(key).is_none_or(|spec| !slot.matches(spec))
-                    && !(slot.editor && slot.belongs_to(project, **key) && !matches!(slot.strip,
-                        StripRef::Track{track} if project.track(track).is_some_and(|t| t.frozen.is_some())))
+                    && (frozen || !slot.editor || !slot.belongs_to(project, **key))
             })
             .map(|(key, _)| *key)
             .collect();
@@ -3869,6 +3870,26 @@ fn start_helper(
 mod settled_tests {
     use super::*;
     use km_ipc::wire::{Edit, Format};
+
+    #[test]
+    fn dormant_devices_stay_addressable_when_the_undo_shelf_is_full() {
+        let mut p = Project::default();
+        let mut seeds = Vec::new();
+        for id in 0..SHELF + 2 {
+            let track = TrackId(id as u32);
+            let mut t = crate::model::Track::new(track, format!("Track {id}"), Default::default());
+            t.instrument = Some(crate::model::Instrument::new("test".into()));
+            p.tracks.push(Arc::new(t));
+            seeds.push((SlotKey::Instrument { track }, "test".into(), vec![id as u8]));
+        }
+        let mut shelf = shelved_seeds(&p, seeds.into_iter());
+        trim_shelf(&mut shelf, &p);
+        assert_eq!(shelf.len(), SHELF + 2);
+        p.tracks.clear();
+        trim_shelf(&mut shelf, &p);
+        assert_eq!(shelf.len(), SHELF);
+        assert_eq!(shelf.front().unwrap().1, [2]);
+    }
 
     #[test]
     fn cursor_discards_only_edits_observed_on_the_source() {
