@@ -72,7 +72,10 @@ impl AutomationPass {
                 continue;
             }
             for line in &t.automation_lanes {
-                if !line.enabled || line.mode == AutomationMode::Read {
+                if !line.enabled
+                    || line.mode == AutomationMode::Read
+                    || (t.frozen.is_some() && matches!(line.target, LaneTarget::Parameter { .. }))
+                {
                     continue;
                 }
                 let held = (line.mode == AutomationMode::Write).then(|| {

@@ -358,3 +358,60 @@ fn frozen_devices_clips_and_recording_destinations_are_protected_for_every_write
         .is_err()
     );
 }
+
+#[test]
+fn stop_writes_frozen_volume_but_keeps_the_device_envelope() {
+    use crate::model::{AutomationMode, LanePoint, LaneTarget, TimelineLane};
+    let mut s = song(1, vec![note(0, 8, 64)], None);
+    let t = Arc::make_mut(&mut s.project.tracks[0]);
+    Arc::make_mut(&mut t.clips[0]).len = 16;
+    t.timeline = vec![Placement {
+        clip: ClipId(1),
+        start: 0,
+        len: 16,
+        offset: 0,
+    }];
+    let write = |target| {
+        Arc::new(TimelineLane {
+            target,
+            enabled: true,
+            mode: AutomationMode::Write,
+            points: vec![
+                LanePoint {
+                    tick: 0,
+                    value: 0.25,
+                    curve: 0.,
+                },
+                LanePoint {
+                    tick: 12,
+                    value: 0.75,
+                    curve: 0.,
+                },
+            ],
+        })
+    };
+    let device = write(LaneTarget::Parameter {
+        insert: None,
+        id: 0,
+    });
+    let volume = write(LaneTarget::Volume);
+    t.automation_lanes = vec![volume.clone(), device.clone()];
+    let Some(print) = print(&s) else { return };
+    let mut session = commit(&s, &print, false);
+    for cmd in [
+        Command::ArmAutomation {
+            armed: true,
+            punch_in: false,
+            punch_out: false,
+        },
+        Command::PlayTimeline,
+    ] {
+        session = apply(session, &cmd, &Author::User, 0).unwrap().0;
+    }
+    assert!(session.perf.writing.is_some());
+    let (stopped, _) = apply(session, &Command::Stop, &Author::User, 8).unwrap();
+    assert!(!stopped.perf.playing);
+    let lanes = &stopped.project.tracks[0].automation_lanes;
+    assert_eq!(lanes[1], device);
+    assert_ne!(lanes[0], volume);
+}
